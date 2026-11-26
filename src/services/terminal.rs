@@ -494,6 +494,51 @@ mod tests {
         assert!(worker.write_line("exit"));
     }
 
+    /// SSH clients and fullscreen programs copy through OSC 52; ConPTY must
+    /// forward it rather than consume it.
+    #[cfg(windows)]
+    #[test]
+    fn real_conpty_forwards_program_clipboard_writes() {
+        let powershell = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let worker = TerminalWorker::spawn_with_shell(
+            std::env::current_dir().unwrap(),
+            TerminalSize::new(8, 120),
+            Some(powershell),
+        );
+        let mut engine = super::super::terminal_engine::TerminalEngine::new(8, 120);
+        // Base64 for "ZEOD_CLIP"; the echoed command line itself holds no escape.
+        assert!(
+            worker.write_line(r#"[Console]::Out.Write("$([char]27)]52;c;WkVPRF9DTElQ$([char]7)")"#)
+        );
+        let events = worker.events();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            match events.try_recv() {
+                Ok(TerminalEvent::Output(bytes)) => {
+                    let response = engine.feed(&bytes);
+                    if !response.is_empty() {
+                        assert!(worker.write_bytes(response));
+                    }
+                    if let Some(text) = engine.take_clipboard() {
+                        assert_eq!(text, "ZEOD_CLIP");
+                        assert!(worker.write_line("exit"));
+                        return;
+                    }
+                }
+                Ok(TerminalEvent::Error { summary }) => panic!("terminal failed: {summary}"),
+                Ok(TerminalEvent::Started { .. } | TerminalEvent::Exited { .. }) => {}
+                Err(async_channel::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(async_channel::TryRecvError::Closed) => break,
+            }
+        }
+        panic!("ConPTY did not forward the OSC 52 clipboard write");
+    }
+
     #[cfg(windows)]
     #[test]
     fn multiple_conpty_workers_keep_output_isolated() {

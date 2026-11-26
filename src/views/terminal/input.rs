@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::path::PathBuf;
 
 use gpui::{
     Bounds, Context, EntityInputHandler, KeyDownEvent, Modifiers, ModifiersChangedEvent,
@@ -7,8 +8,10 @@ use gpui::{
 };
 
 use super::{
-    HoveredLink, TerminalSession, TerminalSessionEvent, TerminalStatus, terminal_key_bytes,
+    ClipboardNotice, HoveredLink, TerminalSession, TerminalSessionEvent, TerminalStatus,
+    terminal_key_bytes,
 };
+use crate::services::clipboard::{self, PasteContent};
 use crate::services::keymap::{Keymap, Shortcut};
 use crate::services::terminal_engine::{
     MouseAction, MouseButton as TerminalMouseButton, MouseModifiers, SelectionKind,
@@ -32,18 +35,41 @@ impl TerminalSession {
                 return;
             }
             Some(Shortcut::TerminalCopy) => {
-                self.copy_selection(cx);
+                if !self.copy_selection(cx) {
+                    let notice = if self.engine.modes().mouse_tracking {
+                        ClipboardNotice::SelectWithShift
+                    } else {
+                        ClipboardNotice::NothingSelected
+                    };
+                    self.show_clipboard_notice(notice, cx);
+                }
                 cx.stop_propagation();
                 return;
             }
             Some(Shortcut::TerminalPaste) => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.send_input(paste_bytes(&text, self.engine.modes().bracketed_paste), cx);
+                if !self.paste_clipboard(cx) {
+                    self.show_clipboard_notice(ClipboardNotice::NothingToPaste, cx);
                 }
                 cx.stop_propagation();
                 return;
             }
             _ => {}
+        }
+        // Windows Terminal convention: Ctrl+C copies an active selection and
+        // otherwise interrupts. Ctrl+V types clipboard text or copied files;
+        // with neither (say, an image) it reaches the program, which may read
+        // the clipboard itself.
+        let plain_control =
+            modifiers.control && !modifiers.alt && !modifiers.shift && !modifiers.platform;
+        if plain_control
+            && match event.keystroke.key.as_str() {
+                "c" => self.copy_selection(cx),
+                "v" => self.paste_clipboard(cx),
+                _ => false,
+            }
+        {
+            cx.stop_propagation();
+            return;
         }
         if modifiers.shift
             && !modifiers.control
@@ -94,6 +120,18 @@ impl TerminalSession {
         };
         self.send_input(bytes, cx);
         cx.stop_propagation();
+    }
+
+    /// Types clipboard text, or copied files as paths. Returns false when the
+    /// clipboard holds neither, such as an image a program may read itself.
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let text = match clipboard::paste_content(cx) {
+            Some(PasteContent::Text(text)) => text,
+            Some(PasteContent::Files(paths)) => paste_paths(&paths),
+            None => return false,
+        };
+        self.send_input(paste_bytes(&text, self.engine.modes().bracketed_paste), cx);
+        true
     }
 
     pub(super) fn ensure_focus_tracking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -524,14 +562,50 @@ fn mouse_modifiers(modifiers: Modifiers) -> MouseModifiers {
     }
 }
 
+/// Pasted text is typed for the program, as in Windows Terminal. Every line
+/// break becomes Enter (`\r`), so Windows CRLF never doubles lines in remote
+/// shells or editors. Other control characters are dropped, so a paste cannot
+/// press keys such as Ctrl+C or close the bracketed-paste delimiters early.
 fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
-    // Escape cannot be nested safely inside bracketed paste delimiters.
-    let text = text.replace('\x1b', "");
-    if bracketed {
-        format!("\x1b[200~{text}\x1b[201~").into_bytes()
-    } else {
-        text.replace("\r\n", "\n").replace('\n', "\r").into_bytes()
+    let mut typed = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\r' => {
+                characters.next_if_eq(&'\n');
+                typed.push('\r');
+            }
+            '\n' => typed.push('\r'),
+            '\t' => typed.push('\t'),
+            character if character.is_control() => {}
+            character => typed.push(character),
+        }
     }
+    if typed.is_empty() {
+        return Vec::new();
+    }
+    if bracketed {
+        format!("\x1b[200~{typed}\x1b[201~").into_bytes()
+    } else {
+        typed.into_bytes()
+    }
+}
+
+/// Files copied in File Explorer paste as paths, quoted when they contain
+/// spaces, like a file dropped on Windows Terminal.
+fn paste_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| {
+            let path = path.to_string_lossy();
+            if path.contains(char::is_whitespace) {
+                format!("\"{path}\"")
+            } else {
+                path.into_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 // The terminal program owns its input buffer. Only uncommitted platform IME
@@ -657,6 +731,7 @@ fn utf16_byte_range(text: &str, range: Range<usize>) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::terminal::TerminalEvent;
     use gpui::{point, size};
 
     #[gpui::test]
@@ -710,6 +785,66 @@ mod tests {
     }
 
     #[gpui::test]
+    fn copy_never_replaces_the_clipboard_with_the_screen_and_program_copies_land(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (session, cx) = cx.add_window_view(|_, cx| {
+            TerminalSession::new(
+                std::path::PathBuf::from("synthetic-project"),
+                super::super::TerminalSize::new(8, 80),
+                cx,
+            )
+        });
+        let key = |source: &str| KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(source).unwrap(),
+            is_held: false,
+        };
+        let clipboard = |cx: &mut Context<TerminalSession>| {
+            cx.read_from_clipboard().and_then(|item| item.text())
+        };
+        cx.update(|window, app| {
+            session.update(app, |session, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("copied by Claude".into()));
+                // A fullscreen program captures the mouse and has drawn its own selection.
+                session.apply_events(
+                    vec![TerminalEvent::Output(
+                        b"visible screen\x1b[?1002h\x1b[?1006h".to_vec(),
+                    )],
+                    cx,
+                );
+                session.on_key_down(&key("ctrl-shift-c"), window, cx);
+                assert_eq!(clipboard(cx).as_deref(), Some("copied by Claude"));
+                assert_eq!(
+                    session.clipboard_notice,
+                    Some(ClipboardNotice::SelectWithShift)
+                );
+
+                // Ctrl+C copies the terminal's own selection, then clears it so
+                // the next Ctrl+C reaches the program as an interrupt.
+                session
+                    .engine
+                    .select_start(SelectionKind::Semantic, 0, 0, false);
+                session.on_key_down(&key("ctrl-c"), window, cx);
+                assert_eq!(clipboard(cx).as_deref(), Some("visible"));
+                assert_eq!(session.clipboard_notice, Some(ClipboardNotice::Copied));
+                assert_eq!(session.engine.selected_text(), None);
+                assert!(!session.copy_selection(cx));
+
+                // Text a program copies with OSC 52 reaches the clipboard visibly.
+                session.apply_events(
+                    vec![TerminalEvent::Output(b"\x1b]52;c;cmVtb3Rl\x07".to_vec())],
+                    cx,
+                );
+                assert_eq!(clipboard(cx).as_deref(), Some("remote"));
+                assert_eq!(
+                    session.clipboard_notice,
+                    Some(ClipboardNotice::CopiedByProgram)
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
     fn native_ime_composition_is_local_until_committed(cx: &mut gpui::TestAppContext) {
         let (session, cx) = cx.add_window_view(|_, cx| {
             TerminalSession::new(
@@ -733,13 +868,39 @@ mod tests {
     }
 
     #[test]
-    fn paste_preserves_bracketed_multiline_input_and_blocks_nested_delimiters() {
+    fn paste_types_each_line_break_once_and_blocks_nested_delimiters() {
         assert_eq!(
             paste_bytes("first\nsecond", true),
-            b"\x1b[200~first\nsecond\x1b[201~"
+            b"\x1b[200~first\rsecond\x1b[201~"
+        );
+        assert_eq!(
+            paste_bytes("one\r\n\r\ntwo\rthree\n", true),
+            b"\x1b[200~one\r\rtwo\rthree\r\x1b[201~"
         );
         assert_eq!(paste_bytes("first\r\nsecond", false), b"first\rsecond");
         assert_eq!(paste_bytes("\x1b[201~", true), b"\x1b[200~[201~\x1b[201~");
+    }
+
+    #[test]
+    fn paste_drops_control_characters_but_keeps_tabs_and_unicode() {
+        assert_eq!(
+            paste_bytes("a\x03b\tc\x7f\u{9b}d é😀", false),
+            "ab\tcd é😀".as_bytes()
+        );
+        assert!(paste_bytes("\x1b\x03", true).is_empty());
+        assert!(paste_bytes("", false).is_empty());
+    }
+
+    #[test]
+    fn copied_files_paste_as_paths_quoted_only_when_needed() {
+        assert_eq!(
+            paste_paths(&[
+                PathBuf::from(r"C:\shots\diagram.png"),
+                PathBuf::from(r"C:\My Files\notes.txt"),
+            ]),
+            r#"C:\shots\diagram.png "C:\My Files\notes.txt""#
+        );
+        assert_eq!(paste_paths(&[]), "");
     }
 
     #[test]

@@ -39,6 +39,8 @@ use element::{TerminalElement, TerminalGeometry};
 
 const OUTPUT_BATCH_INTERVAL: Duration = Duration::from_millis(8);
 const MAX_TERMINAL_TABS: usize = 8;
+const CONFIRMATION_NOTICE: Duration = Duration::from_millis(1200);
+const GUIDANCE_NOTICE: Duration = Duration::from_millis(3000);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TerminalPanelEvent {
@@ -69,6 +71,36 @@ pub(super) enum TerminalSessionEvent {
         window: AnyWindowHandle,
     },
     AttentionChanged,
+}
+
+/// Brief feedback for clipboard actions, which otherwise succeed or fail silently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardNotice {
+    Copied,
+    CopiedByProgram,
+    NothingSelected,
+    /// The program captures the mouse, so a plain drag selects inside it instead.
+    SelectWithShift,
+    NothingToPaste,
+}
+
+impl ClipboardNotice {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Copied => "Copied",
+            Self::CopiedByProgram => "Copied by the program",
+            Self::NothingSelected => "Nothing selected",
+            Self::SelectWithShift => "Nothing selected · Hold Shift and drag to select text",
+            Self::NothingToPaste => "No text to paste",
+        }
+    }
+
+    fn duration(self) -> Duration {
+        match self {
+            Self::Copied | Self::CopiedByProgram => CONFIRMATION_NOTICE,
+            Self::NothingSelected | Self::SelectWithShift | Self::NothingToPaste => GUIDANCE_NOTICE,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,10 +135,12 @@ struct TerminalSession {
     composition_selection: Range<usize>,
     cursor_visible: bool,
     cursor_blinking: bool,
+    clipboard_notice: Option<ClipboardNotice>,
     _focus_subscriptions: Option<(Subscription, Subscription)>,
     _event_task: Option<Task<()>>,
     _sync_task: Option<Task<()>>,
     _cursor_task: Option<Task<()>>,
+    _notice_task: Option<Task<()>>,
 }
 
 impl EventEmitter<TerminalSessionEvent> for TerminalSession {}
@@ -138,10 +172,12 @@ impl TerminalSession {
             composition_selection: 0..0,
             cursor_visible: true,
             cursor_blinking: false,
+            clipboard_notice: None,
             _focus_subscriptions: None,
             _event_task: None,
             _sync_task: None,
             _cursor_task: None,
+            _notice_task: None,
         }
     }
 
@@ -257,7 +293,29 @@ impl TerminalSession {
                 }
             }
         }
+        self.publish_program_copy(cx);
         self.schedule_sync_timeout(cx);
+        cx.notify();
+    }
+
+    /// Hands text a program copied (OSC 52) to the system clipboard, visibly,
+    /// so a program can never change the clipboard unnoticed.
+    fn publish_program_copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.engine.take_clipboard() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.show_clipboard_notice(ClipboardNotice::CopiedByProgram, cx);
+        }
+    }
+
+    fn show_clipboard_notice(&mut self, notice: ClipboardNotice, cx: &mut Context<Self>) {
+        self.clipboard_notice = Some(notice);
+        self._notice_task = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(notice.duration()).await;
+            let _ = view.update(cx, |view, cx| {
+                view.clipboard_notice = None;
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -277,6 +335,7 @@ impl TerminalSession {
                 }
                 let replies = view.engine.flush_sync_timeout(Instant::now());
                 view.write_pty(replies, cx);
+                view.publish_program_copy(cx);
                 view.schedule_sync_timeout(cx);
                 cx.notify();
             });
@@ -302,6 +361,8 @@ impl TerminalSession {
         self.composition_selection = 0..0;
         self.selecting = false;
         self.pressed_button = None;
+        self.clipboard_notice = None;
+        self._notice_task = None;
         self.status = TerminalStatus::Starting;
         if let Some(worker) = &self.worker {
             self._event_task = Some(Self::pump_events(worker.events(), self.generation, cx));
@@ -309,14 +370,17 @@ impl TerminalSession {
         cx.notify();
     }
 
-    fn copy_selection(&self, cx: &mut Context<Self>) {
-        let contents = self
-            .engine
-            .selected_text()
-            .unwrap_or_else(|| self.engine.visible_text());
-        if !contents.trim().is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(contents));
-        }
+    /// Copies the terminal's own selection and clears it, so a following Ctrl+C
+    /// interrupts. Without a selection the clipboard is left alone: a program
+    /// that captures the mouse has usually just copied its own selection.
+    fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.engine.selected_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.engine.clear_selection();
+        self.show_clipboard_notice(ClipboardNotice::Copied, cx);
+        true
     }
 }
 
@@ -1615,8 +1679,32 @@ impl Render for TerminalSession {
                     .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
                     .on_key_down(cx.listener(Self::on_key_down))
                     .on_scroll_wheel(cx.listener(Self::on_scroll))
+                    .relative()
                     .child(TerminalElement {
                         session: cx.entity(),
+                    })
+                    .when_some(self.clipboard_notice, |output, notice| {
+                        // Top-right keeps the prompt and status lines that
+                        // terminal programs draw at the bottom readable.
+                        output.child(
+                            div()
+                                .absolute()
+                                .top(px(chrome::SMALL_GAP))
+                                .right(px(chrome::SMALL_GAP))
+                                .max_w(px(chrome::TOOLTIP_MAX_WIDTH))
+                                .px(px(chrome::INSET))
+                                .py(px(chrome::SMALL_GAP))
+                                .rounded(px(chrome::CONTROL_RADIUS))
+                                .bg(theme::panel_lift())
+                                .border_1()
+                                .border_color(theme::edge_hard())
+                                .font_family(chrome::CHROME_FONT)
+                                .text_size(px(chrome::CHROME_TEXT_SIZE))
+                                .line_height(px(chrome::CHROME_LINE_HEIGHT))
+                                .text_color(theme::bone())
+                                .truncate()
+                                .child(notice.message()),
+                        )
                     }),
             )
             .when(

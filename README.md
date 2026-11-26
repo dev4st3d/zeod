@@ -55,6 +55,13 @@ The layout button at the right of the tab strip offers the same layouts from the
 
 Settings can replace the main shortcuts. Explorer, diff, and checklist keys stay fixed.
 
+### Copy and paste in terminals
+
+- `Ctrl+C` copies the selection and clears it; with nothing selected, it interrupts as usual.
+- `Ctrl+V` pastes text, or the paths of files copied in File Explorer. When the clipboard holds an image instead, the key goes to the program, which can attach it itself.
+- Programs that draw their own screen, such as Claude Code, tmux, and Neovim, capture the mouse and copy their own selection, including over SSH. Hold `Shift` while dragging to select with Zeod instead.
+- Copy never falls back to the whole screen. Use `Ctrl+Shift+A` to select all output first.
+
 ## Themes
 
 Black, Light, Graphite, Charcoal, Flint, Stone, Slate, Moss, Kiln, Iris, and Umber. Pick one in Settings (`Ctrl+,`), and open files, diffs, and terminals update immediately.

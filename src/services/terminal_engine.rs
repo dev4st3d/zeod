@@ -104,13 +104,13 @@ impl EventListener for EventSender {
             | Event::ResetTitle
             | Event::Bell
             | Event::ColorRequest(_, _)
-            | Event::TextAreaSizeRequest(_) => {
+            | Event::TextAreaSizeRequest(_)
+            | Event::ClipboardStore(_, _) => {
                 let _ = self.0.send(event);
             }
-            // Clipboard requests never cross this boundary. Cursor and repaint
-            // events are represented by the next snapshot, without queueing.
+            // Programs may never read the clipboard. Cursor and repaint events
+            // are represented by the next snapshot, without queueing.
             Event::ClipboardLoad(_, _)
-            | Event::ClipboardStore(_, _)
             | Event::MouseCursorDirty
             | Event::CursorBlinkingChange
             | Event::Wakeup
@@ -155,6 +155,7 @@ pub(crate) struct TerminalEngine {
     events: mpsc::Receiver<Event>,
     title: String,
     bell: bool,
+    clipboard: Option<String>,
     cell_width: u16,
     cell_height: u16,
     default_foreground: Rgb,
@@ -168,7 +169,10 @@ impl TerminalEngine {
             scrolling_history: 10_000,
             // Do not advertise input protocols the UI does not encode.
             kitty_keyboard: false,
-            osc52: Osc52::Disabled,
+            // Programs that capture the mouse (fullscreen TUIs, tmux, Neovim,
+            // and anything behind SSH) copy their own selections with OSC 52.
+            // Reads stay denied so output can never collect clipboard contents.
+            osc52: Osc52::OnlyCopy,
             ..Config::default()
         };
         Self {
@@ -177,6 +181,7 @@ impl TerminalEngine {
             events,
             title: String::new(),
             bell: false,
+            clipboard: None,
             cell_width: 1,
             cell_height: 1,
             default_foreground: Rgb {
@@ -241,8 +246,12 @@ impl TerminalEngine {
                         .as_bytes(),
                     );
                 }
-                Event::ClipboardLoad(_, _)
-                | Event::ClipboardStore(_, _)
+                // Windows has one clipboard, so the X11 primary selection
+                // (`p`/`s`) lands there too. An empty write would only erase
+                // what the user copied, so it is ignored.
+                Event::ClipboardStore(_, text) if !text.is_empty() => self.clipboard = Some(text),
+                Event::ClipboardStore(_, _)
+                | Event::ClipboardLoad(_, _)
                 | Event::MouseCursorDirty
                 | Event::CursorBlinkingChange
                 | Event::Wakeup
@@ -290,6 +299,11 @@ impl TerminalEngine {
     /// Returns whether the terminal rang the bell (`\x07`) since the last check.
     pub(crate) fn take_bell(&mut self) -> bool {
         std::mem::take(&mut self.bell)
+    }
+
+    /// Text a program asked to copy (OSC 52) since the last check; the latest write wins.
+    pub(crate) fn take_clipboard(&mut self) -> Option<String> {
+        self.clipboard.take()
     }
 
     pub(crate) fn modes(&self) -> TerminalModes {
@@ -374,6 +388,7 @@ impl TerminalEngine {
             .filter(|text| !text.is_empty())
     }
 
+    #[cfg(test)]
     pub(crate) fn visible_text(&self) -> String {
         self.term.bounds_to_string(
             self.viewport_point(0, 0),
@@ -958,6 +973,27 @@ mod tests {
             engine.snapshot().rows[0][0].fg,
             TerminalColor::Rgb(0x11, 0x22, 0x33)
         );
+    }
+
+    #[test]
+    fn osc52_writes_reach_the_clipboard_but_reads_and_empty_writes_do_not() {
+        let mut engine = TerminalEngine::new(4, 20);
+        assert_eq!(engine.take_clipboard(), None);
+        // "hello" then "world": the latest write in one burst wins.
+        assert!(
+            engine
+                .feed(b"\x1b]52;c;aGVsbG8=\x07\x1b]52;p;d29ybGQ=\x1b\\")
+                .is_empty()
+        );
+        assert_eq!(engine.take_clipboard().as_deref(), Some("world"));
+        assert_eq!(engine.take_clipboard(), None);
+        assert!(engine.feed(b"\x1b]52;c;?\x07").is_empty());
+        engine.feed(b"\x1b]52;c;\x07\x1b]52;c;not base64!\x07");
+        assert_eq!(engine.take_clipboard(), None);
+        // Multi-line Unicode survives intact, and the payload is never drawn.
+        engine.feed("\x1b]52;c;bGluZSAx4oCUCmxpbmUgMg==\x07".as_bytes());
+        assert_eq!(engine.take_clipboard().as_deref(), Some("line 1—\nline 2"));
+        assert!(engine.visible_text().trim().is_empty());
     }
 
     #[test]
