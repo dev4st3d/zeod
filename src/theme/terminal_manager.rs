@@ -81,7 +81,6 @@ pub(crate) const MENU_INSET: f32 = 4.0;
 pub(crate) const OPTION_ROW_HEIGHT: f32 = 30.0;
 pub(crate) const ROW_DETAIL_GAP: f32 = 2.0;
 pub(crate) const CHROME_LINE_HEIGHT: f32 = 20.0;
-pub(crate) const TECH_LINE_HEIGHT: f32 = 23.0;
 pub(crate) const TOOLTIP_MAX_WIDTH: f32 = 480.0;
 // Added to GPUI's fixed 500 ms delay for a total of two seconds.
 pub(crate) const TOOLTIP_EXTRA_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);

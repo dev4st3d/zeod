@@ -66,6 +66,83 @@ fn language_for_extension(extension: &str) -> Option<&'static str> {
     })
 }
 
+pub(crate) fn language_display_name(language: Option<&str>) -> &'static str {
+    match language {
+        Some("rust") => "Rust",
+        Some("javascript") => "JavaScript",
+        Some("typescript") => "TypeScript",
+        Some("tsx") => "TSX",
+        Some("json") => "JSON",
+        Some("python") => "Python",
+        Some("go") => "Go",
+        Some("c") => "C",
+        Some("cpp") => "C++",
+        Some("csharp") => "C#",
+        Some("java") => "Java",
+        Some("ruby") => "Ruby",
+        Some("scala") => "Scala",
+        Some("swift") => "Swift",
+        Some("zig") => "Zig",
+        Some("elixir") => "Elixir",
+        Some("html") => "HTML",
+        Some("css") => "CSS",
+        Some("markdown") => "Markdown",
+        Some("toml") => "TOML",
+        Some("yaml") => "YAML",
+        Some("sql") => "SQL",
+        Some("proto") => "Protobuf",
+        Some("graphql") => "GraphQL",
+        Some("bash") => "Shell",
+        Some("make") => "Makefile",
+        Some("cmake") => "CMake",
+        Some("diff") => "Diff",
+        Some("erb") => "ERB",
+        Some("ejs") => "EJS",
+        _ => "Plain Text",
+    }
+}
+
+/// Whole-document syntax tree for an editable buffer. Built off the UI thread
+/// and queried per visible line at paint time so theme switches are instant.
+pub(crate) struct DocumentHighlights {
+    highlighter: SyntaxHighlighter,
+    byte_len: usize,
+}
+
+impl DocumentHighlights {
+    pub(crate) fn parse(text: &str, language: &str) -> Self {
+        let mut highlighter = SyntaxHighlighter::new(language);
+        highlighter.update(None, &Rope::from_str(text));
+        Self {
+            highlighter,
+            byte_len: text.len(),
+        }
+    }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Styled byte ranges within `range` (document-absolute), ascending and
+    /// non-overlapping. Unstyled stretches are omitted.
+    pub(crate) fn styles(
+        &self,
+        range: Range<usize>,
+        theme: &HighlightTheme,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        let start = range.start.min(self.byte_len);
+        let end = range.end.min(self.byte_len);
+        if start >= end {
+            return Vec::new();
+        }
+        self.highlighter
+            .styles(&(start..end), theme)
+            .into_iter()
+            .filter(|(_, style)| *style != HighlightStyle::default())
+            .collect()
+    }
+}
+
 /// Lines of one text version joined for parsing. A line may be absent (for
 /// example, the old side of an added line) so line indexes stay aligned
 /// with the caller's rows.
