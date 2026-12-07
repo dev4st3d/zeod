@@ -10,6 +10,7 @@ use gpui::{
 };
 use gpui_component::scroll::{Scrollbar, ScrollbarShow};
 
+use super::controls::{FocusVisible, hover_label};
 use super::terminal_manager::{button, check_mark, text_tooltip};
 use crate::fonts;
 use crate::services::keymap::{self, Keymap, Shortcut, ShortcutGroup};
@@ -526,7 +527,7 @@ impl SettingsPanel {
                     .tooltip(text_tooltip("Close settings · Esc"))
                     .hover(|style| style.bg(theme::panel_hover()))
                     .active(|style| style.bg(theme::selection()))
-                    .focus(|style| style.border_color(theme::focus()))
+                    .focus_visible(|style| style.border_color(theme::focus()))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Closed)))
                     .child(
                         svg()
@@ -543,6 +544,7 @@ impl SettingsPanel {
             let active = self.tab == which;
             div()
                 .id(id)
+                .group(id)
                 .h_full()
                 .px(px(chrome::CONTROL_INSET))
                 .pt(px(2.0))
@@ -554,18 +556,12 @@ impl SettingsPanel {
                 } else {
                     gpui::rgba(0)
                 })
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
                 .text_color(if active { theme::bone() } else { theme::ash() })
                 .tab_index(0)
                 .cursor_pointer()
-                .hover(|style| style.text_color(theme::bone()))
-                .focus(|style| style.bg(theme::selection()))
+                .focus_visible(|style| style.bg(theme::selection()))
                 .on_click(cx.listener(move |view, _, _, cx| view.select_tab(which, cx)))
-                .child(label)
+                .child(hover_label(id, label))
         };
         div()
             .h(px(chrome::CONTROL_HEIGHT + chrome::SMALL_GAP))
@@ -639,7 +635,7 @@ impl SettingsPanel {
                                     .border_1()
                                     .border_color(theme::edge())
                                     .rounded(px(chrome::CONTROL_RADIUS))
-                                    .focus(|style| style.border_color(theme::focus()))
+                                    .focus_visible(|style| style.border_color(theme::focus()))
                                     .on_key_down(cx.listener(
                                         |view, event: &KeyDownEvent, _, cx| {
                                             view.on_family_key(event, cx)
@@ -660,7 +656,11 @@ impl SettingsPanel {
                                                 .gap(px(chrome::COMPACT_GAP))
                                                 .cursor_pointer()
                                                 .when(cursor, |row| row.bg(theme::selection()))
-                                                .hover(|style| style.bg(theme::panel_hover()))
+                                                .when(!cursor, |row| {
+                                                    row.hover(|style| {
+                                                        style.bg(theme::panel_hover())
+                                                    })
+                                                })
                                                 .on_click(cx.listener(
                                                     move |view, _, window, cx| {
                                                         window.focus(&view.family_focus);
@@ -816,7 +816,7 @@ impl SettingsPanel {
                                     theme::panel_hover()
                                 })
                             })
-                            .focus(|style| style.border_color(theme::focus()))
+                            .focus_visible(|style| style.border_color(theme::focus()))
                             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                                 if matches!(
                                     event.keystroke.key.as_str(),
@@ -928,7 +928,9 @@ impl SettingsPanel {
                         gpui::rgba(0)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(theme::panel_hover()))
+                    .when(!highlighted, |row| {
+                        row.hover(|style| style.bg(theme::panel_hover()))
+                    })
                     .on_click(
                         cx.listener(move |view, _, window, cx| {
                             view.choose_shell(index, window, cx)
@@ -1041,7 +1043,7 @@ impl SettingsPanel {
                             .border_1()
                             .border_color(gpui::rgba(0))
                             .rounded(px(chrome::CONTROL_RADIUS))
-                            .focus(|style| style.border_color(theme::focus()))
+                            .focus_visible(|style| style.border_color(theme::focus()))
                             .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
                                 view.on_shortcut_key(event, cx)
                             }))
@@ -1075,7 +1077,9 @@ impl SettingsPanel {
             .border_b_1()
             .border_color(theme::edge_soft())
             .when(selected, |row| row.bg(theme::selection()))
-            .hover(|style| style.bg(theme::panel_hover()))
+            .when(!selected, |row| {
+                row.hover(|style| style.bg(theme::panel_hover()))
+            })
             .when(selected && list_focused, |row| row.child(focus_bar()))
             .child(
                 div()
@@ -1190,7 +1194,7 @@ impl SettingsPanel {
                                     .border_1()
                                     .border_color(theme::edge())
                                     .rounded(px(chrome::CONTROL_RADIUS))
-                                    .focus(|style| style.border_color(theme::focus()))
+                                    .focus_visible(|style| style.border_color(theme::focus()))
                                     .on_key_down(cx.listener(
                                         |view, event: &KeyDownEvent, _, cx| {
                                             view.on_appearance_key(event, cx)
@@ -1214,7 +1218,11 @@ impl SettingsPanel {
                                                 .gap(px(chrome::COMPACT_GAP))
                                                 .cursor_pointer()
                                                 .when(cursor, |row| row.bg(theme::selection()))
-                                                .hover(|style| style.bg(theme::panel_hover()))
+                                                .when(!cursor, |row| {
+                                                    row.hover(|style| {
+                                                        style.bg(theme::panel_hover())
+                                                    })
+                                                })
                                                 .on_click(cx.listener(
                                                     move |view, _, window, cx| {
                                                         window.focus(&view.appearance_focus);
@@ -1469,7 +1477,7 @@ fn done_button() -> Stateful<Div> {
         .cursor_pointer()
         .hover(|style| style.bg(theme::accent_hover()))
         .active(|style| style.bg(theme::accent_pressed()))
-        .focus(|style| style.border_color(theme::bone()))
+        .focus_visible(|style| style.border_color(theme::bone()))
         .child("Done")
 }
 
@@ -1589,7 +1597,7 @@ fn step_button(
                 .hover(|style| style.bg(theme::panel_hover()))
                 .active(|style| style.bg(theme::selection()))
         })
-        .focus(|style| style.border_color(theme::focus()).bg(theme::panel_lift()))
+        .focus_visible(|style| style.border_color(theme::focus()).bg(theme::panel_lift()))
         .child(glyph)
 }
 
@@ -1651,7 +1659,7 @@ fn row_button(id: (&'static str, usize), label: &'static str) -> Stateful<Div> {
         .text_size(px(12.0))
         .text_color(theme::bone_dim())
         .cursor_pointer()
-        .hover(|style| style.bg(theme::panel_lift()).text_color(theme::bone()))
+        .hover(|style| style.bg(theme::panel_lift()))
         .active(|style| style.bg(theme::selection()))
         .child(label)
 }

@@ -7,9 +7,10 @@ use gpui::{
 use gpui_component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu, PopupMenuItem},
+    menu::DropdownMenu,
 };
 
+use super::controls::{FocusVisible, hover_label, menu_item};
 use crate::theme::terminal_manager as chrome;
 use crate::{
     services::checklist::{Checklist, Section},
@@ -378,7 +379,7 @@ impl ChecklistView {
                     continue;
                 }
                 let owner = owner.clone();
-                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                menu = menu.item(menu_item(label, None).on_click(move |_, window, cx| {
                     let owner = owner.clone();
                     window.defer(cx, move |window, cx| {
                         let _ = owner.update(cx, |view, cx| {
@@ -426,7 +427,7 @@ impl ChecklistView {
             .rounded(px(3.0))
             .when(task.is_none() && s > 0, |r| r.mt(px(16.0)))
             .when(selected, |r| r.bg(theme::selection()))
-            .hover(|r| r.bg(theme::panel_hover()))
+            .when(!selected, |r| r.hover(|r| r.bg(theme::panel_hover())))
             .on_click(cx.listener(move |view, _, window, cx| view.select(selection, window, cx)))
             // Keyboard position marker; it takes no space, so rows never shift.
             .when(selected && focused, |r| {
@@ -481,7 +482,7 @@ impl ChecklistView {
                                 .hover(|s| s.bg(theme::panel_lift()))
                                 .border_1()
                                 .border_color(gpui::transparent_black())
-                                .focus(|r| r.border_color(theme::focus()))
+                                .focus_visible(|r| r.border_color(theme::focus()))
                                 .tooltip(super::terminal_manager::text_tooltip(
                                     "Expand or collapse subtasks · Left/Right",
                                 ))
@@ -525,7 +526,7 @@ impl ChecklistView {
                             theme::ash()
                         })
                         .when(task.done, |r| r.bg(theme::success()))
-                        .focus(|r| r.border_color(theme::focus()))
+                        .focus_visible(|r| r.border_color(theme::focus()))
                         .tooltip(super::terminal_manager::text_tooltip(if task.done {
                             "Mark incomplete · Space"
                         } else {
@@ -604,7 +605,7 @@ impl ChecklistView {
                         .hover(|s| s.bg(theme::panel_lift()))
                         .border_1()
                         .border_color(gpui::transparent_black())
-                        .focus(|r| r.border_color(theme::focus()))
+                        .focus_visible(|r| r.border_color(theme::focus()))
                         .tooltip(super::terminal_manager::text_tooltip(
                             "Expand or collapse section · Left/Right",
                         ))
@@ -667,9 +668,9 @@ fn control(id: impl Into<ElementId>) -> Stateful<Div> {
         .text_color(theme::ash())
         .tab_index(0)
         .cursor_pointer()
-        .hover(|s| s.bg(theme::panel_hover()).text_color(theme::bone()))
+        .hover(|s| s.bg(theme::panel_hover()))
         .active(|s| s.bg(theme::selection()))
-        .focus(|s| s.border_color(theme::focus()).text_color(theme::bone()))
+        .focus_visible(|s| s.border_color(theme::focus()).text_color(theme::bone()))
 }
 
 /// Footer action lined up with the checkbox column, with its shortcut spelled out.
@@ -701,14 +702,14 @@ fn footer_action(
                 .text_color(theme::ash())
                 .group_hover(id, |s| s.text_color(theme::bone())),
         )
-        .child(label)
+        .child(hover_label(id, label))
         .child(
             div()
                 .ml_auto()
                 .flex_shrink_0()
                 .text_size(px(11.0))
                 .opacity(0.7)
-                .child(shortcut),
+                .child(hover_label(id, shortcut)),
         )
 }
 

@@ -13,9 +13,10 @@ use gpui::{
 };
 use gpui_component::{
     input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt, PopupMenu},
 };
 
+use super::controls::{FocusVisible, hover_label, menu_item};
 use super::file_editor::{FileEditor, FileEditorEvent};
 use super::image_viewer::{ImageViewer, ImageViewerEvent};
 use super::terminal_manager::{attention_mark, check_mark, text_tooltip};
@@ -1744,7 +1745,7 @@ impl Render for TerminalSession {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme::bone())
                                         .hover(|button| button.bg(theme::panel_hover()))
-                                        .focus(|button| {
+                                        .focus_visible(|button| {
                                             button
                                                 .bg(theme::panel_hover())
                                                 .text_color(theme::focus())
@@ -1803,7 +1804,7 @@ impl TerminalView {
                     .tab_index(0)
                     .cursor_pointer()
                     .hover(|button| button.bg(theme::panel_hover()))
-                    .focus(|button| button.border_color(theme::focus()))
+                    .focus_visible(|button| button.border_color(theme::focus()))
                     .tooltip(text_tooltip(format!("Open tabs · {}", entries.len())))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.set_tab_list_open(!view.tab_list_open, window, cx)
@@ -1914,7 +1915,7 @@ impl TerminalView {
                             theme::panel_hover()
                         })
                     })
-                    .focus(|row| row.border_color(theme::focus()))
+                    .focus_visible(|row| row.border_color(theme::focus()))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.tab_list_open = false;
                         view.select_tab(id, window, cx);
@@ -2192,7 +2193,7 @@ impl Render for TerminalView {
                                     .cursor_pointer()
                                     .hover(|style| style.bg(theme::panel_hover()))
                                     .active(|style| style.bg(theme::selection()))
-                                    .focus(|style| style.border_color(theme::focus()))
+                                    .focus_visible(|style| style.border_color(theme::focus()))
                                     .on_click(
                                         cx.listener(|view, _, window, cx| view.add_tab(window, cx)),
                                     )
@@ -2326,14 +2327,10 @@ fn workspace_tab(
         })
         .tab_index(0)
         .cursor_pointer()
-        .hover(|tab| {
-            if selected {
-                tab
-            } else {
-                tab.bg(theme::panel_hover()).text_color(theme::bone())
-            }
+        .when(!selected, |tab| {
+            tab.hover(|tab| tab.bg(theme::panel_hover()))
         })
-        .focus(|tab| tab.text_color(theme::focus()))
+        .focus_visible(|tab| tab.text_color(theme::focus()))
         .tooltip(text_tooltip(if shown && !selected {
             format!("{tooltip} · In a pane")
         } else {
@@ -2400,7 +2397,7 @@ fn workspace_tab(
                 .font_family(chrome::CHROME_FONT)
                 .text_size(px(12.0))
                 .font_weight(FontWeight::NORMAL)
-                .child(label)
+                .child(hover_label("workspace-tab", label))
                 .into_any_element(),
         })
         .when(attention, |tab| tab.child(attention_mark()))
@@ -2444,8 +2441,9 @@ fn workspace_tab(
                 .group_hover("workspace-tab", |button| button.visible())
                 .tab_index(0)
                 .cursor_pointer()
-                .hover(|button| button.bg(theme::panel_hover()).text_color(theme::bone()))
-                .focus(|button| {
+                .group("tab-close")
+                .hover(|button| button.bg(theme::panel_hover()))
+                .focus_visible(|button| {
                     button
                         .visible()
                         .bg(theme::panel_hover())
@@ -2471,6 +2469,7 @@ fn workspace_tab(
                         .path("icons/close.svg")
                         .size(px(12.0))
                         .text_color(theme::ash())
+                        .group_hover("tab-close", |style| style.text_color(theme::bone()))
                         .into_any_element()
                 }),
         );
@@ -2497,7 +2496,7 @@ fn tab_context_menu(
             let restart_owner = owner.clone();
             menu = menu
                 .item(
-                    PopupMenuItem::new("Rename tab…").on_click(move |_, window, cx| {
+                    menu_item("Rename tab…", None).on_click(move |_, window, cx| {
                         let owner = rename_owner.clone();
                         window.defer(cx, move |window, cx| {
                             let _ = owner.update(cx, |view, cx| {
@@ -2508,7 +2507,7 @@ fn tab_context_menu(
                     }),
                 )
                 .item(
-                    PopupMenuItem::new("Restart terminal").on_click(move |_, window, cx| {
+                    menu_item("Restart terminal", None).on_click(move |_, window, cx| {
                         let owner = restart_owner.clone();
                         window.defer(cx, move |window, cx| {
                             let _ = owner
@@ -2522,10 +2521,10 @@ fn tab_context_menu(
             let reveal_path = path.clone();
             menu = menu
                 .item(
-                    PopupMenuItem::new("Reveal in File Explorer")
+                    menu_item("Reveal in File Explorer", None)
                         .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
                 )
-                .item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
+                .item(menu_item("Copy path", None).on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         path.to_string_lossy().into_owned(),
                     ))
@@ -2535,16 +2534,14 @@ fn tab_context_menu(
         TabMenuKind::Diff => {}
     }
     let close_owner = owner.clone();
-    menu.item(
-        PopupMenuItem::new("Close tab").on_click(move |_, window, cx| {
-            let owner = close_owner.clone();
-            window.defer(cx, move |window, cx| {
-                let _ = owner.update(cx, |view, cx| view.close_tab(id, window, cx));
-            });
-        }),
-    )
+    menu.item(menu_item("Close tab", None).on_click(move |_, window, cx| {
+        let owner = close_owner.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = owner.update(cx, |view, cx| view.close_tab(id, window, cx));
+        });
+    }))
     .item(
-        PopupMenuItem::new("Close other tabs")
+        menu_item("Close other tabs", None)
             .disabled(!can_close_others)
             .on_click(move |_, window, cx| {
                 let owner = owner.clone();

@@ -8,6 +8,7 @@ use gpui::{
     div, img, prelude::*, px, svg,
 };
 
+use super::controls::{FocusVisible, hover_label};
 use super::terminal_manager::text_tooltip;
 use crate::services::project_files::{self, FileError, ImageKind, ImageSnapshot};
 use crate::theme;
@@ -268,22 +269,20 @@ impl Render for ImageViewer {
                                 .border_1()
                                 .border_color(theme::edge())
                                 .child(
-                                    mode_button("fit-image", fit)
+                                    mode_button("fit-image", "Fit", fit)
                                         .tooltip(text_tooltip("Fit image to pane"))
                                         .on_click(cx.listener(|viewer, _, _, cx| {
                                             viewer.fit = true;
                                             cx.notify();
-                                        }))
-                                        .child("Fit"),
+                                        })),
                                 )
                                 .child(
-                                    mode_button("actual-image", !fit)
+                                    mode_button("actual-image", "100%", !fit)
                                         .tooltip(text_tooltip("Show image at 100%"))
                                         .on_click(cx.listener(|viewer, _, _, cx| {
                                             viewer.fit = false;
                                             cx.notify();
-                                        }))
-                                        .child("100%"),
+                                        })),
                                 ),
                         )
                     })
@@ -303,7 +302,7 @@ impl Render for ImageViewer {
                             .cursor_pointer()
                             .tooltip(text_tooltip("Reload image"))
                             .hover(|button| button.bg(theme::panel_hover()))
-                            .focus(|button| button.border_color(theme::focus()))
+                            .focus_visible(|button| button.border_color(theme::focus()))
                             .on_click(cx.listener(|viewer, _, window, cx| viewer.load(window, cx)))
                             .child(
                                 svg()
@@ -440,12 +439,13 @@ fn chrome_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
         .line_height(px(chrome::CONTROL_LINE_HEIGHT))
         .text_color(theme::bone())
         .hover(|button| button.bg(theme::panel_hover()))
-        .focus(|button| button.bg(theme::panel_hover()).text_color(theme::focus()))
+        .focus_visible(|button| button.bg(theme::panel_hover()).text_color(theme::focus()))
 }
 
-fn mode_button(id: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
+fn mode_button(id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .group(id)
         .tab_index(0)
         .cursor_pointer()
         .flex_shrink_0()
@@ -464,8 +464,9 @@ fn mode_button(id: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
         } else {
             theme::ash()
         })
-        .hover(|button| button.bg(theme::panel_hover()).text_color(theme::bone()))
-        .focus(|button| button.border_color(theme::focus()))
+        .hover(|button| button.bg(theme::panel_hover()))
+        .focus_visible(|button| button.border_color(theme::focus()))
+        .child(hover_label(id, label))
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Theme, ThemeMode};
 
+use super::controls::{FocusVisible, hover_label};
 use super::terminal_manager::text_tooltip;
 use crate::services::accessibility;
 use crate::services::clipboard::{self, PasteContent};
@@ -172,6 +173,9 @@ impl FileEditor {
         component_theme.muted_foreground = theme::ash().into();
         component_theme.popover = theme::panel_lift().into();
         component_theme.popover_foreground = theme::bone().into();
+        // Menu highlights follow the workbench selection, not the library gray.
+        component_theme.accent = theme::selection().into();
+        component_theme.accent_foreground = theme::bone().into();
         component_theme.scrollbar = theme::canvas().into();
         component_theme.scrollbar_thumb = theme::edge().into();
         component_theme.scrollbar_thumb_hover = theme::ash().into();
@@ -1992,14 +1996,15 @@ impl FileEditor {
             .child(
                 div()
                     .id("status-cursor-pos")
+                    .group("status-cursor-pos")
                     .cursor_pointer()
                     .px(px(4.0))
                     .py(px(1.0))
                     .rounded(px(3.0))
-                    .hover(|el| el.bg(theme::panel_hover()).text_color(theme::bone()))
+                    .hover(|el| el.bg(theme::panel_hover()))
                     .tooltip(text_tooltip("Go to line (Ctrl+G)"))
                     .on_click(cx.listener(|editor, _, window, cx| editor.open_goto(window, cx)))
-                    .child(cursor_label),
+                    .child(hover_label("status-cursor-pos", cursor_label)),
             )
             .child(div().child(format!(
                 "{line_count} {}",
@@ -2009,30 +2014,32 @@ impl FileEditor {
             .child(
                 div()
                     .id("status-indent")
+                    .group("status-indent")
                     .cursor_pointer()
                     .px(px(4.0))
                     .py(px(1.0))
                     .rounded(px(3.0))
-                    .hover(|el| el.bg(theme::panel_hover()).text_color(theme::bone()))
+                    .hover(|el| el.bg(theme::panel_hover()))
                     .tooltip(text_tooltip(
                         "Cycle indentation (Spaces: 2 / Spaces: 4 / Tabs: 4)",
                     ))
                     .on_click(cx.listener(|editor, _, _, cx| editor.cycle_indent(cx)))
-                    .child(indent_label),
+                    .child(hover_label("status-indent", indent_label)),
             )
             .child(div().child(line_ending))
             .child(div().child(encoding))
             .child(
                 div()
                     .id("status-wrap")
+                    .group("status-wrap")
                     .cursor_pointer()
                     .px(px(4.0))
                     .py(px(1.0))
                     .rounded(px(3.0))
-                    .hover(|el| el.bg(theme::panel_hover()).text_color(theme::bone()))
+                    .hover(|el| el.bg(theme::panel_hover()))
                     .tooltip(text_tooltip("Toggle word wrap (Alt+Z)"))
                     .on_click(cx.listener(|editor, _, _, cx| editor.toggle_soft_wrap(cx)))
-                    .child(wrap_label),
+                    .child(hover_label("status-wrap", wrap_label)),
             )
             .child(div().text_color(theme::bone()).child(language_label))
     }
@@ -2071,7 +2078,7 @@ fn header_icon_button(
         .rounded(px(chrome::CONTROL_RADIUS))
         .when(active, |el| el.bg(theme::panel_hover()))
         .hover(|el| el.bg(theme::panel_hover()))
-        .focus(|el| el.bg(theme::panel_hover()))
+        .focus_visible(|el| el.bg(theme::panel_hover()))
         .tooltip(text_tooltip(tip))
         .on_click(on_click)
         .child(svg().path(icon_path).size(px(14.0)).text_color(if active {
@@ -2091,6 +2098,7 @@ fn header_text_button(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .group(id)
         .tab_index(0)
         .h(px(24.0))
         .px(px(8.0))
@@ -2115,12 +2123,18 @@ fn header_text_button(
         })
         .when(enabled, |el| {
             el.cursor_pointer()
-                .hover(|el| el.bg(theme::panel_hover()).text_color(theme::bone()))
-                .focus(|el| el.bg(theme::panel_hover()).text_color(theme::focus()))
+                .hover(|el| el.bg(theme::panel_hover()))
+                .focus_visible(|el| el.bg(theme::panel_hover()).text_color(theme::focus()))
                 .on_click(on_click)
         })
         .tooltip(text_tooltip(tip))
-        .child(label)
+        .map(|el| {
+            if enabled {
+                el.child(hover_label(id, label))
+            } else {
+                el.child(label)
+            }
+        })
 }
 
 fn utf16_byte_range(text: &str, range: Range<usize>) -> Range<usize> {
@@ -2396,7 +2410,7 @@ impl Render for FileEditor {
                                 .line_height(px(chrome::CONTROL_LINE_HEIGHT))
                                 .text_color(theme::bone())
                                 .hover(|button| button.bg(theme::panel_hover()))
-                                .focus(|button| {
+                                .focus_visible(|button| {
                                     button.bg(theme::panel_hover()).text_color(theme::focus())
                                 })
                                 .on_click(cx.listener(move |editor, _, window, cx| {

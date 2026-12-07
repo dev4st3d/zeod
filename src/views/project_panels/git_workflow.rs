@@ -1,5 +1,6 @@
 pub(super) use super::git_history::HistoryState;
 use super::*;
+use crate::views::controls::FocusVisible;
 use project_git::ReviewAction;
 
 enum WriteAction {
@@ -422,7 +423,7 @@ pub(super) fn git_control(
                 .tab_index(0)
                 .cursor_pointer()
                 .hover(|style| style.bg(theme::panel_hover()))
-                .focus(|style| style.border_color(theme::focus()))
+                .focus_visible(|style| style.border_color(theme::focus()))
         })
         .when_some(icon, |control, icon| {
             control.child(svg().path(icon).size(px(14.0)).text_color(theme::ash()))
@@ -467,7 +468,7 @@ fn git_primary(
                         .bg(theme::accent_hover())
                         .border_color(theme::accent_hover())
                 })
-                .focus(|style| style.border_color(theme::on_accent()))
+                .focus_visible(|style| style.border_color(theme::on_accent()))
         })
         .when(!enabled, |button| button.border_color(theme::edge()))
         .child(
@@ -1042,7 +1043,7 @@ impl GitPanel {
                                 })
                             })
                             .active(|style| style.bg(theme::selection()))
-                            .focus(|style| style.border_color(theme::focus()))
+                            .focus_visible(|style| style.border_color(theme::focus()))
                     })
                     .tooltip(text_tooltip(format!("Switch branch · B\n{branch}")))
                     .on_click(cx.listener(|view, _, window, cx| {
@@ -1217,7 +1218,9 @@ impl GitPanel {
                     })
                     .when(enabled, |row| {
                         row.cursor_pointer()
-                            .hover(|style| style.bg(theme::panel_hover()).text_color(theme::bone()))
+                            .when(!highlighted, |row| {
+                                row.hover(|style| style.bg(theme::panel_hover()))
+                            })
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 window.focus(&view.focus);
                                 view.choose_branch(chosen.clone(), cx)
@@ -1271,7 +1274,9 @@ impl GitPanel {
                                     .text_color(theme::bone())
                                     .when(enabled, |row| {
                                         row.cursor_pointer()
-                                            .hover(|style| style.bg(theme::panel_hover()))
+                                            .when(!highlighted, |row| {
+                                                row.hover(|style| style.bg(theme::panel_hover()))
+                                            })
                                             .on_click(cx.listener(|view, _, window, cx| {
                                                 view.begin_create_branch(window, cx)
                                             }))
@@ -1617,8 +1622,8 @@ impl GitPanel {
                 button
                     .tab_index(0)
                     .cursor_pointer()
-                    .hover(|style| style.bg(theme::panel_hover()).text_color(theme::bone()))
-                    .focus(|style| style.border_color(theme::focus()))
+                    .hover(|style| style.bg(theme::panel_hover()))
+                    .focus_visible(|style| style.border_color(theme::focus()))
                     .on_click(cx.listener(|view, _, window, cx| view.pull_current(window, cx)))
             })
             .child(
@@ -1657,8 +1662,8 @@ impl GitPanel {
                 button
                     .tab_index(0)
                     .cursor_pointer()
-                    .hover(|style| style.bg(theme::panel_hover()).text_color(theme::bone()))
-                    .focus(|style| style.border_color(theme::focus()))
+                    .hover(|style| style.bg(theme::panel_hover()))
+                    .focus_visible(|style| style.border_color(theme::focus()))
                     .on_click(
                         cx.listener(|view, _, window, cx| view.push_current(None, window, cx)),
                     )

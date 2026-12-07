@@ -11,6 +11,7 @@ use super::{MAX_TERMINAL_TABS, TabEntry, TerminalPanelEvent, TerminalView, Works
 use crate::services::terminal_grid::{self, Axis, Direction, SHAPES, TerminalGrid};
 use crate::theme;
 use crate::theme::terminal_manager as chrome;
+use crate::views::controls::FocusVisible;
 use crate::views::terminal_manager::{check_mark, text_tooltip};
 
 /// Labels for [`SHAPES`], in the same order.
@@ -451,7 +452,7 @@ impl TerminalView {
             .when(entry.is_some(), |header| {
                 header.cursor(CursorStyle::OpenHand)
             })
-            .focus(|header| header.text_color(theme::focus()))
+            .focus_visible(|header| header.text_color(theme::focus()))
             .tooltip(text_tooltip(tooltip))
             .on_click(cx.listener(move |view, _, window, cx| view.activate_pane(index, window, cx)))
             .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
@@ -527,7 +528,7 @@ impl TerminalView {
                             .cursor_pointer()
                             .tab_index(0)
                             .hover(|button| button.bg(theme::panel_hover()))
-                            .focus(|button| button.visible().bg(theme::panel_hover()))
+                            .focus_visible(|button| button.visible().bg(theme::panel_hover()))
                             .tooltip(text_tooltip("Close pane"))
                             // Keep the title bar from starting a drag or taking the click.
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -619,7 +620,9 @@ impl TerminalView {
                         .tab_index(0)
                         .cursor_pointer()
                         .hover(|button| button.bg(theme::panel_hover()))
-                        .focus(|button| button.bg(theme::panel_hover()).text_color(theme::focus()))
+                        .focus_visible(|button| {
+                            button.bg(theme::panel_hover()).text_color(theme::focus())
+                        })
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.add_terminal_to_pane(index, window, cx)
                         }))
@@ -681,7 +684,7 @@ impl TerminalView {
             .tab_index(0)
             .hover(|divider| divider.bg(wash(theme::focus(), 0.45)))
             .active(|divider| divider.bg(wash(theme::focus(), 0.7)))
-            .focus(|divider| divider.bg(theme::focus()))
+            .focus_visible(|divider| divider.bg(theme::focus()))
             .tooltip(text_tooltip(if column {
                 "Resize panes · Left/Right arrows · Home to equalize"
             } else {
@@ -743,7 +746,7 @@ impl TerminalView {
                     .tab_index(0)
                     .cursor_pointer()
                     .hover(|button| button.bg(theme::panel_hover()))
-                    .focus(|button| button.border_color(theme::focus()))
+                    .focus_visible(|button| button.border_color(theme::focus()))
                     .tooltip(text_tooltip(format!("Pane layout · {label}")))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.set_layout_menu_open(!view.layout_menu_open, window, cx)
@@ -846,7 +849,9 @@ impl TerminalView {
                         })
                         .when(selected, |row| row.bg(theme::selection()))
                         .cursor_pointer()
-                        .hover(|row| row.bg(theme::panel_hover()))
+                        .when(!selected, |row| {
+                            row.hover(|row| row.bg(theme::panel_hover()))
+                        })
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.set_grid_shape(cols, rows, window, cx)
                         }))

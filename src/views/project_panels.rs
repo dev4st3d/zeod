@@ -2,9 +2,10 @@
 
 use super::terminal::TerminalView;
 use crate::services::file_operations::{self, Operation};
+use crate::views::controls::FocusVisible;
 use gpui::{ClipboardItem, Entity, ExternalPaths, MouseButton, Subscription, Task, WeakEntity};
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::{PopupMenu, PopupMenuItem};
+use gpui_component::menu::PopupMenu;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::AtomicBool};
@@ -1753,7 +1754,7 @@ pub(super) fn icon_control(
         .tab_index(0)
         .cursor_pointer()
         .hover(|style| style.bg(theme::panel_hover()))
-        .focus(|style| style.border_color(theme::focus()))
+        .focus_visible(|style| style.border_color(theme::focus()))
         .tooltip(text_tooltip(label))
         .child(
             svg()

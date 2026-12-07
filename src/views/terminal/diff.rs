@@ -13,6 +13,7 @@ use gpui_component::Theme;
 use crate::services::project_git::{DiffContent, DiffKind, ReviewAction, ReviewFile};
 use crate::syntax::{self, LineHighlights, LineSource};
 use crate::theme::{self, terminal_manager as chrome};
+use crate::views::controls::{FocusVisible, hover_label};
 use crate::views::terminal_manager::text_tooltip;
 
 const ROW_HEIGHT: f32 = 22.0;
@@ -918,6 +919,7 @@ impl DiffView {
         let count = self.folds[fold].rows.len();
         div()
             .id(("diff-fold", fold))
+            .group("diff-fold")
             .debug_selector(move || format!("diff-fold-{fold}"))
             .h(px(ROW_HEIGHT))
             .w_full()
@@ -933,17 +935,21 @@ impl DiffView {
             .text_color(theme::ash())
             .tab_index(0)
             .cursor_pointer()
-            .hover(|style| style.bg(theme::panel_hover()).text_color(theme::bone()))
-            .focus(|style| style.border_color(theme::focus()))
+            .hover(|style| style.bg(theme::panel_hover()))
+            .focus_visible(|style| style.border_color(theme::focus()))
             .child(
                 svg()
                     .path("icons/chevron-down.svg")
                     .size(px(12.0))
-                    .text_color(theme::ash()),
+                    .text_color(theme::ash())
+                    .group_hover("diff-fold", |style| style.text_color(theme::bone())),
             )
-            .child(format!(
-                "Show {count} unchanged line{}",
-                if count == 1 { "" } else { "s" }
+            .child(hover_label(
+                "diff-fold",
+                format!(
+                    "Show {count} unchanged line{}",
+                    if count == 1 { "" } else { "s" }
+                ),
             ))
             .on_click(cx.listener(move |view, _, _, cx| view.expand_fold(fold, cx)))
             .into_any_element()
@@ -997,7 +1003,7 @@ impl DiffView {
                     .tab_index(0)
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::panel_hover()))
-                    .focus(|style| style.border_color(theme::focus()))
+                    .focus_visible(|style| style.border_color(theme::focus()))
             })
     }
 }

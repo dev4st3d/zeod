@@ -3,7 +3,7 @@
 use gpui_component::{
     button::{Button, ButtonVariants},
     input::{InputEvent, InputState},
-    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu},
 };
 use std::path::PathBuf;
 
@@ -14,6 +14,9 @@ use gpui::{
 };
 
 use super::checklist::ChecklistView;
+use super::controls::{
+    FocusVisible, hover_label, keyboard_in_use, menu_item, watch_keyboard, watch_pointer,
+};
 use super::project_panels::{FilesPanel, GitPanel, ProjectPanelEvent};
 use super::settings::{SettingsEvent, SettingsPanel};
 use super::shortcuts;
@@ -158,6 +161,7 @@ impl TerminalManager {
         shortcuts::bind_group(cx, ShortcutGroup::Workbench);
         SettingsPanel::bind_keys(cx);
         shortcuts::disable_shift_tab(cx);
+        watch_keyboard(cx);
     }
 
     pub(crate) fn new(
@@ -1399,7 +1403,7 @@ impl TerminalManager {
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::panel_lift()))
                     .active(|s| s.bg(theme::selection()))
-                    .focus(|s| s.bg(theme::selection()))
+                    .focus_visible(|s| s.bg(theme::selection()))
                     .on_click(cx.listener(|view, _, window, cx| view.toggle_checklist(window, cx)))
             })
             .when(!enabled, |b| b.opacity(0.5))
@@ -1645,6 +1649,7 @@ impl TerminalManager {
                 let menu_path = project.path.clone();
                 let tab = div()
                     .id(("project-tab", index))
+                    .group("project-tab")
                     .debug_selector(move || format!("project-tab-{index}"))
                     .h_full()
                     .max_w(px(chrome::PROJECT_TAB_MAX_WIDTH))
@@ -1663,31 +1668,39 @@ impl TerminalManager {
                     .font_family(chrome::CHROME_FONT)
                     .text_size(px(chrome::TITLEBAR_TEXT_SIZE))
                     .line_height(px(chrome::CHROME_LINE_HEIGHT))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
                     .text_color(if active { theme::bone() } else { theme::ash() })
                     .tooltip(text_tooltip(tooltip))
                     .when(!available, |tab| tab.opacity(0.55))
                     .when(available, |tab| {
                         tab.tab_index(0)
                             .cursor_pointer()
-                            .hover(|style| style.bg(theme::panel_hover()).text_color(theme::bone()))
+                            .hover(|style| style.bg(theme::panel_hover()))
                             .active(|style| style.bg(theme::selection()))
-                            .focus(|style| style.bg(theme::selection()).text_color(theme::bone()))
+                            .focus_visible(|style| {
+                                style.bg(theme::selection()).text_color(theme::bone())
+                            })
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.select_project(index, window, cx)
+                                // Re-clicking the current project switches nothing, but
+                                // typing should still reach its terminal afterwards.
+                                if active {
+                                    view.focus_active(window, cx)
+                                } else {
+                                    view.select_project(index, window, cx)
+                                }
                             }))
                     })
-                    .child(div().min_w_0().truncate().child(name))
+                    .map(|tab| {
+                        if available {
+                            tab.child(hover_label("project-tab", name).truncate())
+                        } else {
+                            tab.child(div().min_w_0().truncate().child(name))
+                        }
+                    })
                     .when_some(changes, |tab, changes| {
                         tab.child(
                             div()
                                 .flex_shrink_0()
                                 .font_family(theme::mono())
-                                .font_weight(FontWeight::NORMAL)
                                 .text_size(px(chrome::DETAIL_TEXT_SIZE))
                                 .text_color(if active { theme::focus() } else { theme::ash() })
                                 .child(changes.to_string()),
@@ -1778,7 +1791,7 @@ impl TerminalManager {
                                         })
                                     })
                                     .active(|style| style.bg(theme::selection()))
-                                    .focus(|style| style.border_color(theme::focus()))
+                                    .focus_visible(|style| style.border_color(theme::focus()))
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.selector_open = !view.selector_open;
                                         view.selector_selected = view
@@ -1978,7 +1991,14 @@ impl TerminalManager {
                                 ))
                         })
                         .tooltip(text_tooltip(tooltip))
-                        .child(div().min_w_0().truncate().child(status))
+                        .map(|segment| {
+                            // An actionable message keeps its own color on hover.
+                            if actionable {
+                                segment.child(div().min_w_0().truncate().child(status))
+                            } else {
+                                segment.child(hover_label("update-message", status).truncate())
+                            }
+                        })
                 })
                 .child(
                     div()
@@ -1994,13 +2014,13 @@ impl TerminalManager {
                                     let owner = owner.clone();
                                     let settings_owner = owner.clone();
                                     let menu = menu.item(
-                                        PopupMenuItem::new(format!(
-                                            "Zeod {}",
-                                            app_update::CURRENT_VERSION
-                                        ))
+                                        menu_item(
+                                            format!("Zeod {}", app_update::CURRENT_VERSION),
+                                            None,
+                                        )
                                         .disabled(true),
                                     );
-                                    let menu = menu.item(PopupMenuItem::new("Settings…").on_click(
+                                    let menu = menu.item(menu_item("Settings…", None).on_click(
                                         move |_, window, cx| {
                                             let owner = settings_owner.clone();
                                             window.defer(cx, move |window, cx| {
@@ -2021,14 +2041,12 @@ impl TerminalManager {
                                         }
                                         _ => ("Update in progress…", false),
                                     };
-                                    menu.item(
-                                        PopupMenuItem::new(label).disabled(!enabled).on_click(
-                                            move |_, window, cx| {
-                                                let owner = owner.clone();
-                                                window.defer(cx, move |window, cx| {
-                                                    let _ = owner.update(cx, |view, cx| match view
-                                                        .update_state
-                                                    {
+                                    menu.item(menu_item(label, None).disabled(!enabled).on_click(
+                                        move |_, window, cx| {
+                                            let owner = owner.clone();
+                                            window.defer(cx, move |window, cx| {
+                                                let _ = owner.update(cx, |view, cx| {
+                                                    match view.update_state {
                                                         UpdateState::Available(_) => {
                                                             view.prepare_and_restart(window, cx)
                                                         }
@@ -2040,11 +2058,11 @@ impl TerminalManager {
                                                             view.check_for_updates(window, cx)
                                                         }
                                                         _ => {}
-                                                    });
+                                                    }
                                                 });
-                                            },
-                                        ),
-                                    )
+                                            });
+                                        },
+                                    ))
                                 }),
                         ),
                 )
@@ -2052,7 +2070,7 @@ impl TerminalManager {
         )
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self
             .active_project()
             .map_or(SidebarTab::Projects, |project| project.sidebar_tab);
@@ -2064,7 +2082,7 @@ impl TerminalManager {
         let content = match (tab, self.active_project()) {
             (SidebarTab::Files, Some(project)) => project.files.clone().into_any_element(),
             (SidebarTab::Git, Some(project)) => project.git.clone().into_any_element(),
-            _ => self.projects_panel(cx).into_any_element(),
+            _ => self.projects_panel(window, cx).into_any_element(),
         };
         div()
             .w(px(self.sidebar_width))
@@ -2117,17 +2135,10 @@ impl TerminalManager {
                                 } else {
                                     theme::ash()
                                 })
-                                .font_weight(if tab == item {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
                                 .tab_index(0)
                                 .cursor_pointer()
-                                .hover(|style| {
-                                    style.bg(theme::panel_hover()).text_color(theme::bone())
-                                })
-                                .focus(|style| {
+                                .hover(|style| style.bg(theme::panel_hover()))
+                                .focus_visible(|style| {
                                     style.bg(theme::selection()).border_color(theme::focus())
                                 })
                                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -2152,7 +2163,7 @@ impl TerminalManager {
                                             })
                                         }),
                                 )
-                                .child(label)
+                                .child(hover_label("sidebar-tab", label))
                                 .when(item == SidebarTab::Git, |item| {
                                     item.when_some(changed, |item, count| {
                                         item.child(
@@ -2183,6 +2194,7 @@ impl TerminalManager {
             .as_ref()
             .map(|workspace| workspace.projects.clone())
             .unwrap_or_default();
+        let add_selected = self.selector_selected == entries.len();
         div()
             .id("project-selector-menu")
             .track_focus(&self.selector_focus)
@@ -2267,10 +2279,13 @@ impl TerminalManager {
                         gpui::rgba(0)
                     })
                     .cursor_pointer()
-                    .when(self.selector_selected == index, |row| {
-                        row.bg(theme::selection())
+                    .map(|row| {
+                        if self.selector_selected == index {
+                            row.bg(theme::selection())
+                        } else {
+                            row.hover(|style| style.bg(theme::panel_hover()))
+                        }
                     })
-                    .hover(|style| style.bg(theme::panel_hover()))
                     .tooltip(text_tooltip(project.path.to_string_lossy().into_owned()))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.select_project(index, window, cx)
@@ -2332,17 +2347,14 @@ impl TerminalManager {
                             .rounded(px(chrome::CONTROL_RADIUS))
                             .border_1()
                             .border_color(gpui::rgba(0))
-                            .when(
-                                self.selector_selected
-                                    == self
-                                        .workspace
-                                        .as_ref()
-                                        .map_or(0, |workspace| workspace.projects.len()),
-                                |row| row.bg(theme::selection()).border_color(theme::focus()),
-                            )
+                            .when(add_selected, |row| {
+                                row.bg(theme::selection()).border_color(theme::focus())
+                            })
                             .when(!self.picker_pending, |row| {
                                 row.cursor_pointer()
-                                    .hover(|style| style.bg(theme::panel_hover()))
+                                    .when(!add_selected, |row| {
+                                        row.hover(|style| style.bg(theme::panel_hover()))
+                                    })
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.choose_project(window, cx)
                                     }))
@@ -2576,8 +2588,10 @@ impl TerminalManager {
         }
     }
 
-    fn projects_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn projects_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut rows = Vec::new();
+        // The list itself holds focus during arrow-key navigation.
+        let list_focused = self.sidebar_focus.is_focused(window) && keyboard_in_use();
         let available = self.workspace.is_some()
             && !self.prompt_pending
             && !self.close_after_save
@@ -2637,7 +2651,11 @@ impl TerminalManager {
                     .items_center()
                     .gap(px(chrome::GAP))
                     .border_1()
-                    .border_color(gpui::rgba(0x00000000))
+                    .border_color(if selected && list_focused {
+                        theme::focus()
+                    } else {
+                        gpui::rgba(0)
+                    })
                     .rounded(px(chrome::CONTROL_RADIUS))
                     .bg(if selected {
                         theme::selection()
@@ -2653,7 +2671,7 @@ impl TerminalManager {
                         })
                     })
                     .active(|style| style.bg(theme::selection()))
-                    .focus(|style| style.border_color(theme::focus()))
+                    .focus_visible(|style| style.border_color(theme::focus()))
                     .tooltip(text_tooltip(project.path.to_string_lossy().into_owned()))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.select_project(index, window, cx)
@@ -2778,7 +2796,6 @@ impl TerminalManager {
             .bg(theme::floor())
             .flex()
             .flex_col()
-            .focus(|style| style.border_color(theme::focus()))
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if !view.sidebar_focus.is_focused(window) {
                     return;
@@ -2896,7 +2913,7 @@ fn project_menu(
     let terminal_owner = owner.clone();
     let reveal_path = path.clone();
     menu.item(
-        PopupMenuItem::new("Open project").on_click(move |_, window, cx| {
+        menu_item("Open project", None).on_click(move |_, window, cx| {
             let owner = open_owner.clone();
             window.defer(cx, move |window, cx| {
                 let _ = owner.update(cx, |view, cx| view.select_project(index, window, cx));
@@ -2904,7 +2921,7 @@ fn project_menu(
         }),
     )
     .item(
-        PopupMenuItem::new("New terminal").on_click(move |_, window, cx| {
+        menu_item("New terminal", None).on_click(move |_, window, cx| {
             let owner = terminal_owner.clone();
             window.defer(cx, move |window, cx| {
                 let _ = owner.update(cx, |view, cx| {
@@ -2921,17 +2938,17 @@ fn project_menu(
     )
     .separator()
     .item(
-        PopupMenuItem::new("Reveal in File Explorer")
+        menu_item("Reveal in File Explorer", None)
             .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
     )
-    .item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
+    .item(menu_item("Copy path", None).on_click(move |_, _, cx| {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(
             path.to_string_lossy().into_owned(),
         ))
     }))
     .separator()
     .item(
-        PopupMenuItem::new("Remove from Zeod…")
+        menu_item("Remove from Zeod…", None)
             .disabled(!can_remove)
             .on_click(move |_, window, cx| {
                 let owner = owner.clone();
@@ -3006,8 +3023,8 @@ fn status_segment(id: &'static str) -> gpui::Stateful<gpui::Div> {
         .rounded(px(chrome::CONTROL_RADIUS))
         .tab_index(0)
         .cursor_pointer()
-        .hover(|style| style.bg(theme::panel_hover()).text_color(theme::bone()))
-        .focus(|style| style.bg(theme::selection()).text_color(theme::bone()))
+        .hover(|style| style.bg(theme::panel_hover()))
+        .focus_visible(|style| style.bg(theme::selection()).text_color(theme::bone()))
 }
 
 pub(super) fn button(
@@ -3041,9 +3058,9 @@ pub(super) fn button(
             button
                 .tab_index(0)
                 .cursor_pointer()
-                .hover(|style| style.bg(theme::panel_hover()).text_color(theme::bone()))
+                .hover(|style| style.bg(theme::panel_hover()))
                 .active(|style| style.bg(theme::panel_lift()))
-                .focus(|style| style.border_color(theme::focus()).bg(theme::panel_lift()))
+                .focus_visible(|style| style.border_color(theme::focus()).bg(theme::panel_lift()))
         })
         .child(label)
 }
@@ -3071,7 +3088,7 @@ fn sidebar_toggle(enabled: bool, cx: &mut Context<TerminalManager>) -> impl Into
                 .cursor_pointer()
                 .hover(|style| style.bg(theme::panel_hover()))
                 .active(|style| style.bg(theme::selection()))
-                .focus(|style| style.border_color(theme::focus()))
+                .focus_visible(|style| style.border_color(theme::focus()))
                 .on_click(cx.listener(|view, _, window, cx| view.toggle_sidebar(window, cx)))
         })
         .child(
@@ -3107,11 +3124,11 @@ fn window_control(
         .cursor_pointer()
         .tooltip(text_tooltip(label))
         .hover(move |style| {
-            if close {
-                style.bg(theme::error()).text_color(theme::on_accent())
+            style.bg(if close {
+                theme::error()
             } else {
-                style.bg(theme::panel_lift()).text_color(theme::bone())
-            }
+                theme::panel_lift()
+            })
         })
         .active(move |style| {
             if close {
@@ -3120,7 +3137,7 @@ fn window_control(
                 style.bg(theme::selection())
             }
         })
-        .focus(|style| style.border_color(theme::focus()).text_color(theme::bone()))
+        .focus_visible(|style| style.border_color(theme::focus()).text_color(theme::bone()))
         // GPUI 0.2.2 SVG painting requires an explicit color on the SVG itself.
         .child(
             svg()
@@ -3292,6 +3309,7 @@ impl Render for TerminalManager {
             .font_weight(FontWeight::NORMAL)
             .text_size(px(chrome::CHROME_TEXT_SIZE))
             .line_height(px(chrome::CHROME_LINE_HEIGHT))
+            .child(watch_pointer())
             .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
                 if view.resizing_sidebar {
                     if let Some(workspace) = &mut view.workspace {
@@ -3414,7 +3432,7 @@ impl Render for TerminalManager {
                                 .relative()
                                 .h_full()
                                 .flex_shrink_0()
-                                .child(self.sidebar(cx))
+                                .child(self.sidebar(window, cx))
                                 .child(
                                     div()
                                         .id("sidebar-resize")
@@ -3428,7 +3446,7 @@ impl Render for TerminalManager {
                                         .tooltip(text_tooltip(
                                             "Resize sidebar · Left/Right arrows · Home to reset",
                                         ))
-                                        .focus(|style| style.bg(theme::edge_hard()))
+                                        .focus_visible(|style| style.bg(theme::edge_hard()))
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
                                             cx.listener(|view, _, _, cx| {
@@ -3629,28 +3647,23 @@ impl Render for TerminalManager {
                                             }),
                                     )
                                     .child(
-                                        div()
-                                            .min_w_0()
+                                        hover_label("status-branch", branch)
                                             .truncate()
-                                            .font_family(theme::mono())
-                                            .child(branch),
+                                            .font_family(theme::mono()),
                                     )
                                     .when_some(
                                         sync.filter(|(ahead, behind)| *ahead + *behind > 0),
                                         |segment, (ahead, behind)| {
+                                            let counts = [("↑", ahead), ("↓", behind)]
+                                                .into_iter()
+                                                .filter(|(_, count)| *count > 0)
+                                                .map(|(arrow, count)| format!("{arrow}{count}"))
+                                                .collect::<Vec<_>>()
+                                                .join(" ");
                                             segment.child(
-                                                div()
+                                                hover_label("status-branch", counts)
                                                     .flex_shrink_0()
-                                                    .font_family(theme::mono())
-                                                    .when(ahead > 0, |sync| {
-                                                        sync.child(format!("↑{ahead}"))
-                                                    })
-                                                    .when(ahead > 0 && behind > 0, |sync| {
-                                                        sync.child(" ")
-                                                    })
-                                                    .when(behind > 0, |sync| {
-                                                        sync.child(format!("↓{behind}"))
-                                                    }),
+                                                    .font_family(theme::mono()),
                                             )
                                         },
                                     ),
@@ -3673,9 +3686,12 @@ impl Render for TerminalManager {
                                             .on_click(cx.listener(|view, _, window, cx| {
                                                 view.open_git_sidebar(window, cx)
                                             }))
-                                            .child(format!(
-                                                "{count} change{}",
-                                                if count == 1 { "" } else { "s" }
+                                            .child(hover_label(
+                                                "status-changes",
+                                                format!(
+                                                    "{count} change{}",
+                                                    if count == 1 { "" } else { "s" }
+                                                ),
                                             )),
                                     )
                                 },
@@ -3705,9 +3721,12 @@ impl Render for TerminalManager {
                                                 style.text_color(theme::bone())
                                             }),
                                     )
-                                    .child(format!(
-                                        "{terminal_count} terminal{}",
-                                        if terminal_count == 1 { "" } else { "s" }
+                                    .child(hover_label(
+                                        "status-terminals",
+                                        format!(
+                                            "{terminal_count} terminal{}",
+                                            if terminal_count == 1 { "" } else { "s" }
+                                        ),
                                     )),
                             )
                             .when_some(save_status, |footer, status| {
@@ -3980,6 +3999,43 @@ mod tests {
             theme::set_appearance(original);
             super::super::file_editor::FileEditor::apply_appearance(cx);
         });
+    }
+
+    #[gpui::test]
+    fn pressing_the_current_project_tab_keeps_its_size_and_returns_focus(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(super::super::file_editor::FileEditor::initialize);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let mut view = fixture(cx);
+            view.workspace.as_mut().unwrap().projects[0].path = "zeod".into();
+            view.push_terminal("zeod".into(), 1, 0, window, cx);
+            view
+        });
+        cx.simulate_resize(gpui::size(px(1000.0), px(600.0)));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let resting = cx.debug_bounds("project-tab-0").unwrap();
+
+        // The press focuses the tab. Test text width follows font size, so a
+        // lost text style shows up as a wider tab.
+        cx.simulate_mouse_down(
+            resting.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("project-tab-0").unwrap(), resting);
+        let pressed = cx.update(|window, cx| window.focused(cx));
+
+        cx.simulate_mouse_up(
+            resting.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.focused(cx)) != pressed);
     }
 
     #[gpui::test]

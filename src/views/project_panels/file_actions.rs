@@ -1,4 +1,5 @@
 use super::*;
+use crate::views::controls::{FocusVisible, hover_label, menu_item};
 use gpui_component::input::{Input, InputEvent};
 use notify::Watcher;
 use std::{sync::atomic::Ordering, time::Duration};
@@ -641,7 +642,7 @@ impl FilesPanel {
             _ => None,
         };
         menu.when_some(many, |menu, count| {
-            menu.item(PopupMenuItem::label(format!("{count} items selected")))
+            menu.item(menu_item(format!("{count} items selected"), None).disabled(true))
                 .separator()
         })
         .when(target == MenuTarget::File, |menu| {
@@ -746,7 +747,7 @@ impl FilesPanel {
                     .dropdown_menu(move |menu, _, _| {
                         let file_owner = owner.clone();
                         let folder_owner = owner.clone();
-                        menu.item(PopupMenuItem::new("New file").disabled(pending).on_click(
+                        menu.item(menu_item("New file", None).disabled(pending).on_click(
                             move |_, window, cx| {
                                 let owner = file_owner.clone();
                                 window.defer(cx, move |window, cx| {
@@ -757,7 +758,7 @@ impl FilesPanel {
                             },
                         ))
                         .item(
-                            PopupMenuItem::new("New folder").disabled(pending).on_click(
+                            menu_item("New folder", None).disabled(pending).on_click(
                                 move |_, window, cx| {
                                     let owner = folder_owner.clone();
                                     window.defer(cx, move |window, cx| {
@@ -982,9 +983,9 @@ mod tests {
         cx.simulate_resize(gpui::size(px(800.0), px(600.0)));
         let files = host.read_with(cx, |host, _| host.files.clone());
         for (selector, rename, directory) in [
-            ("file-menu-New file", false, false),
-            ("file-menu-New folder", false, true),
-            ("file-menu-Rename", true, false),
+            ("menu-New file", false, false),
+            ("menu-New folder", false, true),
+            ("menu-Rename", true, false),
         ] {
             let menu = open_menu(cx, 0);
             assert!(menu.right() > px(256.0));
@@ -1036,7 +1037,7 @@ mod tests {
             });
         });
         open_menu(cx, 0);
-        click_item(cx, "file-menu-Copy relative path");
+        click_item(cx, "menu-Copy relative path");
         cx.update(|_, cx| {
             assert_eq!(
                 cx.read_from_clipboard().and_then(|item| item.text()),
@@ -1044,7 +1045,7 @@ mod tests {
             )
         });
         open_menu(cx, 1);
-        click_item(cx, "file-menu-Duplicate");
+        click_item(cx, "menu-Duplicate");
         assert_eq!(
             std::fs::read_to_string(root.join("a copy.txt")).unwrap(),
             "fixture"
@@ -1069,37 +1070,13 @@ pub(super) fn accepts_drop(paths: &[PathBuf], destination: &std::path::Path, cut
         })
 }
 
-/// Menu row with its keyboard shortcut right-aligned and muted.
-fn menu_item(label: SharedString, shortcut: Option<&'static str>) -> PopupMenuItem {
-    PopupMenuItem::element(move |_, _| {
-        let selector = format!("file-menu-{label}");
-        div()
-            .debug_selector(move || selector.clone())
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(24.0))
-            .child(label.clone())
-            .when_some(shortcut, |row, shortcut| {
-                row.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                        .text_color(theme::ash())
-                        .child(shortcut),
-                )
-            })
-    })
-}
-
 pub(super) fn control(
     label: &'static str,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(label)
+        .group(label)
         .tab_index(0)
         .px(px(6.0))
         .h(px(24.0))
@@ -1111,17 +1088,18 @@ pub(super) fn control(
         .text_color(theme::ash())
         .cursor_pointer()
         .rounded(px(3.0))
-        .hover(|style| style.bg(theme::panel_hover()).text_color(theme::bone()))
+        .hover(|style| style.bg(theme::panel_hover()))
         .active(|style| style.bg(theme::selection()))
-        .focus(|style| style.bg(theme::selection()).text_color(theme::focus()))
+        .focus_visible(|style| style.bg(theme::selection()).text_color(theme::focus()))
         .on_click(listener)
         .when(matches!(label, "New file" | "New folder"), |button| {
             button.child(
                 svg()
                     .path("icons/plus.svg")
                     .size(px(10.0))
-                    .text_color(theme::ash()),
+                    .text_color(theme::ash())
+                    .group_hover(label, |style| style.text_color(theme::bone())),
             )
         })
-        .child(label)
+        .child(hover_label(label, label))
 }
