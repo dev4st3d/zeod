@@ -139,6 +139,40 @@ fn confined_path(root: &Path, path: &Path) -> Result<PathBuf, FileError> {
     Ok(path)
 }
 
+fn read_sorted_directory(path: &Path) -> Result<DirectoryListing, FileError> {
+    let directory = fs::read_dir(path).map_err(|_| FileError::Unavailable)?;
+    let mut keyed = Vec::new();
+    let mut truncated = false;
+    for entry in directory {
+        if keyed.len() == MAX_DIRECTORY_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let entry = entry.map_err(|_| FileError::Unavailable)?;
+        let kind = entry.file_type().map_err(|_| FileError::Unavailable)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_lowercase();
+        keyed.push((
+            DirectoryEntry {
+                path: super::paths::without_windows_verbatim_prefix(&entry.path()),
+                name,
+                is_dir: kind.is_dir() && !kind.is_symlink(),
+                is_symlink: kind.is_symlink(),
+            },
+            lower,
+        ));
+    }
+    keyed.sort_by(|(left, left_lower), (right, right_lower)| {
+        right
+            .is_dir
+            .cmp(&left.is_dir)
+            .then_with(|| left_lower.cmp(right_lower))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    let entries = keyed.into_iter().map(|(entry, _)| entry).collect();
+    Ok(DirectoryListing { entries, truncated })
+}
+
 pub(crate) fn list_directory(root: &Path, path: &Path) -> Result<DirectoryListing, FileError> {
     // Tree traversal never follows directory links, including links whose target
     // currently happens to be inside the project.
@@ -147,31 +181,7 @@ pub(crate) fn list_directory(root: &Path, path: &Path) -> Result<DirectoryListin
         return Err(FileError::NotDirectory);
     }
     let path = confined_path(root, path)?;
-    let directory = fs::read_dir(&path).map_err(|_| FileError::Unavailable)?;
-    let mut entries = Vec::new();
-    let mut truncated = false;
-    for entry in directory {
-        if entries.len() == MAX_DIRECTORY_ENTRIES {
-            truncated = true;
-            break;
-        }
-        let entry = entry.map_err(|_| FileError::Unavailable)?;
-        let kind = entry.file_type().map_err(|_| FileError::Unavailable)?;
-        entries.push(DirectoryEntry {
-            path: super::paths::without_windows_verbatim_prefix(&entry.path()),
-            name: entry.file_name().to_string_lossy().into_owned(),
-            is_dir: kind.is_dir() && !kind.is_symlink(),
-            is_symlink: kind.is_symlink(),
-        });
-    }
-    entries.sort_by(|left, right| {
-        right
-            .is_dir
-            .cmp(&left.is_dir)
-            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-            .then_with(|| left.name.cmp(&right.name))
-    });
-    Ok(DirectoryListing { entries, truncated })
+    read_sorted_directory(&path)
 }
 
 /// Identify the project from local manifests on a worker.
@@ -203,31 +213,52 @@ pub(crate) fn project_kind(root: &Path) -> Option<&'static str> {
     None
 }
 
-/// Search filenames off the event loop. Keep ancestors and never follow links.
-/// The visit cap prevents generated/vendor trees from blocking an interactive filter.
+/// Directories skipped during interactive filename filtering unless the query names them.
+fn should_skip_filter_dir(name: &str, query: &str) -> bool {
+    const IGNORED: &[&str] = &[
+        ".git",
+        "target",
+        "node_modules",
+        ".next",
+        "__pycache__",
+        ".venv",
+    ];
+    IGNORED
+        .iter()
+        .any(|dir| name.eq_ignore_ascii_case(dir) && !query.contains(dir))
+}
+
+/// Search filenames off the event loop using BFS so shallow matches surface first.
+/// Keeps ancestors, never follows links, and canonicalizes the project root once.
 pub(crate) fn filter_files(
     root: &Path,
     query: &str,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<DirectoryListing, FileError> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{HashMap, HashSet, VecDeque};
+    let root_meta = fs::symlink_metadata(root).map_err(|_| FileError::Unavailable)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(FileError::NotDirectory);
+    }
+    let canonical_root = confined_path(root, root)?;
+    let display_root = super::paths::without_windows_verbatim_prefix(&canonical_root);
     let query = query.trim().to_lowercase().replace('\\', "/");
-    let mut pending = vec![root.to_path_buf()];
+    let mut pending = VecDeque::from([display_root.clone()]);
     let mut directories = HashMap::new();
     let mut retained = HashSet::new();
     let mut visited = 0;
     let mut matches = 0;
     let mut truncated = false;
-    while let Some(path) = pending.pop() {
+    while let Some(path) = pending.pop_front() {
         if cancel.load(Ordering::Acquire) {
             return Ok(DirectoryListing {
                 entries: Vec::new(),
                 truncated: false,
             });
         }
-        let listing = match list_directory(root, &path) {
+        let listing = match read_sorted_directory(&path) {
             Ok(listing) => listing,
-            Err(error) if path == root => return Err(error),
+            Err(error) if path == display_root => return Err(error),
             Err(_) => {
                 truncated = true;
                 continue;
@@ -240,7 +271,10 @@ pub(crate) fn filter_files(
                 truncated = true;
                 break;
             }
-            let relative = entry.path.strip_prefix(root).unwrap_or(&entry.path);
+            let relative = entry
+                .path
+                .strip_prefix(&display_root)
+                .unwrap_or(&entry.path);
             if relative
                 .to_string_lossy()
                 .replace('\\', "/")
@@ -250,15 +284,15 @@ pub(crate) fn filter_files(
                 matches += 1;
                 let mut ancestor = Some(entry.path.as_path());
                 while let Some(path) = ancestor {
-                    if path == root {
+                    if path == display_root {
                         break;
                     }
                     retained.insert(path.to_path_buf());
                     ancestor = path.parent();
                 }
             }
-            if entry.is_dir && !entry.is_symlink {
-                pending.push(entry.path.clone());
+            if entry.is_dir && !entry.is_symlink && !should_skip_filter_dir(&entry.name, &query) {
+                pending.push_back(entry.path.clone());
             }
         }
         directories.insert(path, listing.entries);
@@ -284,7 +318,7 @@ pub(crate) fn filter_files(
         }
     }
     let mut entries = Vec::new();
-    append(root, &directories, &retained, &mut entries);
+    append(&display_root, &directories, &retained, &mut entries);
     Ok(DirectoryListing { entries, truncated })
 }
 

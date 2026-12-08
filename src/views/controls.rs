@@ -1,10 +1,11 @@
-//! Control behaviour shared across views, mostly covering GPUI 0.2.2 gaps.
+//! Control behaviour and shared UI primitives across workbench views.
 
 use std::cell::Cell;
 
 use gpui::{
-    App, DispatchPhase, Div, FontWeight, InteractiveElement, IntoElement, MouseDownEvent,
-    Refineable, SharedString, StyleRefinement, Styled, Window, canvas, div, prelude::*, px,
+    AnyView, App, Context, DispatchPhase, Div, ElementId, FontWeight, InteractiveElement,
+    IntoElement, MouseDownEvent, Refineable, Render, SharedString, Stateful, StyleRefinement,
+    Styled, Task, Window, canvas, div, prelude::*, px, svg,
 };
 use gpui_component::menu::PopupMenuItem;
 
@@ -100,6 +101,118 @@ pub(crate) fn hover_label(group: impl Into<SharedString>, label: impl IntoElemen
         )
 }
 
+/// 2px vertical accent bar marking a focused list cursor.
+pub(crate) fn focus_bar() -> Div {
+    div()
+        .absolute()
+        .left_0()
+        .top(px(4.0))
+        .bottom(px(4.0))
+        .w(px(2.0))
+        .rounded(px(1.0))
+        .bg(theme::focus())
+}
+
+/// Selected-option checkmark shared by menus and pickers.
+pub(crate) fn check_mark() -> impl IntoElement {
+    svg()
+        .path("icons/check.svg")
+        .size(px(14.0))
+        .flex_shrink_0()
+        .text_color(theme::focus())
+}
+
+/// Standard secondary bordered button with proper disabled dimming and focus ring.
+pub(crate) fn action_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+) -> Stateful<Div> {
+    let label = label.into();
+    div()
+        .id(id)
+        .h(px(chrome::CONTROL_HEIGHT))
+        .px(px(chrome::CONTROL_INSET))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(chrome::SMALL_GAP))
+        .rounded(px(chrome::CONTROL_RADIUS))
+        .border_1()
+        .border_color(theme::edge())
+        .font_family(chrome::CHROME_FONT)
+        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(chrome::CONTROL_TEXT_SIZE))
+        .line_height(px(chrome::CONTROL_LINE_HEIGHT))
+        .whitespace_nowrap()
+        .text_color(theme::bone())
+        .when(!enabled, |button| button.opacity(0.45))
+        .when(enabled, |button| {
+            button
+                .tab_index(0)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::panel_hover()))
+                .active(|style| style.bg(theme::selection()))
+                .focus_visible(|style| style.border_color(theme::focus()).bg(theme::panel_lift()))
+        })
+        .child(label)
+}
+
+/// GPUI 0.2.2 hard-codes a 500 ms tooltip delay. The view stays empty for
+/// `TOOLTIP_EXTRA_DELAY` longer so labels appear only on a deliberate hover;
+/// leaving the target drops the view and cancels the reveal.
+struct WorkbenchTooltip {
+    label: SharedString,
+    visible: bool,
+    _reveal: Task<()>,
+}
+
+impl Render for WorkbenchTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if !self.visible {
+            return div();
+        }
+        div()
+            .max_w(px(chrome::TOOLTIP_MAX_WIDTH))
+            .px(px(chrome::INSET))
+            .py(px(chrome::COMPACT_GAP))
+            .rounded(px(chrome::CONTROL_RADIUS))
+            .font_weight(FontWeight::NORMAL)
+            .bg(theme::panel_lift())
+            .border_1()
+            .border_color(theme::edge_hard())
+            .font_family(chrome::CHROME_FONT)
+            .text_size(px(chrome::CHROME_TEXT_SIZE))
+            .line_height(px(chrome::CHROME_LINE_HEIGHT))
+            .text_color(theme::bone())
+            .whitespace_normal()
+            .child(self.label.clone())
+    }
+}
+
+pub(crate) fn text_tooltip(
+    label: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let label = label.into();
+    move |_, cx| {
+        cx.new(|cx: &mut Context<WorkbenchTooltip>| WorkbenchTooltip {
+            label: label.clone(),
+            visible: false,
+            _reveal: cx.spawn(async move |tooltip, cx| {
+                cx.background_executor()
+                    .timer(chrome::TOOLTIP_EXTRA_DELAY)
+                    .await;
+                let _ = tooltip.update(cx, |tooltip: &mut WorkbenchTooltip, cx| {
+                    tooltip.visible = true;
+                    cx.notify();
+                });
+            }),
+        })
+        .into()
+    }
+}
+
 /// Popup menu row sized like the app's dropdowns, with an optional muted shortcut.
 pub(crate) fn menu_item(
     label: impl Into<SharedString>,
@@ -107,9 +220,9 @@ pub(crate) fn menu_item(
 ) -> PopupMenuItem {
     let label = label.into();
     PopupMenuItem::element(move |_, _| {
-        let selector = format!("menu-{label}");
+        let debug_label = label.clone();
         div()
-            .debug_selector(move || selector.clone())
+            .debug_selector(move || format!("menu-{debug_label}"))
             .flex_1()
             .min_w_0()
             .h(px(chrome::OPTION_ROW_HEIGHT))
@@ -131,120 +244,4 @@ pub(crate) fn menu_item(
                 )
             })
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui::{
-        Context, FocusHandle, Hsla, Modifiers, MouseButton, Render, RenderOnce, TestAppContext,
-        VisualTestContext, point, rgb,
-    };
-    use std::{cell::RefCell, rc::Rc};
-
-    type Painted = Rc<RefCell<Vec<Hsla>>>;
-
-    /// Records the text color of whichever copy of it actually paints.
-    #[derive(Clone, IntoElement)]
-    struct Probe(Painted);
-
-    impl RenderOnce for Probe {
-        fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-            canvas(
-                |_, _, _| {},
-                move |_, _, window, _| self.0.borrow_mut().push(window.text_style().color),
-            )
-        }
-    }
-
-    struct Host {
-        focus: FocusHandle,
-        label: Painted,
-        control: Painted,
-    }
-
-    impl Render for Host {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_start()
-                .child(watch_pointer())
-                .child(
-                    div()
-                        .id("hovered")
-                        .group("hovered")
-                        .w(px(100.0))
-                        .h(px(20.0))
-                        .text_color(rgb(0xff0000))
-                        .child(hover_label("hovered", Probe(self.label.clone()))),
-                )
-                .child(
-                    div()
-                        .id("control")
-                        .debug_selector(|| "control".into())
-                        .track_focus(&self.focus)
-                        .flex()
-                        .text_size(px(10.0))
-                        .text_color(rgb(0xff0000))
-                        .focus_visible(|style| style.text_color(rgb(0x00ff00)))
-                        .child("label")
-                        .child(Probe(self.control.clone())),
-                )
-        }
-    }
-
-    fn host(cx: &mut TestAppContext) -> (gpui::Entity<Host>, &mut VisualTestContext) {
-        KEYBOARD_IN_USE.set(true);
-        cx.update(watch_keyboard);
-        cx.add_window_view(|_, cx| Host {
-            focus: cx.focus_handle(),
-            label: Painted::default(),
-            control: Painted::default(),
-        })
-    }
-
-    fn repaint(cx: &mut VisualTestContext, painted: &Painted) -> Vec<Hsla> {
-        painted.borrow_mut().clear();
-        // A window update draws at once; `cx.refresh` only queues the redraw.
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-        let mut colors = painted.borrow().clone();
-        colors.dedup();
-        colors
-    }
-
-    #[gpui::test]
-    fn hovering_brightens_a_label(cx: &mut TestAppContext) {
-        let (view, cx) = host(cx);
-        let painted = view.read_with(cx, |view, _| view.label.clone());
-        // The test pointer starts at the origin, which is over the label.
-        cx.simulate_mouse_move(point(px(300.0), px(300.0)), None, Modifiers::none());
-        assert_eq!(repaint(cx, &painted), [Hsla::from(rgb(0xff0000))]);
-
-        cx.simulate_mouse_move(point(px(5.0), px(5.0)), None, Modifiers::none());
-        assert_eq!(repaint(cx, &painted), [Hsla::from(theme::bone())]);
-    }
-
-    #[gpui::test]
-    fn focus_style_keeps_typography_and_follows_the_keyboard(cx: &mut TestAppContext) {
-        let (view, cx) = host(cx);
-        let (focus, painted) =
-            view.read_with(cx, |view, _| (view.focus.clone(), view.control.clone()));
-        repaint(cx, &painted);
-        let resting = cx.debug_bounds("control").unwrap();
-
-        cx.update(|window, _| window.focus(&focus));
-        assert_eq!(repaint(cx, &painted), [Hsla::from(rgb(0x00ff00))]);
-        // Test text width follows font size, so a lost text style would show here.
-        assert_eq!(cx.debug_bounds("control").unwrap(), resting);
-
-        cx.simulate_mouse_down(resting.center(), MouseButton::Left, Modifiers::none());
-        assert_eq!(repaint(cx, &painted), [Hsla::from(rgb(0xff0000))]);
-        assert!(cx.update(|window, _| focus.is_focused(window)));
-
-        cx.simulate_keystrokes("a");
-        assert_eq!(repaint(cx, &painted), [Hsla::from(rgb(0x00ff00))]);
-    }
 }

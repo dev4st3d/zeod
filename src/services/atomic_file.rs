@@ -8,6 +8,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Serialize, de::DeserializeOwned};
+
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
 struct TemporaryFile(PathBuf);
@@ -58,6 +60,31 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // leave it untouched, rather than unlinking it and attempting a second move.
     fs::rename(&temporary.0, path)?;
     Ok(())
+}
+
+pub(crate) fn invalid_data(
+    message: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Read and deserialize a JSON file, returning `Ok(None)` when absent.
+pub(crate) fn load_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(invalid_data)
+}
+
+/// Serialize pretty JSON with a trailing newline and write atomically.
+pub(crate) fn save_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(invalid_data)?;
+    bytes.push(b'\n');
+    write(path, &bytes)
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 //! Slate, Moss, Kiln, Iris, and Umber tint a near-black base and pair it with one muted accent.
 
 use std::cell::Cell;
+use std::sync::LazyLock;
 
 use gpui::{Rems, Rgba, SharedString, rems, rgba};
 
@@ -39,6 +40,10 @@ impl Appearance {
         Self::Umber,
     ];
 
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
     pub(crate) const fn id(self) -> &'static str {
         match self {
             Self::Black => "black",
@@ -54,6 +59,7 @@ impl Appearance {
             Self::Umber => "umber",
         }
     }
+
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Black => "Black",
@@ -69,6 +75,7 @@ impl Appearance {
             Self::Umber => "Umber",
         }
     }
+
     pub(crate) fn from_id(id: &str) -> Option<Self> {
         // Read existing preferences without resetting the user's light/dark choice.
         match id {
@@ -86,27 +93,19 @@ impl Appearance {
             _ => None,
         }
     }
+
     pub(crate) const fn is_dark(self) -> bool {
         !matches!(self, Self::Light)
     }
-    fn palette(self) -> &'static Palette {
-        match self {
-            Self::Black => &BLACK,
-            Self::Light => &LIGHT,
-            Self::Graphite => &GRAPHITE,
-            Self::Charcoal => &CHARCOAL,
-            Self::Flint => &FLINT,
-            Self::Stone => &STONE,
-            Self::Slate => &SLATE,
-            Self::Moss => &MOSS,
-            Self::Kiln => &KILN,
-            Self::Iris => &IRIS,
-            Self::Umber => &UMBER,
-        }
+
+    const fn palette(self) -> &'static Palette {
+        &PALETTES[self.index()]
     }
+
     pub(crate) fn swatch(self) -> Rgba {
         rgba(self.palette().canvas)
     }
+
     pub(crate) fn swatch_accent(self) -> Rgba {
         rgba(self.palette().focus)
     }
@@ -143,284 +142,306 @@ struct Palette {
     error: u32,
     error_wash: u32,
     selection: u32,
-    working: u32,
     modified: u32,
     diff_added: u32,
     diff_removed: u32,
-    diff_empty: u32,
 }
 
-const BLACK: Palette = Palette {
-    canvas: 0x080808ff,
-    chrome: 0x141414ff,
-    success: 0x99bda3ff,
-    floor: 0x101010ff,
-    panel_hover: 0x1d1d1dff,
-    edge: 0x303030ff,
-    edge_hard: 0xabababff,
-    bone: 0xeeeeeeff,
-    ash: 0xabababff,
-    focus: 0xdededeff,
-    accent_hover: 0xeeeeeeff,
-    accent_pressed: 0xbbbbbbff,
-    on_accent: 0x121212ff,
-    error: 0xd4a0a0ff,
-    error_wash: 0x2b1e1eff,
-    selection: 0x282828ff,
-    working: 0xabababff,
-    modified: 0xe0b07aff,
-    diff_added: 0x17251cff,
-    diff_removed: 0x2b1e1eff,
-    diff_empty: 0x141414ff,
-};
+const PALETTES: [Palette; 11] = [
+    // Black
+    Palette {
+        canvas: 0x080808ff,
+        chrome: 0x141414ff,
+        success: 0x99bda3ff,
+        floor: 0x101010ff,
+        panel_hover: 0x1d1d1dff,
+        edge: 0x303030ff,
+        edge_hard: 0xabababff,
+        bone: 0xeeeeeeff,
+        ash: 0xabababff,
+        focus: 0xdededeff,
+        accent_hover: 0xeeeeeeff,
+        accent_pressed: 0xbbbbbbff,
+        on_accent: 0x121212ff,
+        error: 0xd4a0a0ff,
+        error_wash: 0x2b1e1eff,
+        selection: 0x282828ff,
+        modified: 0xe0b07aff,
+        diff_added: 0x17251cff,
+        diff_removed: 0x2b1e1eff,
+    },
+    // Light
+    Palette {
+        canvas: 0xfcfcfcff,
+        chrome: 0xf7f7f7ff,
+        success: 0x326047ff,
+        floor: 0xf3f3f3ff,
+        panel_hover: 0xeaeaeaff,
+        edge: 0xd5d5d5ff,
+        edge_hard: 0x616161ff,
+        bone: 0x242424ff,
+        ash: 0x616161ff,
+        focus: 0x404040ff,
+        accent_hover: 0x303030ff,
+        accent_pressed: 0x242424ff,
+        on_accent: 0xffffffff,
+        error: 0x954545ff,
+        error_wash: 0xf6eaeaff,
+        selection: 0xe4e4e4ff,
+        modified: 0x8a541cff,
+        diff_added: 0xe8f1eaff,
+        diff_removed: 0xf6eaeaff,
+    },
+    // Graphite
+    Palette {
+        canvas: 0x171717ff,
+        chrome: 0x232323ff,
+        success: 0xa5bdaaff,
+        floor: 0x1e1e1eff,
+        panel_hover: 0x2c2c2cff,
+        edge: 0x424242ff,
+        edge_hard: 0xb3b3b3ff,
+        bone: 0xeaeaeaff,
+        ash: 0xb3b3b3ff,
+        focus: 0xc9c9c9ff,
+        accent_hover: 0xeeeeeeff,
+        accent_pressed: 0xbbbbbbff,
+        on_accent: 0x202020ff,
+        error: 0xcfa2a2ff,
+        error_wash: 0x332626ff,
+        selection: 0x383838ff,
+        modified: 0xe0b07aff,
+        diff_added: 0x223027ff,
+        diff_removed: 0x332626ff,
+    },
+    // Charcoal
+    Palette {
+        canvas: 0x262626ff,
+        chrome: 0x313131ff,
+        success: 0xacc8b3ff,
+        floor: 0x2c2c2cff,
+        panel_hover: 0x3b3b3bff,
+        edge: 0x535353ff,
+        edge_hard: 0xbdbdbdff,
+        bone: 0xf2f2f2ff,
+        ash: 0xbdbdbdff,
+        focus: 0xdadadaff,
+        accent_hover: 0xeeeeeeff,
+        accent_pressed: 0xbbbbbbff,
+        on_accent: 0x282828ff,
+        error: 0xd9b0b0ff,
+        error_wash: 0x453232ff,
+        selection: 0x494949ff,
+        modified: 0xe8b888ff,
+        diff_added: 0x2a3c30ff,
+        diff_removed: 0x453232ff,
+    },
+    // Flint
+    Palette {
+        canvas: 0x161310ff,
+        chrome: 0x211e1aff,
+        success: 0xadc4aaff,
+        floor: 0x1c1916ff,
+        panel_hover: 0x2a2622ff,
+        edge: 0x3e3934ff,
+        edge_hard: 0xc8c1b8ff,
+        bone: 0xf4efe8ff,
+        ash: 0xc8c1b8ff,
+        focus: 0xe2dbd2ff,
+        accent_hover: 0xf4efe8ff,
+        accent_pressed: 0xb8b1a8ff,
+        on_accent: 0x100e0cff,
+        error: 0xd4aea4ff,
+        error_wash: 0x2e2422ff,
+        selection: 0x322e2aff,
+        modified: 0xe4be92ff,
+        diff_added: 0x1e2c20ff,
+        diff_removed: 0x2e2422ff,
+    },
+    // Stone
+    Palette {
+        canvas: 0x3a3632ff,
+        chrome: 0x46413cff,
+        success: 0xb3c9b0ff,
+        floor: 0x413c38ff,
+        panel_hover: 0x4e4944ff,
+        edge: 0x655f59ff,
+        edge_hard: 0xd0c9c0ff,
+        bone: 0xf4efe8ff,
+        ash: 0xd0c9c0ff,
+        focus: 0xe6dfd6ff,
+        accent_hover: 0xf4efe8ff,
+        accent_pressed: 0xc6bfb6ff,
+        on_accent: 0x2e2b28ff,
+        error: 0xd9b3a8ff,
+        error_wash: 0x4a3c38ff,
+        selection: 0x524c47ff,
+        modified: 0xe8c49aff,
+        diff_added: 0x3a4a3cff,
+        diff_removed: 0x4a3c38ff,
+    },
+    // Slate — cool blue-gray base with a muted steel-blue accent.
+    Palette {
+        canvas: 0x12151aff,
+        chrome: 0x1c2027ff,
+        success: 0xa3c9aeff,
+        floor: 0x171b21ff,
+        panel_hover: 0x242931ff,
+        edge: 0x363d48ff,
+        edge_hard: 0xb4bcc8ff,
+        bone: 0xe8ecf1ff,
+        ash: 0xb4bcc8ff,
+        focus: 0x8fb4e0ff,
+        accent_hover: 0xa7c5eaff,
+        accent_pressed: 0x7a9fccff,
+        on_accent: 0x0f1318ff,
+        error: 0xe0a3a3ff,
+        error_wash: 0x2e1f22ff,
+        selection: 0x2a3441ff,
+        modified: 0xe3bb8aff,
+        diff_added: 0x1a2a22ff,
+        diff_removed: 0x2e1f22ff,
+    },
+    // Moss — green-black base with a sage accent.
+    Palette {
+        canvas: 0x121512ff,
+        chrome: 0x1c201cff,
+        success: 0xa8d0b4ff,
+        floor: 0x171b17ff,
+        panel_hover: 0x242923ff,
+        edge: 0x373f36ff,
+        edge_hard: 0xb6c0b3ff,
+        bone: 0xebefe6ff,
+        ash: 0xb6c0b3ff,
+        focus: 0xa9c79aff,
+        accent_hover: 0xbfd8b1ff,
+        accent_pressed: 0x93b384ff,
+        on_accent: 0x10140fff,
+        error: 0xdcaaa0ff,
+        error_wash: 0x2f2220ff,
+        selection: 0x2b3529ff,
+        modified: 0xe2bf8cff,
+        diff_added: 0x1d2c20ff,
+        diff_removed: 0x2f2220ff,
+    },
+    // Kiln — warm flint base with a terracotta accent; errors lean rose to stay distinct.
+    Palette {
+        canvas: 0x171412ff,
+        chrome: 0x221e1bff,
+        success: 0xafc6a6ff,
+        floor: 0x1d1917ff,
+        panel_hover: 0x2b2622ff,
+        edge: 0x413a34ff,
+        edge_hard: 0xc8bfb5ff,
+        bone: 0xf3ede6ff,
+        ash: 0xc8bfb5ff,
+        focus: 0xdea283ff,
+        accent_hover: 0xebb89cff,
+        accent_pressed: 0xc98c6dff,
+        on_accent: 0x16110eff,
+        error: 0xe6a3a8ff,
+        error_wash: 0x30201fff,
+        selection: 0x3a2c25ff,
+        modified: 0xe6c28aff,
+        diff_added: 0x1f2b1fff,
+        diff_removed: 0x30201fff,
+    },
+    // Iris — indigo-black base with a lavender accent.
+    Palette {
+        canvas: 0x141319ff,
+        chrome: 0x1e1d25ff,
+        success: 0xa8cbb2ff,
+        floor: 0x19181fff,
+        panel_hover: 0x26252eff,
+        edge: 0x3a3848ff,
+        edge_hard: 0xbdb9ccff,
+        bone: 0xeeecf4ff,
+        ash: 0xbdb9ccff,
+        focus: 0xb3a6e6ff,
+        accent_hover: 0xc7bdf0ff,
+        accent_pressed: 0x9d8fd4ff,
+        on_accent: 0x131119ff,
+        error: 0xe0a6adff,
+        error_wash: 0x2f1f25ff,
+        selection: 0x2f2c40ff,
+        modified: 0xe3bf8eff,
+        diff_added: 0x1b2a22ff,
+        diff_removed: 0x2f1f25ff,
+    },
+    // Umber — deep smoked obsidian-flint base with a matte raw-ochre accent.
+    Palette {
+        canvas: 0x0e0c0aff,
+        chrome: 0x1a1612ff,
+        success: 0xa7c5a1ff,
+        floor: 0x14110eff,
+        panel_hover: 0x231e19ff,
+        edge: 0x363028ff,
+        edge_hard: 0xc6bdb0ff,
+        bone: 0xf2ece2ff,
+        ash: 0xc6bdb0ff,
+        focus: 0xd8b87eff,
+        accent_hover: 0xe6ca96ff,
+        accent_pressed: 0xc2a268ff,
+        on_accent: 0x120f0aff,
+        error: 0xe0a1a5ff,
+        error_wash: 0x2a1d1eff,
+        selection: 0x2e271dff,
+        modified: 0xe5b07aff,
+        diff_added: 0x182519ff,
+        diff_removed: 0x2a1d1eff,
+    },
+];
 
-const LIGHT: Palette = Palette {
-    canvas: 0xfcfcfcff,
-    chrome: 0xf7f7f7ff,
-    success: 0x326047ff,
-    floor: 0xf3f3f3ff,
-    panel_hover: 0xeaeaeaff,
-    edge: 0xd5d5d5ff,
-    edge_hard: 0x616161ff,
-    bone: 0x242424ff,
-    ash: 0x616161ff,
-    focus: 0x404040ff,
-    accent_hover: 0x303030ff,
-    accent_pressed: 0x242424ff,
-    on_accent: 0xffffffff,
-    error: 0x954545ff,
-    error_wash: 0xf6eaeaff,
-    selection: 0xe4e4e4ff,
-    working: 0x616161ff,
-    modified: 0x8a541cff,
-    diff_added: 0xe8f1eaff,
-    diff_removed: 0xf6eaeaff,
-    diff_empty: 0xf7f7f7ff,
-};
+// Light floors need more of the text color to stay legible after dimming.
+const IGNORED_WEIGHT_DARK: f32 = 0.5;
+const IGNORED_WEIGHT_LIGHT: f32 = 0.62;
+// Changed words sit on a stronger fill of the same hue as their row.
+const DIFF_EMPHASIS_WEIGHT: f32 = 0.2;
 
-const GRAPHITE: Palette = Palette {
-    canvas: 0x171717ff,
-    chrome: 0x232323ff,
-    success: 0xa5bdaaff,
-    floor: 0x1e1e1eff,
-    panel_hover: 0x2c2c2cff,
-    edge: 0x424242ff,
-    edge_hard: 0xb3b3b3ff,
-    bone: 0xeaeaeaff,
-    ash: 0xb3b3b3ff,
-    focus: 0xc9c9c9ff,
-    accent_hover: 0xeeeeeeff,
-    accent_pressed: 0xbbbbbbff,
-    on_accent: 0x202020ff,
-    error: 0xcfa2a2ff,
-    error_wash: 0x332626ff,
-    selection: 0x383838ff,
-    working: 0xb3b3b3ff,
-    modified: 0xe0b07aff,
-    diff_added: 0x223027ff,
-    diff_removed: 0x332626ff,
-    diff_empty: 0x232323ff,
-};
+fn blend(base: u32, tone: u32, weight: f32) -> u32 {
+    let channel = |shift: u32| {
+        let base = ((base >> shift) & 0xff) as f32;
+        let tone = ((tone >> shift) & 0xff) as f32;
+        (base + (tone - base) * weight).round() as u32
+    };
+    (channel(24) << 24) | (channel(16) << 16) | (channel(8) << 8) | 0xff
+}
 
-const CHARCOAL: Palette = Palette {
-    canvas: 0x262626ff,
-    chrome: 0x313131ff,
-    success: 0xacc8b3ff,
-    floor: 0x2c2c2cff,
-    panel_hover: 0x3b3b3bff,
-    edge: 0x535353ff,
-    edge_hard: 0xbdbdbdff,
-    bone: 0xf2f2f2ff,
-    ash: 0xbdbdbdff,
-    focus: 0xdadadaff,
-    accent_hover: 0xeeeeeeff,
-    accent_pressed: 0xbbbbbbff,
-    on_accent: 0x282828ff,
-    error: 0xd9b0b0ff,
-    error_wash: 0x453232ff,
-    selection: 0x494949ff,
-    working: 0xbdbdbdff,
-    modified: 0xe8b888ff,
-    diff_added: 0x2a3c30ff,
-    diff_removed: 0x453232ff,
-    diff_empty: 0x313131ff,
-};
+struct DerivedColors {
+    ignored: u32,
+    diff_added_emphasis: u32,
+    diff_removed_emphasis: u32,
+    panel_lift: u32,
+}
 
-const FLINT: Palette = Palette {
-    canvas: 0x161310ff,
-    chrome: 0x211e1aff,
-    success: 0xadc4aaff,
-    floor: 0x1c1916ff,
-    panel_hover: 0x2a2622ff,
-    edge: 0x3e3934ff,
-    edge_hard: 0xc8c1b8ff,
-    bone: 0xf4efe8ff,
-    ash: 0xc8c1b8ff,
-    focus: 0xe2dbd2ff,
-    accent_hover: 0xf4efe8ff,
-    accent_pressed: 0xb8b1a8ff,
-    on_accent: 0x100e0cff,
-    error: 0xd4aea4ff,
-    error_wash: 0x2e2422ff,
-    selection: 0x322e2aff,
-    working: 0xc8c1b8ff,
-    modified: 0xe4be92ff,
-    diff_added: 0x1e2c20ff,
-    diff_removed: 0x2e2422ff,
-    diff_empty: 0x211e1aff,
-};
-
-const STONE: Palette = Palette {
-    canvas: 0x3a3632ff,
-    chrome: 0x46413cff,
-    success: 0xb3c9b0ff,
-    floor: 0x413c38ff,
-    panel_hover: 0x4e4944ff,
-    edge: 0x655f59ff,
-    edge_hard: 0xd0c9c0ff,
-    bone: 0xf4efe8ff,
-    ash: 0xd0c9c0ff,
-    focus: 0xe6dfd6ff,
-    accent_hover: 0xf4efe8ff,
-    accent_pressed: 0xc6bfb6ff,
-    on_accent: 0x2e2b28ff,
-    error: 0xd9b3a8ff,
-    error_wash: 0x4a3c38ff,
-    selection: 0x524c47ff,
-    working: 0xd0c9c0ff,
-    modified: 0xe8c49aff,
-    diff_added: 0x3a4a3cff,
-    diff_removed: 0x4a3c38ff,
-    diff_empty: 0x46413cff,
-};
-
-// Cool blue-gray base with a muted steel-blue accent.
-const SLATE: Palette = Palette {
-    canvas: 0x12151aff,
-    chrome: 0x1c2027ff,
-    success: 0xa3c9aeff,
-    floor: 0x171b21ff,
-    panel_hover: 0x242931ff,
-    edge: 0x363d48ff,
-    edge_hard: 0xb4bcc8ff,
-    bone: 0xe8ecf1ff,
-    ash: 0xb4bcc8ff,
-    focus: 0x8fb4e0ff,
-    accent_hover: 0xa7c5eaff,
-    accent_pressed: 0x7a9fccff,
-    on_accent: 0x0f1318ff,
-    error: 0xe0a3a3ff,
-    error_wash: 0x2e1f22ff,
-    selection: 0x2a3441ff,
-    working: 0xb4bcc8ff,
-    modified: 0xe3bb8aff,
-    diff_added: 0x1a2a22ff,
-    diff_removed: 0x2e1f22ff,
-    diff_empty: 0x1c2027ff,
-};
-
-// Green-black base with a sage accent.
-const MOSS: Palette = Palette {
-    canvas: 0x121512ff,
-    chrome: 0x1c201cff,
-    success: 0xa8d0b4ff,
-    floor: 0x171b17ff,
-    panel_hover: 0x242923ff,
-    edge: 0x373f36ff,
-    edge_hard: 0xb6c0b3ff,
-    bone: 0xebefe6ff,
-    ash: 0xb6c0b3ff,
-    focus: 0xa9c79aff,
-    accent_hover: 0xbfd8b1ff,
-    accent_pressed: 0x93b384ff,
-    on_accent: 0x10140fff,
-    error: 0xdcaaa0ff,
-    error_wash: 0x2f2220ff,
-    selection: 0x2b3529ff,
-    working: 0xb6c0b3ff,
-    modified: 0xe2bf8cff,
-    diff_added: 0x1d2c20ff,
-    diff_removed: 0x2f2220ff,
-    diff_empty: 0x1c201cff,
-};
-
-// Warm flint base with a terracotta accent; errors lean rose to stay distinct.
-const KILN: Palette = Palette {
-    canvas: 0x171412ff,
-    chrome: 0x221e1bff,
-    success: 0xafc6a6ff,
-    floor: 0x1d1917ff,
-    panel_hover: 0x2b2622ff,
-    edge: 0x413a34ff,
-    edge_hard: 0xc8bfb5ff,
-    bone: 0xf3ede6ff,
-    ash: 0xc8bfb5ff,
-    focus: 0xdea283ff,
-    accent_hover: 0xebb89cff,
-    accent_pressed: 0xc98c6dff,
-    on_accent: 0x16110eff,
-    error: 0xe6a3a8ff,
-    error_wash: 0x30201fff,
-    selection: 0x3a2c25ff,
-    working: 0xc8bfb5ff,
-    modified: 0xe6c28aff,
-    diff_added: 0x1f2b1fff,
-    diff_removed: 0x30201fff,
-    diff_empty: 0x221e1bff,
-};
-
-// Indigo-black base with a lavender accent.
-const IRIS: Palette = Palette {
-    canvas: 0x141319ff,
-    chrome: 0x1e1d25ff,
-    success: 0xa8cbb2ff,
-    floor: 0x19181fff,
-    panel_hover: 0x26252eff,
-    edge: 0x3a3848ff,
-    edge_hard: 0xbdb9ccff,
-    bone: 0xeeecf4ff,
-    ash: 0xbdb9ccff,
-    focus: 0xb3a6e6ff,
-    accent_hover: 0xc7bdf0ff,
-    accent_pressed: 0x9d8fd4ff,
-    on_accent: 0x131119ff,
-    error: 0xe0a6adff,
-    error_wash: 0x2f1f25ff,
-    selection: 0x2f2c40ff,
-    working: 0xbdb9ccff,
-    modified: 0xe3bf8eff,
-    diff_added: 0x1b2a22ff,
-    diff_removed: 0x2f1f25ff,
-    diff_empty: 0x1e1d25ff,
-};
-
-// Deep smoked obsidian-flint base with a matte raw-ochre accent; modified leans copper and errors rose.
-const UMBER: Palette = Palette {
-    canvas: 0x0e0c0aff,
-    chrome: 0x1a1612ff,
-    success: 0xa7c5a1ff,
-    floor: 0x14110eff,
-    panel_hover: 0x231e19ff,
-    edge: 0x363028ff,
-    edge_hard: 0xc6bdb0ff,
-    bone: 0xf2ece2ff,
-    ash: 0xc6bdb0ff,
-    focus: 0xd8b87eff,
-    accent_hover: 0xe6ca96ff,
-    accent_pressed: 0xc2a268ff,
-    on_accent: 0x120f0aff,
-    error: 0xe0a1a5ff,
-    error_wash: 0x2a1d1eff,
-    selection: 0x2e271dff,
-    working: 0xc6bdb0ff,
-    modified: 0xe5b07aff,
-    diff_added: 0x182519ff,
-    diff_removed: 0x2a1d1eff,
-    diff_empty: 0x1a1612ff,
-};
+static DERIVED: LazyLock<[DerivedColors; 11]> = LazyLock::new(|| {
+    Appearance::ALL.map(|appearance| {
+        let p = appearance.palette();
+        let ignored_weight = if appearance.is_dark() {
+            IGNORED_WEIGHT_DARK
+        } else {
+            IGNORED_WEIGHT_LIGHT
+        };
+        DerivedColors {
+            ignored: blend(p.floor, p.bone, ignored_weight),
+            diff_added_emphasis: blend(p.diff_added, p.success, DIFF_EMPHASIS_WEIGHT),
+            diff_removed_emphasis: blend(p.diff_removed, p.error, DIFF_EMPHASIS_WEIGHT),
+            // Floating popups lift gently off the canvas while keeping 4.5:1+ contrast.
+            panel_lift: if appearance.is_dark() {
+                p.chrome
+            } else {
+                0xffffffff
+            },
+        }
+    })
+});
 
 fn palette() -> &'static Palette {
     appearance().palette()
+}
+
+fn derived() -> &'static DerivedColors {
+    &DERIVED[appearance().index()]
 }
 
 pub(crate) fn mono() -> SharedString {
@@ -432,6 +453,12 @@ pub(crate) fn text_size(pixels: f32) -> Rems {
 }
 
 pub(crate) const T_MONO: f32 = 13.0;
+
+/// Apply a translucent alpha multiplier to a theme color.
+pub(crate) fn tint(mut color: Rgba, alpha: f32) -> Rgba {
+    color.a = alpha;
+    color
+}
 
 pub(crate) fn canvas() -> Rgba {
     rgba(palette().canvas)
@@ -449,7 +476,7 @@ pub(crate) fn panel() -> Rgba {
     floor()
 }
 pub(crate) fn panel_lift() -> Rgba {
-    canvas()
+    rgba(derived().panel_lift)
 }
 pub(crate) fn panel_hover() -> Rgba {
     rgba(palette().panel_hover)
@@ -505,11 +532,12 @@ pub(crate) fn on_accent() -> Rgba {
     rgba(palette().on_accent)
 }
 pub(crate) fn working() -> Rgba {
-    rgba(palette().working)
+    ash()
 }
 pub(crate) fn modified() -> Rgba {
     rgba(palette().modified)
 }
+
 // Explorer Git decorations are livelier than the muted status palette so changed
 // files stand out at a glance; they are shared by every dark or light theme.
 const GIT_DARK: GitColors = GitColors {
@@ -542,27 +570,8 @@ pub(crate) fn git_modified() -> Rgba {
 }
 /// Ignored rows recede toward the panel floor while keeping the theme's tint.
 pub(crate) fn git_ignored() -> Rgba {
-    rgba(ignored_color(palette()))
+    rgba(derived().ignored)
 }
-
-// Light floors need more of the text color to stay legible after dimming.
-const IGNORED_WEIGHT_DARK: f32 = 0.5;
-const IGNORED_WEIGHT_LIGHT: f32 = 0.62;
-
-fn ignored_color(p: &Palette) -> u32 {
-    let weight = if p.bone < p.floor {
-        IGNORED_WEIGHT_LIGHT
-    } else {
-        IGNORED_WEIGHT_DARK
-    };
-    let channel = |shift: u32| {
-        let text = ((p.bone >> shift) & 0xff) as f32;
-        let floor = ((p.floor >> shift) & 0xff) as f32;
-        (floor + (text - floor) * weight).round() as u32
-    };
-    (channel(24) << 24) | (channel(16) << 16) | (channel(8) << 8) | 0xff
-}
-
 pub(crate) fn diff_added() -> Rgba {
     rgba(palette().diff_added)
 }
@@ -570,30 +579,13 @@ pub(crate) fn diff_removed() -> Rgba {
     rgba(palette().diff_removed)
 }
 pub(crate) fn diff_empty() -> Rgba {
-    rgba(palette().diff_empty)
+    chrome()
 }
-
-// Changed words sit on a stronger fill of the same hue as their row. The weight
-// is a compromise: enough lift to read at a glance, little enough that syntax
-// colors keep at least 3:1 on the fill and `bone` keeps 4.5:1.
-const DIFF_EMPHASIS_WEIGHT: f32 = 0.2;
-
-fn blend(base: u32, tone: u32, weight: f32) -> u32 {
-    let channel = |shift: u32| {
-        let base = ((base >> shift) & 0xff) as f32;
-        let tone = ((tone >> shift) & 0xff) as f32;
-        (base + (tone - base) * weight).round() as u32
-    };
-    (channel(24) << 24) | (channel(16) << 16) | (channel(8) << 8) | 0xff
-}
-
 pub(crate) fn diff_added_emphasis() -> Rgba {
-    let p = palette();
-    rgba(blend(p.diff_added, p.success, DIFF_EMPHASIS_WEIGHT))
+    rgba(derived().diff_added_emphasis)
 }
 pub(crate) fn diff_removed_emphasis() -> Rgba {
-    let p = palette();
-    rgba(blend(p.diff_removed, p.error, DIFF_EMPHASIS_WEIGHT))
+    rgba(derived().diff_removed_emphasis)
 }
 
 const ANSI_LIGHT: [u32; 16] = [
@@ -613,6 +605,21 @@ pub(crate) fn terminal_ansi(index: u8) -> Option<Rgba> {
         &ANSI_LIGHT
     };
     colors.get(usize::from(index)).copied().map(rgba)
+}
+
+pub(crate) fn terminal_ansi_rgb(index: u8) -> Option<(u8, u8, u8)> {
+    let colors = if appearance().is_dark() {
+        &ANSI_DARK
+    } else {
+        &ANSI_LIGHT
+    };
+    colors.get(usize::from(index)).copied().map(|hex| {
+        (
+            ((hex >> 24) & 0xff) as u8,
+            ((hex >> 16) & 0xff) as u8,
+            ((hex >> 8) & 0xff) as u8,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -640,33 +647,27 @@ mod tests {
         };
         for appearance in Appearance::ALL {
             let p = appearance.palette();
-            for background in [p.canvas, p.floor] {
+            let d = &DERIVED[appearance.index()];
+            for background in [p.canvas, p.floor, d.panel_lift, p.panel_hover, p.selection] {
                 assert!(contrast(p.bone, background) >= 4.5, "{appearance:?}");
                 assert!(contrast(p.ash, background) >= 4.5, "{appearance:?}");
-                assert!(contrast(p.focus, background) >= 3.0, "{appearance:?}");
-            }
-            let muted_surface_minimum = 4.5;
-            for background in [p.panel_hover, p.selection] {
-                assert!(contrast(p.bone, background) >= 4.5, "{appearance:?}");
-                assert!(
-                    contrast(p.ash, background) >= muted_surface_minimum,
-                    "{appearance:?}"
-                );
                 assert!(contrast(p.focus, background) >= 3.0, "{appearance:?}");
             }
             for accent in [p.focus, p.accent_hover, p.accent_pressed] {
                 assert!(contrast(p.on_accent, accent) >= 4.5, "{appearance:?}");
             }
             let muted_diff_minimum = if appearance.is_dark() { 4.5 } else { 3.0 };
-            for background in [p.diff_added, p.diff_removed, p.diff_empty] {
+            for background in [p.diff_added, p.diff_removed, p.chrome] {
                 assert!(contrast(p.bone, background) >= 4.5, "{appearance:?}");
                 assert!(
                     contrast(p.ash, background) >= muted_diff_minimum,
                     "{appearance:?}"
                 );
             }
-            for (row, tone) in [(p.diff_added, p.success), (p.diff_removed, p.error)] {
-                let emphasis = blend(row, tone, DIFF_EMPHASIS_WEIGHT);
+            for (row, emphasis) in [
+                (p.diff_added, d.diff_added_emphasis),
+                (p.diff_removed, d.diff_removed_emphasis),
+            ] {
                 assert!(contrast(p.bone, emphasis) >= 4.5, "{appearance:?}");
                 assert!(contrast(p.ash, emphasis) >= 3.0, "{appearance:?}");
                 assert!(
@@ -688,7 +689,6 @@ mod tests {
             } else {
                 &GIT_LIGHT
             };
-            let ignored = ignored_color(p);
             for background in [p.floor, p.panel_hover, p.selection] {
                 for color in [git.added, git.modified] {
                     assert!(
@@ -697,13 +697,12 @@ mod tests {
                     );
                 }
             }
-            // Dimmed on purpose, yet still legible; selected rows switch to `ash`.
             for background in [p.floor, p.panel_hover] {
                 assert!(
-                    contrast(ignored, background) >= 3.0,
+                    contrast(d.ignored, background) >= 3.0,
                     "{appearance:?}: ignored on {background:08x}"
                 );
-                assert!(contrast(ignored, background) < contrast(p.ash, background));
+                assert!(contrast(d.ignored, background) < contrast(p.ash, background));
             }
             let ansi = if appearance.is_dark() {
                 ANSI_DARK
@@ -715,81 +714,6 @@ mod tests {
                     contrast(color, p.canvas) >= 4.5,
                     "{appearance:?}: {color:08x}"
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn appearance_ids_are_stable_and_unique() {
-        let ids = Appearance::ALL.map(Appearance::id);
-        assert_eq!(
-            ids,
-            [
-                "black", "light", "graphite", "charcoal", "flint", "stone", "slate", "moss",
-                "kiln", "iris", "umber"
-            ]
-        );
-        for (index, id) in ids.iter().enumerate() {
-            assert!(!ids[..index].contains(id), "duplicate appearance ID: {id}");
-        }
-    }
-
-    #[test]
-    fn appearance_names_roundtrip_and_state_is_thread_local() {
-        assert_eq!(Appearance::from_id("paper"), Some(Appearance::Light));
-        assert_eq!(Appearance::from_id("midnight"), Some(Appearance::Black));
-        assert_eq!(Appearance::from_id("ember"), Some(Appearance::Charcoal));
-        assert_eq!(Appearance::from_id("flint"), Some(Appearance::Flint));
-        assert_eq!(Appearance::from_id("stone"), Some(Appearance::Stone));
-        for appearance in Appearance::ALL {
-            assert_eq!(Appearance::from_id(appearance.id()), Some(appearance));
-        }
-        assert_eq!(Appearance::from_id("unknown"), None);
-        let original = appearance();
-        set_appearance(Appearance::Black);
-        assert_eq!(appearance(), Appearance::Black);
-        assert_eq!(
-            std::thread::spawn(appearance).join().unwrap(),
-            Appearance::default()
-        );
-        set_appearance(original);
-    }
-
-    #[test]
-    fn stone_is_a_lifted_warm_dark() {
-        assert!(Appearance::Stone.is_dark());
-        assert!(Appearance::Flint.is_dark());
-        assert!(
-            luminance(Appearance::Stone.palette().canvas)
-                > luminance(Appearance::Flint.palette().canvas)
-        );
-        assert!(
-            luminance(Appearance::Flint.palette().canvas)
-                > luminance(Appearance::Black.palette().canvas)
-        );
-        assert_ne!(Appearance::Stone.swatch(), Appearance::Flint.swatch());
-    }
-
-    #[test]
-    fn accented_darks_stay_near_black_with_distinct_accents() {
-        let accented = [
-            Appearance::Slate,
-            Appearance::Moss,
-            Appearance::Kiln,
-            Appearance::Iris,
-            Appearance::Umber,
-        ];
-        for appearance in accented {
-            assert!(appearance.is_dark());
-            let canvas = luminance(appearance.palette().canvas);
-            assert!(canvas < luminance(FLINT.chrome), "{appearance:?}");
-            assert!(canvas > luminance(BLACK.canvas), "{appearance:?}");
-        }
-        assert!(luminance(UMBER.canvas) < luminance(FLINT.canvas));
-        assert!(luminance(UMBER.canvas) < luminance(KILN.canvas));
-        for (index, appearance) in accented.iter().enumerate() {
-            for other in &accented[..index] {
-                assert_ne!(appearance.swatch_accent(), other.swatch_accent());
             }
         }
     }

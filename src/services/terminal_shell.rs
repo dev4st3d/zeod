@@ -3,13 +3,15 @@
 //! Discovery reads only local executable paths without spawning subprocesses,
 //! so opening Settings stays fast and deterministic.
 
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
+
+use super::atomic_file::{invalid_data, load_json, save_json};
+use super::paths::{same_path, without_windows_verbatim_prefix};
 
 const MAX_PROGRAM_LEN: usize = 512;
 
@@ -30,13 +32,6 @@ impl TerminalShell {
         cx.try_global::<Self>().unwrap_or(&DEFAULT_SHELL)
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_program(program: Option<PathBuf>) -> Self {
-        Self {
-            program: program.map(|path| super::paths::without_windows_verbatim_prefix(&path)),
-        }
-    }
-
     pub(crate) fn is_default(&self) -> bool {
         self.program.is_none()
     }
@@ -44,7 +39,7 @@ impl TerminalShell {
     pub(crate) fn same(&self, other: &Self) -> bool {
         match (&self.program, &other.program) {
             (None, None) => true,
-            (Some(left), Some(right)) => same_executable(left, right),
+            (Some(left), Some(right)) => same_path(left, right),
             _ => false,
         }
     }
@@ -96,6 +91,23 @@ impl ShellChoice {
             detail: system_default_detail(),
         }
     }
+
+    pub(crate) fn from_path(program: &Path) -> Self {
+        let clean = without_windows_verbatim_prefix(program);
+        let label = shell_label(&clean);
+        let detail = clean
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_owned();
+        Self {
+            shell: TerminalShell {
+                program: Some(clean),
+            },
+            label,
+            detail,
+        }
+    }
 }
 
 pub(crate) fn shell_args(program: &Path) -> &'static [&'static str] {
@@ -144,31 +156,25 @@ pub(crate) fn is_available(shell: &TerminalShell) -> bool {
 pub(crate) fn discover_shells() -> Vec<ShellChoice> {
     let mut choices = vec![ShellChoice::system_default()];
     let mut seen: Vec<PathBuf> = Vec::new();
+    let mut has_git_bash = false;
     let mut push_path = |path: PathBuf| {
         if !path.is_file() {
             return;
         }
-        let clean = super::paths::without_windows_verbatim_prefix(&path);
-        if seen
-            .iter()
-            .any(|existing| same_executable(existing, &clean))
-        {
+        let clean = without_windows_verbatim_prefix(&path);
+        if seen.iter().any(|existing| same_path(existing, &clean)) {
             return;
         }
-        let label = shell_label(&clean);
-        let detail = clean
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("")
-            .to_owned();
-        seen.push(clean.clone());
-        choices.push(ShellChoice {
-            shell: TerminalShell {
-                program: Some(clean),
-            },
-            label,
-            detail,
-        });
+        let choice = ShellChoice::from_path(&clean);
+        // Git for Windows ships both `Git\bin\bash.exe` and `Git\usr\bin\bash.exe`; keep the first.
+        if choice.label == "Git Bash" {
+            if has_git_bash {
+                return;
+            }
+            has_git_bash = true;
+        }
+        seen.push(clean);
+        choices.push(choice);
     };
 
     #[cfg(windows)]
@@ -269,13 +275,15 @@ fn unix_shell_candidates() -> Vec<PathBuf> {
 }
 
 fn is_git_bash(program: &Path) -> bool {
-    program
-        .to_string_lossy()
-        .to_ascii_lowercase()
-        .contains("git")
+    program.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|part| part.eq_ignore_ascii_case("git"))
+    })
 }
 
-fn system_default_detail() -> String {
+pub(crate) fn system_default_detail() -> String {
     #[cfg(windows)]
     let raw = std::env::var_os("ComSpec")
         .map(PathBuf::from)
@@ -293,24 +301,6 @@ fn system_default_detail() -> String {
         .to_owned()
 }
 
-fn same_executable(left: &Path, right: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        super::paths::without_windows_verbatim_prefix(left)
-            .as_os_str()
-            .as_encoded_bytes()
-            .eq_ignore_ascii_case(
-                super::paths::without_windows_verbatim_prefix(right)
-                    .as_os_str()
-                    .as_encoded_bytes(),
-            )
-    }
-    #[cfg(not(windows))]
-    {
-        left == right
-    }
-}
-
 #[derive(Deserialize, Serialize)]
 struct StoredShell {
     version: u32,
@@ -318,22 +308,12 @@ struct StoredShell {
     program: Option<String>,
 }
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
 pub(crate) fn load(path: &Path) -> io::Result<TerminalShell> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(TerminalShell::default());
-        }
-        Err(error) => return Err(error),
+    let Some(stored) = load_json::<StoredShell>(path)? else {
+        return Ok(TerminalShell::default());
     };
-    let stored: StoredShell = serde_json::from_slice(&bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if stored.version != 1 {
-        return Err(invalid("Unsupported terminal shell version"));
+        return Err(invalid_data("Unsupported terminal shell version"));
     }
     let program = match stored.program {
         None => None,
@@ -343,119 +323,23 @@ pub(crate) fn load(path: &Path) -> io::Result<TerminalShell> {
                 || trimmed.chars().count() > MAX_PROGRAM_LEN
                 || trimmed.chars().any(char::is_control)
             {
-                return Err(invalid("Invalid terminal shell path"));
+                return Err(invalid_data("Invalid terminal shell path"));
             }
-            Some(super::paths::without_windows_verbatim_prefix(Path::new(
-                trimmed,
-            )))
+            Some(without_windows_verbatim_prefix(Path::new(trimmed)))
         }
     };
     Ok(TerminalShell { program })
 }
 
 pub(crate) fn save(path: &Path, shell: &TerminalShell) -> io::Result<()> {
-    let stored = StoredShell {
-        version: 1,
-        program: shell
-            .program
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned()),
-    };
-    let mut bytes = serde_json::to_vec_pretty(&stored)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    bytes.push(b'\n');
-    super::atomic_file::write(path, &bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
-
-    struct TestDirectory(PathBuf);
-
-    impl TestDirectory {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "zeod-terminal-shell-{}-{}",
-                std::process::id(),
-                NEXT_TEST.fetch_add(1, Ordering::Relaxed),
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn preferences_roundtrip_and_missing_file_means_system_default() {
-        let root = TestDirectory::new();
-        let path = root.0.join("terminal-shell.json");
-        assert_eq!(load(&path).unwrap(), TerminalShell::default());
-        assert!(load(&path).unwrap().is_default());
-
-        let pwsh = TerminalShell::with_program(Some(PathBuf::from(
-            r"C:\Program Files\PowerShell\7\pwsh.exe",
-        )));
-        save(&path, &pwsh).unwrap();
-        assert_eq!(load(&path).unwrap(), pwsh);
-        assert!(!pwsh.is_default());
-
-        save(&path, &TerminalShell::default()).unwrap();
-        assert_eq!(load(&path).unwrap(), TerminalShell::default());
-        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn corrupt_empty_and_future_preferences_are_preserved() {
-        let root = TestDirectory::new();
-        let path = root.0.join("terminal-shell.json");
-        for bytes in [
-            b"invalid json".as_slice(),
-            br#"{"version":2,"program":"cmd.exe"}"#.as_slice(),
-            br#"{"version":1,"program":""}"#.as_slice(),
-            br#"{"version":1,"program":"   "}"#.as_slice(),
-            br#"{"version":1,"program":"pwsh\u0007.exe"}"#.as_slice(),
-        ] {
-            fs::write(&path, bytes).unwrap();
-            assert_eq!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
-            assert_eq!(fs::read(&path).unwrap(), bytes);
-        }
-    }
-
-    #[test]
-    fn shell_labels_args_and_discovery_are_deterministic() {
-        assert_eq!(
-            shell_label(Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe")),
-            "PowerShell 7"
-        );
-        assert_eq!(
-            shell_label(Path::new(
-                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-            )),
-            "Windows PowerShell"
-        );
-        assert_eq!(
-            shell_label(Path::new(r"C:\Windows\System32\cmd.exe")),
-            "Command Prompt"
-        );
-        assert_eq!(
-            shell_label(Path::new(r"C:\Program Files\Git\bin\bash.exe")),
-            "Git Bash"
-        );
-        assert_eq!(shell_args(Path::new("pwsh.exe")), &["-NoLogo"]);
-        assert_eq!(shell_args(Path::new("bash.exe")), &["--login", "-i"]);
-        assert!(shell_args(Path::new("cmd.exe")).is_empty());
-
-        let discovered = discover_shells();
-        assert!(!discovered.is_empty());
-        assert!(discovered[0].shell.is_default());
-    }
+    save_json(
+        path,
+        &StoredShell {
+            version: 1,
+            program: shell
+                .program
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+        },
+    )
 }

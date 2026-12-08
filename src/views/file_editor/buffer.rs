@@ -107,9 +107,7 @@ impl IndentStyle {
                 let delta = spaces.abs_diff(prev_spaces);
                 if delta == 2 {
                     diff_two += 1;
-                } else if delta == 4 {
-                    diff_four += 1;
-                } else if spaces % 4 == 0 {
+                } else if delta == 4 || spaces % 4 == 0 {
                     diff_four += 1;
                 } else if spaces % 2 == 0 {
                     diff_two += 1;
@@ -268,11 +266,6 @@ impl TextBuffer {
         self.total_slot_bytes.saturating_sub(1)
     }
 
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.len_bytes() == 0
-    }
-
     pub(super) fn line(&self, index: usize) -> &str {
         self.lines.get(index).map(String::as_str).unwrap_or("")
     }
@@ -318,7 +311,7 @@ impl TextBuffer {
         }
         let mut line_idx = chunk_idx * CHUNK_LINES;
         let chunk_end = ((chunk_idx + 1) * CHUNK_LINES).min(self.lines.len());
-        while line_idx + 1 < chunk_end && acc + self.lines[line_idx].len() + 1 <= byte {
+        while line_idx + 1 < chunk_end && acc + self.lines[line_idx].len() < byte {
             acc += self.lines[line_idx].len() + 1;
             line_idx += 1;
         }
@@ -556,19 +549,6 @@ impl TextBuffer {
         start..end
     }
 
-    pub(super) fn char_at(&self, byte: usize) -> Option<char> {
-        if byte >= self.len_bytes() {
-            return None;
-        }
-        let (line_idx, col) = self.byte_to_line_col(byte);
-        let line = &self.lines[line_idx];
-        if col < line.len() {
-            line[col..].chars().next()
-        } else {
-            Some('\n')
-        }
-    }
-
     pub(super) fn byte_to_position(&self, byte: usize) -> Position {
         let (line_idx, col_byte) = self.byte_to_line_col(byte);
         let col_chars = self.lines[line_idx][..col_byte].chars().count();
@@ -627,60 +607,99 @@ impl TextBuffer {
     }
 
     /// Find a matching `()`, `[]`, or `{}` pair adjacent to `cursor_byte`.
+    /// Walks `(line_idx, col)` directly across lines in O(1) per character.
     pub(super) fn matching_bracket(&self, cursor_byte: usize) -> Option<(usize, usize)> {
-        let candidate = if cursor_byte > 0 {
-            let prev = self.prev_char_byte(cursor_byte);
-            self.char_at(prev)
-                .and_then(bracket_pair)
-                .map(|pair| (prev, pair))
-        } else {
+        let try_at = |origin: usize| -> Option<(usize, usize)> {
+            let (mut line_idx, mut col) = self.byte_to_line_col(origin);
+            let ch = self.lines.get(line_idx)?.get(col..)?.chars().next()?;
+            let (open, close, forward) = bracket_pair(ch)?;
+            let mut depth = 1usize;
+            let mut scanned = 0usize;
+            let mut byte_pos = origin;
+            if forward {
+                let first_len = ch.len_utf8();
+                col += first_len;
+                byte_pos += first_len;
+                while scanned < MAX_BRACKET_SCAN_BYTES {
+                    let line = &self.lines[line_idx];
+                    if col < line.len() {
+                        let c = line[col..].chars().next()?;
+                        let len = c.len_utf8();
+                        scanned += len;
+                        if c == open {
+                            depth += 1;
+                        } else if c == close {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some((origin, byte_pos));
+                            }
+                        }
+                        col += len;
+                        byte_pos += len;
+                    } else if line_idx + 1 < self.lines.len() {
+                        line_idx += 1;
+                        col = 0;
+                        byte_pos += 1; // newline
+                        scanned += 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                while scanned < MAX_BRACKET_SCAN_BYTES && byte_pos > 0 {
+                    if col > 0 {
+                        let c = self.lines[line_idx][..col].chars().next_back()?;
+                        let len = c.len_utf8();
+                        col -= len;
+                        byte_pos -= len;
+                        scanned += len;
+                        if c == close {
+                            depth += 1;
+                        } else if c == open {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some((byte_pos, origin));
+                            }
+                        }
+                    } else if line_idx > 0 {
+                        line_idx -= 1;
+                        col = self.lines[line_idx].len();
+                        byte_pos -= 1; // newline
+                        scanned += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
             None
-        }
-        .or_else(|| {
-            self.char_at(cursor_byte)
-                .and_then(bracket_pair)
-                .map(|pair| (cursor_byte, pair))
-        });
-        let (origin, (open, close, forward)) = candidate?;
-        let mut depth = 1usize;
-        let mut scanned = 0usize;
-        let mut pos = origin;
-        if forward {
-            while scanned < MAX_BRACKET_SCAN_BYTES {
-                let next = self.next_char_byte(pos);
-                if next == pos || next >= self.len_bytes() {
-                    break;
-                }
-                pos = next;
-                scanned += 1;
-                match self.char_at(pos) {
-                    Some(c) if c == open => depth += 1,
-                    Some(c) if c == close => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some((origin, pos));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        } else {
-            while scanned < MAX_BRACKET_SCAN_BYTES && pos > 0 {
-                pos = self.prev_char_byte(pos);
-                scanned += 1;
-                match self.char_at(pos) {
-                    Some(c) if c == close => depth += 1,
-                    Some(c) if c == open => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some((pos, origin));
-                        }
-                    }
-                    _ => {}
-                }
+        };
+
+        if cursor_byte > 0 {
+            let prev = self.prev_char_byte(cursor_byte);
+            if let Some(found) = try_at(prev) {
+                return Some(found);
             }
         }
-        None
+        try_at(cursor_byte)
+    }
+
+    /// Count Unicode scalar values inside `range` without allocating a copy.
+    pub(super) fn count_chars_in_range(&self, range: Range<usize>) -> usize {
+        let start = self.clamp_byte(range.start);
+        let end = self.clamp_byte(range.end.max(start));
+        if start == end {
+            return 0;
+        }
+        let (start_line, start_col) = self.byte_to_line_col(start);
+        let (end_line, end_col) = self.byte_to_line_col(end);
+        if start_line == end_line {
+            return self.lines[start_line][start_col..end_col].chars().count();
+        }
+        let mut count = self.lines[start_line][start_col..].chars().count();
+        for line in &self.lines[start_line + 1..end_line] {
+            count += 1 + line.chars().count();
+        }
+        count + 1 + self.lines[end_line][..end_col].chars().count()
     }
 }
 
@@ -712,16 +731,15 @@ pub(super) fn clamp_char_boundary_ceil(text: &str, mut byte: usize) -> usize {
     byte
 }
 
-/// Expand tabs to visual spaces using exact tab stops, returning the display
-/// string and a byte map from original line byte offset -> display byte offset.
-pub(super) fn expand_tabs(line: &str, tab_width: usize) -> (String, Vec<usize>) {
+/// Expand tabs to visual spaces using exact tab stops. When the slice has no
+/// tabs, avoids allocating both the display string and the byte map.
+pub(super) fn expand_tabs(
+    line: &str,
+    tab_width: usize,
+) -> (std::borrow::Cow<'_, str>, Option<Vec<usize>>) {
     let tab_width = tab_width.max(1);
     if !line.contains('\t') {
-        let mut map = Vec::with_capacity(line.len() + 1);
-        for idx in 0..=line.len() {
-            map.push(idx);
-        }
-        return (line.to_owned(), map);
+        return (std::borrow::Cow::Borrowed(line), None);
     }
     let mut out = String::with_capacity(line.len() + 16);
     let mut map = vec![0usize; line.len() + 1];
@@ -743,28 +761,40 @@ pub(super) fn expand_tabs(line: &str, tab_width: usize) -> (String, Vec<usize>) 
         }
     }
     map[line.len()] = out.len();
-    (out, map)
+    (std::borrow::Cow::Owned(out), Some(map))
 }
 
-pub(super) fn expanded_byte_to_original(line: &str, map: &[usize], expanded_byte: usize) -> usize {
-    if !line.contains('\t') {
+#[inline]
+pub(super) fn map_orig_to_exp(map: Option<&[usize]>, orig_byte: usize) -> usize {
+    match map {
+        Some(map) => map[orig_byte.min(map.len().saturating_sub(1))],
+        None => orig_byte,
+    }
+}
+
+pub(super) fn expanded_byte_to_original(
+    line: &str,
+    map: Option<&[usize]>,
+    expanded_byte: usize,
+) -> usize {
+    let Some(map) = map else {
         return clamp_char_boundary_floor(line, expanded_byte);
-    }
-    let mut best_orig = 0usize;
-    let mut best_dist = usize::MAX;
-    for (byte_idx, _) in line.char_indices() {
-        let exp = map[byte_idx];
-        let dist = exp.abs_diff(expanded_byte);
-        if dist < best_dist {
-            best_dist = dist;
-            best_orig = byte_idx;
-        }
-    }
-    let end_dist = map[line.len()].abs_diff(expanded_byte);
-    if end_dist <= best_dist {
-        line.len()
+    };
+    // Binary search on monotonic `map` (O(log N) instead of O(N) linear scan).
+    let idx = map.partition_point(|&exp| exp < expanded_byte);
+    let upper = clamp_char_boundary_ceil(line, idx.min(line.len()));
+    let lower = if upper > 0 {
+        line[..upper]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(pos, _)| pos)
     } else {
-        best_orig
+        0
+    };
+    if map[upper].abs_diff(expanded_byte) <= map[lower].abs_diff(expanded_byte) {
+        upper
+    } else {
+        lower
     }
 }
 
@@ -805,6 +835,24 @@ pub(super) fn byte_for_visual_column(line: &str, target_col: usize, tab_width: u
     line.len()
 }
 
+enum PreparedQuery<'a> {
+    Exact(&'a str),
+    AsciiLower(Vec<u8>),
+    UnicodeLower(Vec<char>),
+}
+
+impl<'a> PreparedQuery<'a> {
+    fn new(query: &'a str, case_sensitive: bool) -> Self {
+        if case_sensitive {
+            Self::Exact(query)
+        } else if query.is_ascii() {
+            Self::AsciiLower(query.bytes().map(|b| b.to_ascii_lowercase()).collect())
+        } else {
+            Self::UnicodeLower(query.chars().flat_map(char::to_lowercase).collect())
+        }
+    }
+}
+
 pub(super) fn find_matches(
     buffer: &TextBuffer,
     query: &str,
@@ -814,24 +862,17 @@ pub(super) fn find_matches(
     if query.is_empty() {
         return Vec::new();
     }
+    let prepared = PreparedQuery::new(query, case_sensitive);
     let mut matches = Vec::new();
-    let multi_line = query.contains('\n');
-    if multi_line {
+    if query.contains('\n') {
         let full = buffer.to_string_lossy_joined();
-        collect_line_matches(&full, 0, query, case_sensitive, whole_word, &mut matches);
+        collect_line_matches(&full, 0, &prepared, whole_word, &mut matches);
         return matches;
     }
 
     let mut line_start = 0usize;
     for line in buffer.lines() {
-        collect_line_matches(
-            line,
-            line_start,
-            query,
-            case_sensitive,
-            whole_word,
-            &mut matches,
-        );
+        collect_line_matches(line, line_start, &prepared, whole_word, &mut matches);
         if matches.len() >= MAX_SEARCH_MATCHES {
             break;
         }
@@ -843,82 +884,94 @@ pub(super) fn find_matches(
 fn collect_line_matches(
     haystack: &str,
     base_offset: usize,
-    query: &str,
-    case_sensitive: bool,
+    prepared: &PreparedQuery<'_>,
     whole_word: bool,
     out: &mut Vec<Range<usize>>,
 ) {
-    if query.is_empty() || haystack.len() < query.len() {
-        return;
-    }
-    if case_sensitive {
-        let mut cursor = 0usize;
-        while let Some(rel) = haystack[cursor..].find(query) {
-            let start = cursor + rel;
-            let end = start + query.len();
-            if !whole_word || is_whole_word_match(haystack, start, end) {
-                out.push(base_offset + start..base_offset + end);
-                if out.len() >= MAX_SEARCH_MATCHES {
-                    return;
-                }
+    match prepared {
+        PreparedQuery::Exact(query) => {
+            if query.is_empty() || haystack.len() < query.len() {
+                return;
             }
-            cursor = start + query.chars().next().map_or(1, char::len_utf8);
-        }
-    } else if query.is_ascii() {
-        let needle: Vec<u8> = query.bytes().map(|b| b.to_ascii_lowercase()).collect();
-        let bytes = haystack.as_bytes();
-        let nlen = needle.len();
-        let mut idx = 0usize;
-        while idx + nlen <= bytes.len() {
-            if bytes[idx..idx + nlen]
-                .iter()
-                .zip(&needle)
-                .all(|(h, n)| h.to_ascii_lowercase() == *n)
-                && haystack.is_char_boundary(idx)
-                && haystack.is_char_boundary(idx + nlen)
-            {
-                let end = idx + nlen;
-                if !whole_word || is_whole_word_match(haystack, idx, end) {
-                    out.push(base_offset + idx..base_offset + end);
-                    if out.len() >= MAX_SEARCH_MATCHES {
-                        return;
-                    }
-                }
-                idx += 1;
-            } else {
-                idx += 1;
-            }
-        }
-    } else {
-        // Unicode-aware case-insensitive match preserving original byte offsets.
-        let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-        if needle.is_empty() {
-            return;
-        }
-        let mut lower_chars: Vec<(char, usize, usize)> = Vec::new();
-        for (byte_idx, ch) in haystack.char_indices() {
-            let end = byte_idx + ch.len_utf8();
-            for lower in ch.to_lowercase() {
-                lower_chars.push((lower, byte_idx, end));
-            }
-        }
-        if lower_chars.len() < needle.len() {
-            return;
-        }
-        for i in 0..=lower_chars.len() - needle.len() {
-            if lower_chars[i..i + needle.len()]
-                .iter()
-                .zip(&needle)
-                .all(|((ch, _, _), n)| ch == n)
-            {
-                let start = lower_chars[i].1;
-                let end = lower_chars[i + needle.len() - 1].2;
+            let mut cursor = 0usize;
+            while let Some(rel) = haystack[cursor..].find(query) {
+                let start = cursor + rel;
+                let end = start + query.len();
                 if !whole_word || is_whole_word_match(haystack, start, end) {
                     out.push(base_offset + start..base_offset + end);
                     if out.len() >= MAX_SEARCH_MATCHES {
                         return;
                     }
+                    // Advance past the full non-overlapping match so Replace All stays sound.
+                    cursor = end;
+                } else {
+                    cursor = start + query.chars().next().map_or(1, char::len_utf8);
                 }
+            }
+        }
+        PreparedQuery::AsciiLower(needle) => {
+            let nlen = needle.len();
+            if nlen == 0 || haystack.len() < nlen {
+                return;
+            }
+            let bytes = haystack.as_bytes();
+            let first = needle[0];
+            let mut idx = 0usize;
+            while idx + nlen <= bytes.len() {
+                if bytes[idx].to_ascii_lowercase() == first
+                    && bytes[idx..idx + nlen]
+                        .iter()
+                        .zip(needle)
+                        .all(|(h, n)| h.to_ascii_lowercase() == *n)
+                    && haystack.is_char_boundary(idx)
+                    && haystack.is_char_boundary(idx + nlen)
+                {
+                    let end = idx + nlen;
+                    if !whole_word || is_whole_word_match(haystack, idx, end) {
+                        out.push(base_offset + idx..base_offset + end);
+                        if out.len() >= MAX_SEARCH_MATCHES {
+                            return;
+                        }
+                        idx = end;
+                        continue;
+                    }
+                }
+                idx += 1;
+            }
+        }
+        PreparedQuery::UnicodeLower(needle) => {
+            if needle.is_empty() {
+                return;
+            }
+            let mut lower_chars: Vec<(char, usize, usize)> = Vec::with_capacity(haystack.len());
+            for (byte_idx, ch) in haystack.char_indices() {
+                let end = byte_idx + ch.len_utf8();
+                for lower in ch.to_lowercase() {
+                    lower_chars.push((lower, byte_idx, end));
+                }
+            }
+            if lower_chars.len() < needle.len() {
+                return;
+            }
+            let mut i = 0usize;
+            while i + needle.len() <= lower_chars.len() {
+                if lower_chars[i..i + needle.len()]
+                    .iter()
+                    .zip(needle)
+                    .all(|((ch, _, _), n)| ch == n)
+                {
+                    let start = lower_chars[i].1;
+                    let end = lower_chars[i + needle.len() - 1].2;
+                    if !whole_word || is_whole_word_match(haystack, start, end) {
+                        out.push(base_offset + start..base_offset + end);
+                        if out.len() >= MAX_SEARCH_MATCHES {
+                            return;
+                        }
+                        i += needle.len();
+                        continue;
+                    }
+                }
+                i += 1;
             }
         }
     }
@@ -944,7 +997,7 @@ pub(super) enum CommentSyntax {
 pub(super) fn comment_syntax(language: Option<&str>) -> Option<CommentSyntax> {
     match language? {
         "rust" | "javascript" | "typescript" | "tsx" | "go" | "c" | "cpp" | "csharp" | "java"
-        | "scala" | "swift" | "zig" | "proto" | "json" => Some(CommentSyntax::Line("//")),
+        | "scala" | "swift" | "zig" | "proto" => Some(CommentSyntax::Line("//")),
         "python" | "ruby" | "bash" | "toml" | "yaml" | "make" | "cmake" | "elixir" | "graphql" => {
             Some(CommentSyntax::Line("#"))
         }
@@ -967,6 +1020,7 @@ pub(super) struct EditorDoc {
     next_revision: u64,
     current_revision: u64,
     saved_revision: Option<u64>,
+    in_flight_save_revision: Option<u64>,
 }
 
 impl EditorDoc {
@@ -983,6 +1037,7 @@ impl EditorDoc {
             next_revision: 1,
             current_revision: 0,
             saved_revision: Some(0),
+            in_flight_save_revision: None,
         }
     }
 
@@ -996,14 +1051,26 @@ impl EditorDoc {
         self.current_revision = self.next_revision;
         self.next_revision = self.next_revision.wrapping_add(1);
         self.saved_revision = Some(self.current_revision);
+        self.in_flight_save_revision = None;
     }
 
     pub(super) fn revision(&self) -> u64 {
         self.current_revision
     }
 
+    pub(super) fn begin_save(&mut self, revision: u64) {
+        self.in_flight_save_revision = Some(revision);
+    }
+
+    pub(super) fn finish_save(&mut self, saved: Option<u64>) {
+        self.in_flight_save_revision = None;
+        if let Some(revision) = saved {
+            self.saved_revision = Some(revision);
+        }
+    }
+
     pub(super) fn mark_saved(&mut self, revision: u64) {
-        self.saved_revision = Some(revision);
+        self.finish_save(Some(revision));
     }
 
     pub(super) fn is_dirty(&self) -> bool {
@@ -1022,6 +1089,10 @@ impl EditorDoc {
 
     pub(super) fn selected_text(&self) -> String {
         self.buffer.slice_to_string(self.selection.range())
+    }
+
+    pub(super) fn selected_char_count(&self) -> usize {
+        self.buffer.count_chars_in_range(self.selection.range())
     }
 
     pub(super) fn select_all(&mut self) {
@@ -1085,6 +1156,7 @@ impl EditorDoc {
         let can_coalesce = !force_new_group
             && kind != EditKind::Other
             && self.saved_revision != Some(self.current_revision)
+            && self.in_flight_save_revision != Some(self.current_revision)
             && self.undo.last().is_some_and(|last| {
                 if last.kind != kind || now.duration_since(last.timestamp) > COALESCE_WINDOW {
                     return false;
@@ -1453,6 +1525,9 @@ impl EditorDoc {
             .buffer
             .line_start_byte(target_line.min(self.buffer.line_count() - 1));
         self.selection = Selection::caret(new_byte);
+        if let Some(last) = self.undo.last_mut() {
+            last.after_selection = self.selection;
+        }
         delta
     }
 

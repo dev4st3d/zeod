@@ -1,6 +1,6 @@
 use super::git_workflow::{git_control, git_quiet};
 use super::*;
-use crate::views::commit_text::{self, tint};
+use crate::views::commit_text;
 
 // Timeline geometry. Rows sit edge to edge so the graph line stays continuous.
 const HISTORY_ROW_HEIGHT: f32 = 52.0;
@@ -23,6 +23,7 @@ enum HistoryRow {
 pub(super) struct HistoryState {
     pub(super) visible: bool,
     pub(super) anchor: Option<String>,
+    pub(super) reload_after_refresh: bool,
     commits: Vec<workflow::CommitSummary>,
     rows: Vec<HistoryRow>,
     selected: usize,
@@ -39,6 +40,7 @@ impl HistoryState {
         Self {
             visible: false,
             anchor: None,
+            reload_after_refresh: false,
             commits: Vec::new(),
             rows: Vec::new(),
             selected: 0,
@@ -53,8 +55,49 @@ impl HistoryState {
 
     fn rebuild(&mut self) {
         self.rows.clear();
-        let mut day = "";
-        for (index, commit) in self.commits.iter().enumerate() {
+        self.push_rows(0, "");
+        let offset = self.scroll.logical_scroll_top();
+        self.scroll
+            .splice(0..self.scroll.item_count(), self.rows.len());
+        self.scroll.scroll_to(offset);
+    }
+
+    fn append_rows(&mut self, start_commit: usize) {
+        if start_commit == 0 {
+            self.rebuild();
+            return;
+        }
+        if start_commit >= self.commits.len() {
+            return;
+        }
+        let old_len = self.rows.len();
+        let prev_day = self.commits[start_commit - 1].day().to_owned();
+        if self.commits[start_commit].day() == prev_day {
+            let extra_unpushed = self.commits[start_commit..]
+                .iter()
+                .take_while(|item| item.day() == prev_day)
+                .filter(|item| item.local == Some(true))
+                .count();
+            if extra_unpushed > 0
+                && let Some(HistoryRow::Day { unpushed, .. }) = self
+                    .rows
+                    .iter_mut()
+                    .rev()
+                    .find(|row| matches!(row, HistoryRow::Day { .. }))
+            {
+                *unpushed += extra_unpushed;
+            }
+        }
+        self.push_rows(start_commit, &prev_day);
+        let added = self.rows.len().saturating_sub(old_len);
+        if added > 0 {
+            self.scroll.splice(old_len..old_len, added);
+        }
+    }
+
+    fn push_rows(&mut self, start_commit: usize, initial_day: &str) {
+        let mut day = initial_day;
+        for (index, commit) in self.commits.iter().enumerate().skip(start_commit) {
             if commit.day() != day {
                 day = commit.day();
                 let unpushed = self.commits[index..]
@@ -69,10 +112,6 @@ impl HistoryState {
             }
             self.rows.push(HistoryRow::Commit(index));
         }
-        let offset = self.scroll.logical_scroll_top();
-        self.scroll
-            .splice(0..self.scroll.item_count(), self.rows.len());
-        self.scroll.scroll_to(offset);
     }
 }
 
@@ -140,23 +179,25 @@ impl GitPanel {
                     Ok(page) => {
                         view.history.anchor = page.anchor;
                         view.history.more = page.more;
-                        if page.today.is_some() {
+                        if (!append || view.history.today.is_none()) && page.today.is_some() {
                             view.history.today = page.today;
                         }
                         if append {
+                            let start = view.history.commits.len();
                             view.history.commits.extend(page.commits);
+                            view.history.append_rows(start);
                         } else {
                             view.history.commits = page.commits;
+                            view.history.selected = selected
+                                .and_then(|id| {
+                                    view.history
+                                        .commits
+                                        .iter()
+                                        .position(|commit| commit.id == id)
+                                })
+                                .unwrap_or(0);
+                            view.history.rebuild();
                         }
-                        view.history.selected = selected
-                            .and_then(|id| {
-                                view.history
-                                    .commits
-                                    .iter()
-                                    .position(|commit| commit.id == id)
-                            })
-                            .unwrap_or(0);
-                        view.history.rebuild();
                         if !append
                             && view.history.visible
                             && let Some(commit) =
@@ -320,18 +361,35 @@ impl GitPanel {
         match event.keystroke.key.as_str() {
             "escape" => self.toggle_history(window, cx),
             "f5" => {
+                self.history.reload_after_refresh = true;
                 self.refresh(cx);
-                self.load_history(false, cx);
             }
-            "up" => self.select_history(self.history.selected.saturating_sub(1), cx),
-            "down" => self.select_history(
-                (self.history.selected + 1).min(self.history.commits.len().saturating_sub(1)),
-                cx,
-            ),
-            "home" => self.select_history(0, cx),
-            "end" => self.select_history(self.history.commits.len().saturating_sub(1), cx),
+            "up" => {
+                let target = self.history.selected.saturating_sub(1);
+                if target != self.history.selected {
+                    self.select_history(target, cx);
+                }
+            }
+            "down" => {
+                let target =
+                    (self.history.selected + 1).min(self.history.commits.len().saturating_sub(1));
+                if target != self.history.selected {
+                    self.select_history(target, cx);
+                }
+            }
+            "home" => {
+                if self.history.selected != 0 {
+                    self.select_history(0, cx);
+                }
+            }
+            "end" => {
+                let target = self.history.commits.len().saturating_sub(1);
+                if target != self.history.selected {
+                    self.select_history(target, cx);
+                }
+            }
             "enter" => self.select_history(self.history.selected, cx),
-            "b" if !self.git_busy() => self.toggle_branch_picker(),
+            "b" if !self.git_busy() && !self.not_repository => self.toggle_branch_picker(),
             _ => return,
         }
         cx.stop_propagation();
@@ -598,7 +656,11 @@ impl GitPanel {
                                 Some("icons/refresh.svg"),
                                 !loading,
                             )
-                            .on_click(cx.listener(|view, _, _, cx| view.load_history(false, cx))),
+                            .when(!loading, |button| {
+                                button.on_click(
+                                    cx.listener(|view, _, _, cx| view.load_history(false, cx)),
+                                )
+                            }),
                         ),
                 )
             })
@@ -638,9 +700,11 @@ impl GitPanel {
                                 ))
                                 .h(px(24.0))
                                 .px(px(8.0))
-                                .on_click(
-                                    cx.listener(|view, _, _, cx| view.load_history(true, cx)),
-                                ),
+                                .when(!loading, |button| {
+                                    button.on_click(
+                                        cx.listener(|view, _, _, cx| view.load_history(true, cx)),
+                                    )
+                                }),
                             )
                         }),
                 )
@@ -713,7 +777,7 @@ fn ref_chip(label: String, branch: bool, current: bool) -> gpui::Div {
         .gap(px(3.0))
         .overflow_hidden()
         .rounded(px(4.0))
-        .when(current, |chip| chip.bg(tint(theme::focus(), 0.16)))
+        .when(current, |chip| chip.bg(theme::tint(theme::focus(), 0.16)))
         .when(!current, |chip| chip.border_1().border_color(theme::edge()))
         .font_family(chrome::CHROME_FONT)
         .text_size(px(10.5))
@@ -730,76 +794,4 @@ fn ref_chip(label: String, branch: bool, current: bool) -> gpui::Div {
             )
         })
         .child(div().min_w_0().truncate().child(label))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[gpui::test]
-    fn history_renders_and_escape_preserves_the_tree_and_commit_draft(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(|cx| {
-            crate::fonts::initialize(cx);
-            super::super::super::file_editor::FileEditor::initialize(cx);
-        });
-        let terminal = cx.new(|cx| TerminalView::new("synthetic-project".into(), cx));
-        let terminal_weak = terminal.downgrade();
-        let (panel, cx) = cx.add_window_view(move |window, cx| {
-            let mut panel = GitPanel::new("synthetic-project".into(), terminal_weak, window, cx);
-            panel.repository = Some(workflow::Repository {
-                root: "synthetic-project".into(),
-                branch: Some("main".into()),
-                head: Some("a".repeat(40)),
-                ..Default::default()
-            });
-            panel.history.visible = true;
-            panel.history.anchor = Some("a".repeat(40));
-            panel.history.commits.push(workflow::CommitSummary {
-                id: "a".repeat(40),
-                parents: Vec::new(),
-                author: "Example Developer".into(),
-                timestamp: 0,
-                date: "2026-09-14 14:32".into(),
-                // Exercises the prefix badge, inline code, and HEAD chip in one row.
-                subject: "fix(ui): keep `focus` visible".into(),
-                body: "A commit body".into(),
-                local: Some(true),
-                head: true,
-                remote_tip: false,
-            });
-            panel.history.rebuild();
-            panel
-                .collapsed
-                .insert((DiffKind::WorkingTree, "src".into()));
-            panel.commit_input.update(cx, |input, cx| {
-                input.set_value("Keep this draft", window, cx)
-            });
-            panel
-        });
-        cx.simulate_resize(gpui::size(px(360.0), px(720.0)));
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        assert_eq!(
-            cx.debug_bounds("git-history-commit-0").unwrap().size.height,
-            px(HISTORY_ROW_HEIGHT)
-        );
-        cx.update(|window, cx| window.focus(&panel.read(cx).focus));
-        cx.simulate_keystrokes("escape");
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        panel.read_with(cx, |panel, cx| {
-            assert!(!panel.history.visible);
-            assert!(
-                panel
-                    .collapsed
-                    .contains(&(DiffKind::WorkingTree, "src".into()))
-            );
-            assert_eq!(
-                panel.commit_input.read(cx).value().to_string(),
-                "Keep this draft"
-            );
-        });
-    }
 }

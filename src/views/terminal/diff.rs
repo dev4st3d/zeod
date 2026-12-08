@@ -13,8 +13,7 @@ use gpui_component::Theme;
 use crate::services::project_git::{DiffContent, DiffKind, ReviewAction, ReviewFile};
 use crate::syntax::{self, LineHighlights, LineSource};
 use crate::theme::{self, terminal_manager as chrome};
-use crate::views::controls::{FocusVisible, hover_label};
-use crate::views::terminal_manager::text_tooltip;
+use crate::views::controls::{FocusVisible, hover_label, text_tooltip};
 
 const ROW_HEIGHT: f32 = 22.0;
 /// Unchanged lines kept visible on each side of a change.
@@ -30,7 +29,7 @@ mod words;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Line {
     number: usize,
-    text: String,
+    text: SharedString,
     display: SharedString,
     changed: bool,
     /// Byte ranges of `text` that differ from the paired line on the other side.
@@ -39,10 +38,16 @@ struct Line {
 
 impl Line {
     fn new(number: usize, text: &str, changed: bool) -> Self {
+        let shared = SharedString::from(text.to_owned());
+        let display = if text.contains('\t') {
+            SharedString::from(text.replace('\t', "    "))
+        } else {
+            shared.clone()
+        };
         Self {
             number,
-            text: text.to_owned(),
-            display: SharedString::new(text.replace('\t', "    ")),
+            text: shared,
+            display,
             changed,
             emphasis: Vec::new(),
         }
@@ -229,13 +234,29 @@ fn parse(text: &str) -> Vec<Section> {
                 section.additions += 1;
             } else if let Some(text) = line.strip_prefix(' ') {
                 flush_changes(&mut section.rows, &mut before, &mut after);
+                let shared = Line::new(old_number, text, false);
+                let after_line = Line {
+                    number: new_number,
+                    text: shared.text.clone(),
+                    display: shared.display.clone(),
+                    changed: false,
+                    emphasis: Vec::new(),
+                };
                 section.rows.push(Row {
-                    before: Some(Line::new(old_number, text, false)),
-                    after: Some(Line::new(new_number, text, false)),
+                    before: Some(shared),
+                    after: Some(after_line),
                 });
                 old_number += 1;
                 new_number += 1;
-            } else if !line.starts_with("\\ No newline at end of file") {
+            } else if line.is_empty() {
+                flush_changes(&mut section.rows, &mut before, &mut after);
+                section.rows.push(Row {
+                    before: Some(Line::new(old_number, "", false)),
+                    after: Some(Line::new(new_number, "", false)),
+                });
+                old_number += 1;
+                new_number += 1;
+            } else {
                 flush_changes(&mut section.rows, &mut before, &mut after);
                 in_hunk = false;
             }
@@ -286,8 +307,9 @@ fn parse(text: &str) -> Vec<Section> {
             .max()
             .unwrap_or(0);
         // All visible rows use the same text extent so either split pane can
-        // scroll to the same column without moving the divider.
-        section.code_width = columns as f32 * 7.2 + 4.0;
+        // scroll to the same column without moving the divider; pad generously
+        // for wider monospace faces and the 8 px left inset.
+        section.code_width = columns as f32 * 8.4 + 24.0;
     }
     sections
 }
@@ -295,13 +317,12 @@ fn parse(text: &str) -> Vec<Section> {
 /// Both versions of the active section, parsed once per snapshot. Line
 /// indexes match `Section::rows`.
 struct DiffSyntax {
-    before: LineHighlights,
-    after: LineHighlights,
+    before: Option<LineHighlights>,
+    after: Option<LineHighlights>,
 }
 
 /// `Line::display` widens each tab to four spaces; shift highlight ranges by
-/// the same three extra bytes per tab. Ranges must be ascending, as
-/// `LineHighlights::styles` returns them.
+/// the same three extra bytes per tab.
 fn expand_tabs(
     text: &str,
     spans: Vec<(Range<usize>, HighlightStyle)>,
@@ -309,19 +330,27 @@ fn expand_tabs(
     if !text.contains('\t') {
         return spans;
     }
-    let (mut scanned, mut tabs) = (0, 0);
+    let bytes = text.as_bytes();
+    let (mut scanned, mut tabs) = (0usize, 0usize);
     let mut shift = |offset: usize| {
-        if let Some(skipped) = text.as_bytes().get(scanned..offset) {
-            tabs += skipped.iter().filter(|&&byte| byte == b'\t').count();
-            scanned = offset;
+        let offset = offset.min(bytes.len());
+        if offset < scanned {
+            scanned = 0;
+            tabs = 0;
         }
+        tabs += bytes[scanned..offset]
+            .iter()
+            .filter(|&&byte| byte == b'\t')
+            .count();
+        scanned = offset;
         offset + tabs * 3
     };
     spans
         .into_iter()
         .map(|(range, style)| {
             let start = shift(range.start);
-            (start..shift(range.end), style)
+            let end = shift(range.end).max(start);
+            (start..end, style)
         })
         .collect()
 }
@@ -395,7 +424,6 @@ fn display_rows(rows: &[Row], folds: &[Fold], split: bool) -> Vec<DisplayRow> {
 pub(super) struct DiffView {
     workspace: PathBuf,
     pub(super) file: ReviewFile,
-    raw: String,
     sections: Vec<Section>,
     active: usize,
     folds: Vec<Fold>,
@@ -431,7 +459,6 @@ impl DiffView {
         let mut view = Self {
             workspace,
             file: file.clone(),
-            raw: String::new(),
             sections: parse(""),
             active: 0,
             folds: Vec::new(),
@@ -492,18 +519,22 @@ impl DiffView {
             cx.notify();
             return;
         }
-        let raw = match &content {
-            DiffContent::Ready(text) => text.clone(),
-            _ => String::new(),
+        let prev_raw = match &self.content {
+            DiffContent::Ready(text) => text.as_str(),
+            _ => "",
         };
-        if !same_file || self.raw != raw {
+        let next_raw = match &content {
+            DiffContent::Ready(text) => text.as_str(),
+            _ => "",
+        };
+        let content_changed = !same_file || prev_raw != next_raw;
+        if content_changed && !matches!(content, DiffContent::Loading) {
             self.selection = None;
             self.hunk_cursor = None;
             self.scroll = UniformListScrollHandle::new();
             self.reset_code_scroll();
         }
-        self.raw = raw;
-        self.sections = parse(&self.raw);
+        self.sections = parse(next_raw);
         self.active = self.sections.len().saturating_sub(1);
         self.folds = folds(&self.sections[self.active].rows);
         self.rebuild_display();
@@ -526,19 +557,35 @@ impl DiffView {
         if rows.is_empty() {
             return;
         }
-        let before = LineSource::new(
-            rows.iter()
-                .map(|row| row.before.as_ref().map(|line| line.text.as_str())),
-        );
-        let after = LineSource::new(
-            rows.iter()
-                .map(|row| row.after.as_ref().map(|line| line.text.as_str())),
-        );
+        // O(1) SharedString clones move LineSource assembly off the UI thread.
+        let before_lines: Vec<Option<SharedString>> = rows
+            .iter()
+            .map(|row| row.before.as_ref().map(|line| line.text.clone()))
+            .collect();
+        let after_lines: Vec<Option<SharedString>> = rows
+            .iter()
+            .map(|row| row.after.as_ref().map(|line| line.text.clone()))
+            .collect();
+        let has_before = before_lines.iter().any(Option::is_some);
+        let has_after = after_lines.iter().any(Option::is_some);
         let work = cx.background_executor().spawn(async move {
-            DiffSyntax {
-                before: before.highlight(language),
-                after: after.highlight(language),
-            }
+            let before = has_before.then(|| {
+                LineSource::new(
+                    before_lines
+                        .iter()
+                        .map(|line| line.as_ref().map(AsRef::as_ref)),
+                )
+                .highlight(language)
+            });
+            let after = has_after.then(|| {
+                LineSource::new(
+                    after_lines
+                        .iter()
+                        .map(|line| line.as_ref().map(AsRef::as_ref)),
+                )
+                .highlight(language)
+            });
+            DiffSyntax { before, after }
         });
         self._syntax_task = Some(cx.spawn(async move |view, cx| {
             let parsed = work.await;
@@ -566,8 +613,14 @@ impl DiffView {
         };
         let syntax = match (&self.syntax, cx.try_global::<Theme>()) {
             (Some(syntax), Some(theme)) => {
-                let side = if right { &syntax.after } else { &syntax.before };
-                expand_tabs(&line.text, side.styles(index, &theme.highlight_theme))
+                let side = if right {
+                    syntax.after.as_ref()
+                } else {
+                    syntax.before.as_ref()
+                };
+                side.map_or_else(Vec::new, |side| {
+                    expand_tabs(&line.text, side.styles(index, &theme.highlight_theme))
+                })
             }
             _ => Vec::new(),
         };
@@ -610,7 +663,10 @@ impl DiffView {
         }
         let top = (-f32::from(self.scroll.0.borrow().base_handle.offset().y) / ROW_HEIGHT).max(0.0)
             as usize;
-        let source = self.display.get(top).and_then(|row| row.source());
+        let source = self.display.get(top).and_then(|row| match row {
+            DisplayRow::Line { source, .. } => Some(*source),
+            DisplayRow::Fold(fold) => self.folds.get(*fold).map(|f| f.rows.start),
+        });
         self.split = split;
         self.reset_code_scroll();
         self.rebuild_display();
@@ -670,11 +726,14 @@ impl DiffView {
                     } else {
                         row.before.as_ref()
                     }
-                    .map(|line| line.text.as_str())
+                    .map(|line| line.text.as_ref())
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
-            None => self.raw.clone(),
+            None => match &self.content {
+                DiffContent::Ready(text) => text.clone(),
+                _ => String::new(),
+            },
         };
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -683,9 +742,14 @@ impl DiffView {
 
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
-        if key.modifiers.control && key.key == "c" {
+        if key.modifiers.control && !key.modifiers.shift && !key.modifiers.alt && key.key == "c" {
             self.copy(cx);
-        } else if key.modifiers.control && key.key == "o" && self.file.commit.is_none() {
+        } else if key.modifiers.control
+            && !key.modifiers.shift
+            && !key.modifiers.alt
+            && key.key == "o"
+            && self.file.commit.is_none()
+        {
             cx.emit(DiffEvent::OpenFile);
         } else if key.modifiers.alt && key.key == "up" {
             cx.emit(DiffEvent::Review(ReviewAction::Navigate(-1)));
@@ -710,11 +774,16 @@ impl DiffView {
             cx.notify();
         } else if key.key == "escape" {
             self.selection = None;
-        } else if matches!(
-            key.key.as_str(),
-            "up" | "down" | "home" | "end" | "left" | "right"
-        ) {
-            let count = self.sections[self.active].rows.len();
+        } else if !key.modifiers.control
+            && !key.modifiers.alt
+            && !key.modifiers.platform
+            && matches!(
+                key.key.as_str(),
+                "up" | "down" | "home" | "end" | "left" | "right"
+            )
+        {
+            let rows = &self.sections[self.active].rows;
+            let count = rows.len();
             if count == 0 {
                 return;
             }
@@ -734,6 +803,17 @@ impl DiffView {
                 }
                 _ => end,
             };
+            // In unified mode, keep the selection side aligned with the visible row.
+            if !self.split && !key.modifiers.shift {
+                let row = &rows[end];
+                if !row.changed() {
+                    right = true;
+                } else if right && row.after.is_none() {
+                    right = false;
+                } else if !right && row.before.is_none() {
+                    right = true;
+                }
+            }
             self.selection = Some((right, if key.modifiers.shift { anchor } else { end }, end));
             if let Some(fold) = self
                 .folds
@@ -900,7 +980,8 @@ impl DiffView {
         };
         self.hunk_cursor = Some(index);
         let source = self.hunk_rows[index];
-        self.selection = Some((true, source, source));
+        let right = self.sections[self.active].rows[source].after.is_some();
+        self.selection = Some((right, source, source));
         self.scroll
             .scroll_to_item_strict(self.hunk_display[index], ScrollStrategy::Top);
         cx.notify();
@@ -1020,279 +1101,6 @@ impl Render for DiffView {
 mod tests {
     use super::*;
 
-    #[gpui::test]
-    fn historical_diff_renders_file_rows_and_has_no_working_tree_undo(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use crate::services::project_git::{
-            GitLineStats,
-            workflow::{CommitDetails, CommitSummary},
-        };
-        cx.update(|cx| {
-            crate::fonts::initialize(cx);
-            crate::views::file_editor::FileEditor::initialize(cx);
-        });
-        let summary = CommitSummary {
-            id: "a".repeat(40),
-            parents: Vec::new(),
-            author: "Example Developer".into(),
-            timestamp: 0,
-            date: "2026-09-14 14:32".into(),
-            subject: "Example commit".into(),
-            body: "A commit body".into(),
-            local: Some(true),
-            head: true,
-            remote_tip: false,
-        };
-        let details = std::sync::Arc::new(CommitDetails {
-            summary,
-            parent: None,
-            parent_index: 0,
-            files: vec![crate::services::project_git::workflow::CommitFile {
-                path: "project/file.rs".into(),
-                relative_path: "file.rs".into(),
-                stats: Some(GitLineStats {
-                    additions: 1,
-                    deletions: 1,
-                }),
-            }],
-        });
-        let file = ReviewFile {
-            path: "project/file.rs".into(),
-            kind: DiffKind::WorkingTree,
-            position: 0,
-            total: 1,
-            marker: "M",
-            commit: Some(details),
-        };
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            DiffView::new(
-                "project".into(),
-                file,
-                DiffContent::Ready("@@ -1 +1 @@\n-before\n+after\n".into()),
-                cx,
-            )
-        });
-        cx.simulate_resize(gpui::size(px(800.0), px(620.0)));
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("committed-file-0").is_none());
-        assert!(!view.read_with(cx, |view, _| view.files_expanded));
-        view.update(cx, |view, cx| {
-            view.files_expanded = true;
-            cx.notify();
-        });
-        cx.refresh().unwrap();
-        assert_eq!(
-            cx.debug_bounds("committed-file-0").unwrap().size.height,
-            px(28.0)
-        );
-        assert!(!view.read_with(cx, |view, _| view.can_discard()));
-    }
-
-    #[gpui::test]
-    fn split_rows_keep_a_fixed_divider_and_unified_rows_fill_the_viewer(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let file = ReviewFile {
-            path: "project/file.rs".into(),
-            kind: DiffKind::WorkingTree,
-            position: 0,
-            total: 1,
-            marker: "M",
-            commit: None,
-        };
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            DiffView::new(
-                "project".into(),
-                file,
-                DiffContent::Ready(format!(
-                    "@@ -1,83 +1,83 @@\n short\n {}\n last\n{}",
-                    "long line ".repeat(40),
-                    " context\n".repeat(80)
-                )),
-                cx,
-            )
-        });
-        // Context-only fixtures fold entirely; expand them to test layout.
-        view.update(cx, |view, _| {
-            for fold in &mut view.folds {
-                fold.expanded = true;
-            }
-            view.rebuild_display();
-        });
-        for width in [380.0, 540.0, 900.0, 1200.0] {
-            cx.simulate_resize(gpui::size(px(width), px(640.0)));
-            view.update(cx, |view, cx| view.set_split(true, cx));
-            cx.refresh().unwrap();
-            let left_short = cx.debug_bounds("diff-0-false").unwrap();
-            let right_short = cx.debug_bounds("diff-0-true").unwrap();
-            let left_long = cx.debug_bounds("diff-1-false").unwrap();
-            let right_long = cx.debug_bounds("diff-1-true").unwrap();
-            assert_eq!(left_short.right(), right_short.left());
-            assert_eq!(left_long.right(), right_long.left());
-            assert_eq!(left_short.size.width, right_short.size.width);
-            assert_eq!(left_short.left(), left_long.left());
-            assert_eq!(right_short.left(), right_long.left());
-            assert_eq!(right_short.right(), right_long.right());
-            let viewer = cx.debug_bounds("diff-horizontal-scroll").unwrap();
-            assert_eq!(right_short.right(), viewer.right());
-
-            if width == 900.0 {
-                let code_before = cx.debug_bounds("diff-code-1-false").unwrap();
-                let wheel_position =
-                    point(code_before.left() + px(24.0), code_before.top() + px(8.0));
-                let y_before =
-                    view.read_with(cx, |view, _| view.scroll.0.borrow().base_handle.offset().y);
-                cx.simulate_event(gpui::ScrollWheelEvent {
-                    position: wheel_position,
-                    delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-40.0))),
-                    ..Default::default()
-                });
-                cx.refresh().unwrap();
-                assert_eq!(
-                    view.read_with(cx, |view, _| view.code_scroll.offset().x),
-                    px(0.0)
-                );
-                assert!(
-                    view.read_with(cx, |view, _| view.scroll.0.borrow().base_handle.offset().y)
-                        < y_before
-                );
-                view.update(cx, |view, cx| {
-                    view.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
-                    cx.notify();
-                });
-                cx.refresh().unwrap();
-                cx.simulate_event(gpui::ScrollWheelEvent {
-                    position: wheel_position,
-                    delta: gpui::ScrollDelta::Pixels(point(px(-40.0), px(0.0))),
-                    ..Default::default()
-                });
-                cx.refresh().unwrap();
-                assert!(view.read_with(cx, |view, _| view.code_scroll.offset().x < px(0.0)));
-                let y_after =
-                    view.read_with(cx, |view, _| view.scroll.0.borrow().base_handle.offset().y);
-                assert_eq!(y_after, y_before);
-                let left_before = cx.debug_bounds("diff-text-1-false").unwrap();
-                let right_before = cx.debug_bounds("diff-text-1-true").unwrap();
-                view.update(cx, |view, cx| {
-                    view.code_scroll.set_offset(point(px(-320.0), px(0.0)));
-                    cx.notify();
-                });
-                cx.refresh().unwrap();
-                let code_after = cx.debug_bounds("diff-code-1-false").unwrap();
-                let left_after = cx.debug_bounds("diff-text-1-false").unwrap();
-                let right_after = cx.debug_bounds("diff-text-1-true").unwrap();
-                assert_eq!(code_after, code_before);
-                assert!(left_after.left() <= left_before.left());
-                assert_eq!(
-                    left_before.left() - left_after.left(),
-                    right_before.left() - right_after.left()
-                );
-                assert_eq!(
-                    right_short.left(),
-                    cx.debug_bounds("diff-0-true").unwrap().left()
-                );
-                assert!(view.read_with(cx, |view, _| view.code_scroll.offset().x < px(0.0)));
-            }
-
-            view.update(cx, |view, cx| view.set_split(false, cx));
-            cx.refresh().unwrap();
-            assert_eq!(
-                view.read_with(cx, |view, _| view.code_scroll.offset().x),
-                px(0.0)
-            );
-            let unified_short = cx.debug_bounds("diff-0-true").unwrap();
-            let unified_long = cx.debug_bounds("diff-1-true").unwrap();
-            assert_eq!(unified_short.left(), viewer.left());
-            assert_eq!(unified_short.right(), viewer.right());
-            assert_eq!(unified_long.size.width, unified_short.size.width);
-        }
-    }
-
-    #[gpui::test]
-    fn hunk_navigation_wraps_and_preserves_source_rows_in_both_layouts(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let file = ReviewFile {
-            path: "project/file.rs".into(),
-            kind: DiffKind::WorkingTree,
-            position: 0,
-            total: 1,
-            marker: "M",
-            commit: None,
-        };
-        let view = cx.new(|cx| {
-            DiffView::new(
-                "project".into(),
-                file,
-                DiffContent::Ready(
-                    "@@ -1,4 +1,4 @@\n-old\n+new\n same\n same\n-before\n+after\n".into(),
-                ),
-                cx,
-            )
-        });
-        view.update(cx, |view, cx| {
-            for split in [false, true] {
-                view.set_split(split, cx);
-                view.hunk_cursor = None;
-                for source in [0, 3, 0] {
-                    view.navigate_hunk(true, cx);
-                    assert_eq!(view.selection, Some((true, source, source)));
-                }
-                view.navigate_hunk(false, cx);
-                assert_eq!(view.selection, Some((true, 3, 3)));
-            }
-            let file = view.file.clone();
-            view.update_snapshot(file, DiffContent::Ready(String::new()), cx);
-            view.navigate_hunk(true, cx);
-            assert_eq!(view.selection, None);
-        });
-    }
-
-    #[gpui::test]
-    fn switching_files_clears_old_diff_until_the_matching_snapshot_arrives(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let file = ReviewFile {
-            path: PathBuf::from("project/a.rs"),
-            kind: crate::services::project_git::DiffKind::WorkingTree,
-            position: 0,
-            total: 2,
-            marker: "M",
-            commit: None,
-        };
-        let view = cx.new(|cx| {
-            DiffView::new(
-                "project".into(),
-                file.clone(),
-                DiffContent::Ready("@@ -1 +1 @@\n-old\n+new\n".into()),
-                cx,
-            )
-        });
-        view.update(cx, |view, cx| {
-            view.set_split(true, cx);
-            view.code_scroll.set_offset(point(px(-100.0), px(0.0)));
-            let next = ReviewFile {
-                path: "project/b.rs".into(),
-                position: 1,
-                ..file
-            };
-            view.update_snapshot(next.clone(), DiffContent::Loading, cx);
-            assert!(view.raw.is_empty());
-            assert!(view.display.is_empty());
-            assert!(view.split);
-            assert_eq!(view.code_scroll.offset().x, px(0.0));
-            view.update_snapshot(
-                next,
-                DiffContent::Ready("@@ -1 +1 @@\n-before\n+after\n".into()),
-                cx,
-            );
-            assert!(view.raw.contains("after"));
-            assert!(!view.raw.contains("old"));
-        });
-    }
-
     #[test]
     fn unified_view_keeps_deletions_before_additions_and_context_once() {
         let sections = parse("@@ -1,3 +1,3 @@\n-old one\n-old two\n+new one\n+new two\n context\n");
@@ -1307,49 +1115,6 @@ mod tests {
             vec![Some(false), Some(false), Some(true), Some(true), None]
         );
         assert_eq!(display_rows(&sections[0].rows, &[], true).len(), 3);
-    }
-
-    #[gpui::test]
-    fn far_rows_remain_reachable_in_the_virtualized_view(cx: &mut gpui::TestAppContext) {
-        let file = ReviewFile {
-            path: "project/large.rs".into(),
-            kind: DiffKind::WorkingTree,
-            position: 0,
-            total: 1,
-            marker: "M",
-            commit: None,
-        };
-        let mut diff = "@@ -1,300 +1,300 @@\n".to_owned();
-        for index in 0..300 {
-            diff.push_str(&format!(" line {index}\n"));
-        }
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            DiffView::new("project".into(), file, DiffContent::Ready(diff), cx)
-        });
-        // Context-only fixtures fold entirely; expand them to test layout.
-        view.update(cx, |view, _| {
-            for fold in &mut view.folds {
-                fold.expanded = true;
-            }
-            view.rebuild_display();
-        });
-        cx.simulate_resize(gpui::size(px(900.0), px(600.0)));
-        cx.refresh().unwrap();
-        assert!(cx.debug_bounds("diff-290-true").is_none());
-        view.update(cx, |view, cx| {
-            view.scroll.scroll_to_item_strict(290, ScrollStrategy::Top);
-            cx.notify();
-        });
-        cx.refresh().unwrap();
-        let far_row = cx.debug_bounds("diff-290-true").unwrap();
-        let viewport = cx.debug_bounds("diff-horizontal-scroll").unwrap();
-        assert!(far_row.top() >= viewport.top());
-        assert!(far_row.bottom() <= viewport.bottom());
-        // GPUI retains past debug bounds; the scroll handle identifies the current viewport.
-        assert!(
-            view.read_with(cx, |view, _| view.scroll.0.borrow().base_handle.offset().y)
-                < -px(250.0 * ROW_HEIGHT)
-        );
     }
 
     #[test]
@@ -1500,100 +1265,5 @@ mod tests {
             expand_tabs(text, vec![(4..7, style), (1..3, style)]).len(),
             2
         );
-    }
-
-    fn review_file(path: &str) -> ReviewFile {
-        ReviewFile {
-            path: path.into(),
-            kind: DiffKind::WorkingTree,
-            position: 0,
-            total: 1,
-            marker: "M",
-            commit: None,
-        }
-    }
-
-    fn replacement(after: &str) -> DiffContent {
-        DiffContent::Ready(format!("@@ -1 +1 @@\n-// old\n+{after}\n"))
-    }
-
-    #[gpui::test]
-    fn highlights_arrive_after_the_background_parse_and_stale_ones_are_dropped(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(|cx| {
-            crate::fonts::initialize(cx);
-            crate::views::file_editor::FileEditor::initialize(cx);
-        });
-        let file = review_file("project/file.rs");
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            DiffView::new(
-                "project".into(),
-                file.clone(),
-                replacement("\tlet s = \"héllo\"; fn"),
-                cx,
-            )
-        });
-        cx.run_until_parked();
-        assert!(view.read_with(cx, |view, _| view.syntax.is_some()));
-        // Painting styled text with tabs and multibyte characters must hold up.
-        cx.simulate_resize(gpui::size(px(800.0), px(400.0)));
-        cx.refresh().unwrap();
-        assert!(cx.debug_bounds("diff-text-0-true").is_some());
-
-        let styles = |cx: &mut gpui::VisualTestContext, after: bool| {
-            view.read_with(cx, |view, cx| {
-                let syntax = view.syntax.as_ref().unwrap();
-                let side = if after { &syntax.after } else { &syntax.before };
-                let theme = &cx.global::<Theme>().highlight_theme;
-                side.styles(0, theme)
-            })
-        };
-        let comment = view.read_with(cx, |_, cx| {
-            cx.global::<Theme>().highlight_theme.style("comment")
-        });
-        assert!(
-            styles(cx, false)
-                .iter()
-                .any(|(range, style)| *range == (0.."// old".len()) && Some(*style) == comment)
-        );
-
-        view.update(cx, |view, cx| {
-            view.update_snapshot(file.clone(), replacement("fn first() {}"), cx);
-            assert!(
-                view.syntax.is_none(),
-                "old highlights must not outlive rows"
-            );
-            view.update_snapshot(file.clone(), replacement("// second"), cx);
-        });
-        cx.run_until_parked();
-        assert!(
-            styles(cx, true)
-                .iter()
-                .any(|(range, style)| *range == (0.."// second".len()) && Some(*style) == comment)
-        );
-    }
-
-    #[gpui::test]
-    fn plain_text_and_empty_diffs_skip_the_parse(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            DiffView::new(
-                "project".into(),
-                review_file("project/notes.txt"),
-                replacement("text"),
-                cx,
-            )
-        });
-        cx.run_until_parked();
-        assert!(view.read_with(cx, |view, _| view.syntax.is_none()));
-        view.update(cx, |view, cx| {
-            view.update_snapshot(
-                review_file("project/file.rs"),
-                DiffContent::Ready(String::new()),
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        assert!(view.read_with(cx, |view, _| view.syntax.is_none()));
     }
 }

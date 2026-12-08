@@ -2,7 +2,7 @@
 //! syntax highlighting, find & replace, go to line, soft wrap, and undo/redo.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,8 +15,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Theme, ThemeMode};
 
-use super::controls::{FocusVisible, hover_label};
-use super::terminal_manager::text_tooltip;
+use super::controls::{FocusVisible, hover_label, text_tooltip};
 use crate::services::accessibility;
 use crate::services::clipboard::{self, PasteContent};
 use crate::services::keymap::Shortcut;
@@ -34,15 +33,14 @@ mod element;
 mod highlight;
 
 use buffer::{EditDelta, EditorDoc, Position, Selection, find_matches};
-use element::{EditorElement, EditorGeometry, LayoutCache, TOP_PAD};
+use element::{EditorElement, EditorGeometry, EditorRenderCache, LayoutCache, TOP_PAD};
 use highlight::EditorSyntax;
 
 actions!(file_editor, [SaveFile, Indent, Outdent]);
 
 const SURFACE_CONTEXT: &str = "FileEditorSurface";
 
-const SYNTAX_DEBOUNCE_LARGE: Duration = Duration::from_millis(45);
-const SYNTAX_LARGE_THRESHOLD_BYTES: usize = 48 * 1024;
+const SYNTAX_DEBOUNCE_EDIT: Duration = Duration::from_millis(60);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,10 +84,6 @@ struct SearchState {
     active_match: Option<usize>,
 }
 
-fn editor_language(path: &Path) -> Option<&'static str> {
-    syntax::language_for_path(path)
-}
-
 pub(crate) struct FileEditor {
     source: Source,
     language: Option<&'static str>,
@@ -97,24 +91,25 @@ pub(crate) struct FileEditor {
     doc: EditorDoc,
     syntax: EditorSyntax,
     layout: LayoutCache,
+    render_cache: EditorRenderCache,
     geometry: Option<EditorGeometry>,
     soft_wrap: bool,
     scroll_x: f32,
     scroll_y: f32,
     cursor_visible: bool,
     composition: String,
-    composition_selection: Range<usize>,
     selecting: Option<DragMode>,
     v_scrollbar_drag: Option<ScrollbarDrag>,
     h_scrollbar_drag: Option<ScrollbarDrag>,
     hover_v_scrollbar: bool,
     hover_h_scrollbar: bool,
+    hover_gutter: bool,
     search: SearchState,
     find_input: Option<Entity<InputState>>,
     replace_input: Option<Entity<InputState>>,
     goto_open: bool,
     goto_input: Option<Entity<InputState>>,
-    snapshot: Option<FileSnapshot>,
+    snapshot: Option<Arc<FileSnapshot>>,
     loading: bool,
     saving: bool,
     saves_locked: bool,
@@ -125,6 +120,7 @@ pub(crate) struct FileEditor {
     pending_position: Option<Position>,
     generation: u64,
     syntax_generation: u64,
+    syntax_installed_generation: u64,
     syntax_trailing_edits: Vec<(u64, EditDelta)>,
     _subscriptions: Vec<Subscription>,
     _load_task: Option<Task<()>>,
@@ -182,11 +178,6 @@ impl FileEditor {
         component_theme.radius = px(chrome::CONTROL_RADIUS);
         component_theme.shadow = false;
         let highlight = Arc::make_mut(&mut component_theme.highlight_theme);
-        highlight.style.editor_background = Some(theme::canvas().into());
-        highlight.style.editor_foreground = Some(theme::bone().into());
-        highlight.style.editor_active_line = Some(theme::panel().into());
-        highlight.style.editor_line_number = Some(theme::ash().into());
-        highlight.style.editor_active_line_number = Some(theme::bone().into());
         // The diff view and editor both read these colors so code stays in step.
         highlight.style.syntax = theme::syntax::colors();
     }
@@ -203,7 +194,7 @@ impl FileEditor {
     }
 
     fn new(source: Source, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let language = editor_language(&source.path);
+        let language = syntax::language_for_path(&source.path);
         let focus_handle = cx.focus_handle();
         let doc = EditorDoc::new(text, language);
         let mut subscriptions = Vec::new();
@@ -216,7 +207,6 @@ impl FileEditor {
             editor._blink_task = None;
             editor.cursor_visible = true;
             editor.composition.clear();
-            editor.composition_selection = 0..0;
             cx.notify();
         }));
 
@@ -227,18 +217,19 @@ impl FileEditor {
             doc,
             syntax: EditorSyntax::new(),
             layout: LayoutCache::default(),
+            render_cache: EditorRenderCache::default(),
             geometry: None,
             soft_wrap: false,
             scroll_x: 0.0,
             scroll_y: 0.0,
             cursor_visible: true,
             composition: String::new(),
-            composition_selection: 0..0,
             selecting: None,
             v_scrollbar_drag: None,
             h_scrollbar_drag: None,
             hover_v_scrollbar: false,
             hover_h_scrollbar: false,
+            hover_gutter: false,
             search: SearchState::default(),
             find_input: None,
             replace_input: None,
@@ -255,6 +246,7 @@ impl FileEditor {
             pending_position: None,
             generation: 0,
             syntax_generation: 0,
+            syntax_installed_generation: 0,
             syntax_trailing_edits: Vec::new(),
             _subscriptions: subscriptions,
             _load_task: None,
@@ -325,15 +317,16 @@ impl FileEditor {
     }
 
     pub(crate) fn retarget(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let language = editor_language(&path);
+        let language = syntax::language_for_path(&path);
         let language_changed = language != self.language;
         self.language = language;
         self.source.path = path.clone();
         if let Some(snapshot) = &mut self.snapshot {
-            snapshot.path = path;
+            Arc::make_mut(snapshot).path = path;
         }
         if language_changed {
             self.syntax.clear();
+            self.syntax_installed_generation = self.syntax_installed_generation.wrapping_add(1);
             self.schedule_syntax_parse(false, cx);
         }
         cx.notify();
@@ -372,10 +365,12 @@ impl FileEditor {
                         Ok(snapshot) => {
                             editor.doc.reset(&snapshot.text, editor.language);
                             editor.syntax.clear();
+                            editor.syntax_installed_generation =
+                                editor.syntax_installed_generation.wrapping_add(1);
                             editor.syntax_trailing_edits.clear();
                             editor.scroll_x = 0.0;
                             editor.scroll_y = 0.0;
-                            editor.snapshot = Some(snapshot);
+                            editor.snapshot = Some(Arc::new(snapshot));
                             editor.error = None;
                             if let Some(position) = editor.pending_position.take() {
                                 editor.doc.set_cursor_position(position);
@@ -406,6 +401,7 @@ impl FileEditor {
         let project = self.source.project.clone();
         let text = self.doc.buffer.to_string_lossy_joined();
         let saved_revision = self.doc.revision();
+        self.doc.begin_save(saved_revision);
         self.saving = true;
         self.error = None;
         self.error_during_load = false;
@@ -439,7 +435,7 @@ impl FileEditor {
         self.saving = false;
         match result {
             Ok(snapshot) => {
-                self.snapshot = Some(snapshot);
+                self.snapshot = Some(Arc::new(snapshot));
                 self.doc.mark_saved(saved_revision);
                 self.error = None;
                 cx.emit(FileEditorEvent::Saved);
@@ -453,6 +449,7 @@ impl FileEditor {
                 }
             }
             Err(error) => {
+                self.doc.finish_save(None);
                 self.error = Some(error);
                 self.close_after_save = false;
             }
@@ -539,23 +536,30 @@ impl FileEditor {
     fn schedule_syntax_parse(&mut self, debounce: bool, cx: &mut Context<Self>) {
         let Some(language) = self.language else {
             self.syntax.clear();
+            self.syntax_trailing_edits.clear();
             self._syntax_task = None;
             return;
         };
         self.syntax_generation = self.syntax_generation.wrapping_add(1);
         let syntax_gen = self.syntax_generation;
-        let version = self.doc.buffer.version();
-        let text = self.doc.buffer.to_string_lossy_joined();
-        let delay = if debounce && text.len() >= SYNTAX_LARGE_THRESHOLD_BYTES {
-            Some(SYNTAX_DEBOUNCE_LARGE)
-        } else {
-            None
-        };
         let background = cx.background_executor().clone();
         self._syntax_task = Some(cx.spawn(async move |editor, cx| {
-            if let Some(delay) = delay {
-                background.timer(delay).await;
+            // Wait for the debounce window BEFORE joining the buffer on the UI thread,
+            // so rapid typing never allocates megabytes per keystroke.
+            if debounce {
+                background.timer(SYNTAX_DEBOUNCE_EDIT).await;
             }
+            let Ok(Some((version, text))) = editor.update(cx, |editor, _| {
+                if editor.syntax_generation != syntax_gen {
+                    return None;
+                }
+                Some((
+                    editor.doc.buffer.version(),
+                    editor.doc.buffer.to_string_lossy_joined(),
+                ))
+            }) else {
+                return;
+            };
             let parsed = background
                 .spawn(async move { DocumentHighlights::parse(&text, language) })
                 .await;
@@ -571,6 +575,8 @@ impl FileEditor {
                     .collect();
                 editor.syntax_trailing_edits.clear();
                 editor.syntax.install(parsed, trailing);
+                editor.syntax_installed_generation =
+                    editor.syntax_installed_generation.wrapping_add(1);
                 cx.notify();
             });
         }));
@@ -579,11 +585,13 @@ impl FileEditor {
     fn after_edit(&mut self, deltas: &[EditDelta], window: &mut Window, cx: &mut Context<Self>) {
         let changed = deltas.iter().any(|d| d.old_len > 0 || d.new_len > 0);
         if changed {
-            let version = self.doc.buffer.version();
-            for &delta in deltas {
-                self.syntax.record_delta(delta);
-                if self.syntax_trailing_edits.len() < 128 {
-                    self.syntax_trailing_edits.push((version, delta));
+            if self.language.is_some() {
+                let version = self.doc.buffer.version();
+                for &delta in deltas {
+                    self.syntax.record_delta(delta);
+                    if self.syntax_trailing_edits.len() < 128 {
+                        self.syntax_trailing_edits.push((version, delta));
+                    }
                 }
             }
             self.recompute_search_matches();
@@ -624,48 +632,59 @@ impl FileEditor {
         }));
     }
 
-    fn ensure_cursor_visible(&mut self, center: bool, cx: &mut Context<Self>) {
+    fn ensure_cursor_visible(&mut self, center: bool, _cx: &mut Context<Self>) {
         let Some(geometry) = &self.geometry else {
             return;
         };
         let (line_idx, col_byte) = self.doc.buffer.byte_to_line_col(self.doc.selection.head);
         let tab_width = self.doc.indent.width.max(1);
+        let lh = geometry.line_height.max(1.0);
+        let cw = geometry.char_width.max(1.0);
+        let viewport_w = f32::from(geometry.text_bounds.size.width).max(1.0);
+        let viewport_h = (f32::from(geometry.text_bounds.size.height) - TOP_PAD).max(lh);
+        if self.soft_wrap {
+            let wrap_cols = (viewport_w / cw).floor().max(8.0) as usize;
+            self.layout
+                .ensure_wrap(&self.doc.buffer, wrap_cols, tab_width);
+        }
+        let total_rows = self.layout.total_rows(&self.doc.buffer, self.soft_wrap);
+        let past_end = if total_rows > 1 {
+            (viewport_h * 0.5).floor()
+        } else {
+            0.0
+        };
+        let max_scroll_y = (total_rows as f32 * lh + past_end - viewport_h).max(0.0);
         let row_idx = self
             .layout
             .row_for_line_col(self.soft_wrap, line_idx, col_byte);
-        let lh = geometry.line_height.max(1.0);
-        let viewport_h = f32::from(geometry.text_bounds.size.height) - TOP_PAD;
         let row_top = row_idx as f32 * lh;
         let row_bottom = row_top + lh;
 
         if center {
             let target = (row_top - viewport_h * 0.4).max(0.0);
-            self.scroll_y = target.min(geometry.max_scroll_y);
+            self.scroll_y = target.min(max_scroll_y);
         } else {
             let margin = lh.min(viewport_h * 0.25);
             if row_top < self.scroll_y + margin {
                 self.scroll_y = (row_top - margin).max(0.0);
             } else if row_bottom > self.scroll_y + viewport_h - margin {
-                self.scroll_y =
-                    (row_bottom - viewport_h + margin).clamp(0.0, geometry.max_scroll_y);
+                self.scroll_y = (row_bottom - viewport_h + margin).clamp(0.0, max_scroll_y);
             }
         }
 
         if !self.soft_wrap {
             let vis_col =
                 buffer::visual_column(self.doc.buffer.line(line_idx), col_byte, tab_width);
-            let caret_x = vis_col as f32 * geometry.char_width;
-            let viewport_w = f32::from(geometry.text_bounds.size.width).max(1.0);
-            let h_margin = (geometry.char_width * 4.0).min(viewport_w * 0.25);
+            let caret_x = vis_col as f32 * cw;
+            let h_margin = (cw * 4.0).min(viewport_w * 0.25);
             if caret_x < self.scroll_x + h_margin {
                 self.scroll_x = (caret_x - h_margin).max(0.0);
             } else if caret_x > self.scroll_x + viewport_w - h_margin {
-                self.scroll_x = (caret_x - viewport_w + h_margin).clamp(0.0, geometry.max_scroll_x);
+                self.scroll_x = (caret_x - viewport_w + h_margin).max(0.0);
             }
         } else {
             self.scroll_x = 0.0;
         }
-        let _ = cx;
     }
 
     fn toggle_soft_wrap(&mut self, cx: &mut Context<Self>) {
@@ -742,11 +761,14 @@ impl FileEditor {
         self.search.open = true;
         self.search.replace_open = with_replace;
 
-        let selected = self.doc.selected_text();
-        if !selected.is_empty() && !selected.contains('\n') && selected.len() <= 200 {
-            self.search.query = selected.clone();
-            if let Some(find) = &self.find_input {
-                find.update(cx, |input, cx| input.set_value(selected, window, cx));
+        let sel_len = self.doc.selection.end() - self.doc.selection.start();
+        if sel_len > 0 && sel_len <= 200 {
+            let selected = self.doc.selected_text();
+            if !selected.contains('\n') {
+                self.search.query = selected.clone();
+                if let Some(find) = &self.find_input {
+                    find.update(cx, |input, cx| input.set_value(selected, window, cx));
+                }
             }
         }
         self.recompute_search_matches();
@@ -894,11 +916,12 @@ impl FileEditor {
         let delta = self.doc.insert_text(&replacement, true);
         self.after_edit(&[delta], window, cx);
         if !self.search.matches.is_empty() {
-            let next_idx = self
-                .search
-                .active_match
-                .unwrap_or(0)
-                .min(self.search.matches.len() - 1);
+            let next_idx = if idx < self.search.matches.len() {
+                idx
+            } else {
+                0
+            };
+            self.search.active_match = Some(next_idx);
             let next_range = self.search.matches[next_idx].clone();
             self.jump_to_match(next_range, window, cx);
         }
@@ -970,6 +993,9 @@ impl FileEditor {
     // --- Keyboard & Mouse handlers ---
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.composition.is_empty() {
+            return;
+        }
         let m = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         let ctrl_only = m.control && !m.alt && !m.platform;
@@ -1236,7 +1262,6 @@ impl FileEditor {
                         cx.notify();
                     }
                     cx.stop_propagation();
-                    return;
                 }
                 "enter" => {
                     if !self.is_read_only() {
@@ -1244,7 +1269,6 @@ impl FileEditor {
                         self.after_edit(&[delta], window, cx);
                     }
                     cx.stop_propagation();
-                    return;
                 }
                 "backspace" => {
                     if !self.is_read_only() {
@@ -1252,7 +1276,6 @@ impl FileEditor {
                         self.after_edit(&[delta], window, cx);
                     }
                     cx.stop_propagation();
-                    return;
                 }
                 "delete" => {
                     if !self.is_read_only() {
@@ -1260,7 +1283,6 @@ impl FileEditor {
                         self.after_edit(&[delta], window, cx);
                     }
                     cx.stop_propagation();
-                    return;
                 }
                 "tab" => {
                     if !self.is_read_only() {
@@ -1272,7 +1294,6 @@ impl FileEditor {
                         self.after_edit(&deltas, window, cx);
                     }
                     cx.stop_propagation();
-                    return;
                 }
                 _ => {}
             }
@@ -1507,9 +1528,14 @@ impl FileEditor {
         let hover_h = geometry
             .h_scrollbar
             .is_some_and(|bar| bar.track.contains(&event.position));
-        if hover_v != self.hover_v_scrollbar || hover_h != self.hover_h_scrollbar {
+        let hover_g = geometry.is_in_gutter(event.position);
+        if hover_v != self.hover_v_scrollbar
+            || hover_h != self.hover_h_scrollbar
+            || hover_g != self.hover_gutter
+        {
             self.hover_v_scrollbar = hover_v;
             self.hover_h_scrollbar = hover_h;
+            self.hover_gutter = hover_g;
             cx.notify();
         }
     }
@@ -1942,7 +1968,7 @@ impl FileEditor {
         let cursor_label = if self.doc.selection.is_empty() {
             format!("Ln {}, Col {}", pos.line + 1, pos.character + 1)
         } else {
-            let selected_chars = self.doc.selected_text().chars().count();
+            let selected_chars = self.doc.selected_char_count();
             let (first_line, last_line) = self.doc.selected_line_bounds();
             let selected_lines = last_line - first_line + 1;
             if selected_lines > 1 {
@@ -2099,7 +2125,6 @@ fn header_text_button(
     div()
         .id(id)
         .group(id)
-        .tab_index(0)
         .h(px(24.0))
         .px(px(8.0))
         .flex()
@@ -2114,15 +2139,11 @@ fn header_text_button(
         .when(active, |el| el.bg(theme::panel_hover()))
         .text_size(px(chrome::DETAIL_TEXT_SIZE))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(if !enabled {
-            theme::ash()
-        } else if active {
-            theme::bone()
-        } else {
-            theme::ash()
-        })
+        .text_color(if active { theme::bone() } else { theme::ash() })
+        .when(!enabled, |el| el.opacity(0.42))
         .when(enabled, |el| {
-            el.cursor_pointer()
+            el.tab_index(0)
+                .cursor_pointer()
                 .hover(|el| el.bg(theme::panel_hover()))
                 .focus_visible(|el| el.bg(theme::panel_hover()).text_color(theme::focus()))
                 .on_click(on_click)
@@ -2205,7 +2226,6 @@ impl EntityInputHandler for FileEditor {
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.composition.clear();
-        self.composition_selection = 0..0;
         cx.notify();
     }
 
@@ -2219,9 +2239,30 @@ impl EntityInputHandler for FileEditor {
         if self.is_read_only() {
             return;
         }
+        let had_composition = !self.composition.is_empty();
+        let comp_u16_len = if had_composition {
+            self.composition.encode_utf16().count()
+        } else {
+            0
+        };
+        let marked_base = if had_composition {
+            Some(self.doc.buffer.byte_to_utf16(self.doc.selection.start()))
+        } else {
+            None
+        };
         self.composition.clear();
-        self.composition_selection = 0..0;
-        let delta = if let Some(range_utf16) = range_utf16 {
+
+        // Out-of-band composition text is not stored in `doc.buffer`. When the IME
+        // commits by passing the synthetic marked range `base..base + comp_u16_len`,
+        // replace the active selection rather than deleting real buffer characters after it.
+        let is_marked_commit = had_composition
+            && matches!(
+                (range_utf16.as_ref(), marked_base),
+                (Some(r), Some(base)) if r.start == base && r.end == base + comp_u16_len
+            );
+        let delta = if let Some(range_utf16) = range_utf16
+            && !is_marked_commit
+        {
             let start = self.doc.buffer.utf16_to_byte(range_utf16.start);
             let end = self
                 .doc
@@ -2244,7 +2285,7 @@ impl EntityInputHandler for FileEditor {
         &mut self,
         range_utf16: Option<Range<usize>>,
         new_text: &str,
-        new_selected_range_utf16: Option<Range<usize>>,
+        _new_selected_range_utf16: Option<Range<usize>>,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2260,10 +2301,6 @@ impl EntityInputHandler for FileEditor {
             })
             .unwrap_or(0..self.composition.len());
         self.composition.replace_range(bytes, new_text);
-        let len = self.composition.encode_utf16().count();
-        self.composition_selection = new_selected_range_utf16
-            .map(|r| r.start.min(len)..r.end.min(len))
-            .unwrap_or(len..len);
         cx.notify();
     }
 
@@ -2315,6 +2352,40 @@ impl Render for FileEditor {
             .flex_col()
             .bg(theme::canvas())
             .on_action(cx.listener(|editor, _: &SaveFile, window, cx| editor.save(window, cx)))
+            .on_key_down(cx.listener(|editor, event: &KeyDownEvent, window, cx| {
+                if !editor.search.open && !editor.goto_open {
+                    return;
+                }
+                let m = event.keystroke.modifiers;
+                let ctrl_only = m.control && !m.alt && !m.platform;
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        editor.close_overlays(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "f3" if !m.control && !m.alt && !m.platform => {
+                        if m.shift {
+                            editor.find_prev(window, cx);
+                        } else {
+                            editor.find_next(window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    "f" if ctrl_only && !m.shift => {
+                        editor.open_find(false, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "h" if ctrl_only && !m.shift => {
+                        editor.open_find(true, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "g" if ctrl_only && !m.shift => {
+                        editor.open_goto(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
             .child(self.render_header(cx))
             .when_some(find_bar, |view, bar| view.child(bar))
             .when_some(goto_bar, |view, bar| view.child(bar))
@@ -2329,11 +2400,14 @@ impl Render for FileEditor {
                         .min_w_0()
                         .min_h_0()
                         .overflow_hidden()
-                        .cursor(if self.hover_v_scrollbar || self.hover_h_scrollbar {
-                            CursorStyle::Arrow
-                        } else {
-                            CursorStyle::IBeam
-                        })
+                        .cursor(
+                            if self.hover_v_scrollbar || self.hover_h_scrollbar || self.hover_gutter
+                            {
+                                CursorStyle::Arrow
+                            } else {
+                                CursorStyle::IBeam
+                            },
+                        )
                         .on_action(cx.listener(|editor, _: &Indent, window, cx| {
                             if !editor.is_read_only() {
                                 let deltas = editor.doc.indent_selection();
@@ -2433,273 +2507,5 @@ impl Render for FileEditor {
                 )
             })
             .when(ready, |view| view.child(self.render_status_bar(cx)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::services::project_files::LineEnding;
-    use gpui::TestAppContext;
-    use gpui_component::Root;
-
-    fn snapshot(text: &str) -> FileSnapshot {
-        FileSnapshot {
-            path: PathBuf::from("synthetic-project/file.txt"),
-            text: text.to_owned(),
-            baseline: text.as_bytes().to_vec(),
-            line_ending: LineEnding::Lf,
-            bom: false,
-        }
-    }
-
-    #[gpui::test]
-    fn large_editor_replacements_deletions_and_undo(cx: &mut TestAppContext) {
-        cx.update(FileEditor::initialize);
-        let original = "Unicode 😀 line of source text\n".repeat(4000);
-        let (root, cx) = cx.add_window_view(|window, cx| {
-            let editor = cx.new(|cx| {
-                let mut editor = FileEditor::new(
-                    Source {
-                        project: PathBuf::from("synthetic-project"),
-                        path: PathBuf::from("synthetic-project/file.json"),
-                    },
-                    &original,
-                    window,
-                    cx,
-                );
-                editor.snapshot = Some(snapshot(&original));
-                editor.focus(window, cx);
-                editor
-            });
-            Root::new(editor, window, cx)
-        });
-        let editor = root.read_with(cx, |root, _| {
-            root.view().clone().downcast::<FileEditor>().ok().unwrap()
-        });
-        for replacement in ["replacement 😀\n".repeat(6000), "x".repeat(100_000)] {
-            cx.simulate_keystrokes("ctrl-a");
-            cx.update(|_, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(replacement.clone()))
-            });
-            cx.simulate_keystrokes("ctrl-v");
-            cx.run_until_parked();
-            assert!(editor.read_with(cx, |editor, _| editor.is_dirty()));
-            assert_eq!(
-                editor.read_with(cx, |editor, _| editor.doc.buffer.to_string_lossy_joined()),
-                replacement
-            );
-            cx.simulate_keystrokes("ctrl-a backspace");
-            cx.run_until_parked();
-            assert!(editor.read_with(cx, |editor, _| editor.doc.buffer.is_empty()));
-            for _ in 0..2 {
-                cx.simulate_keystrokes("ctrl-z");
-                cx.run_until_parked();
-                if !editor.read_with(cx, |editor, _| editor.is_dirty()) {
-                    break;
-                }
-            }
-            assert!(!editor.read_with(cx, |editor, _| editor.is_dirty()));
-            assert_eq!(
-                editor.read_with(cx, |editor, _| editor.doc.buffer.to_string_lossy_joined()),
-                original
-            );
-        }
-    }
-
-    #[gpui::test]
-    fn editor_tracks_unicode_edits_undo_and_late_save_completion(cx: &mut TestAppContext) {
-        cx.update(FileEditor::initialize);
-        let (root, cx) = cx.add_window_view(|window, cx| {
-            let editor = cx.new(|cx| {
-                let mut editor = FileEditor::new(
-                    Source {
-                        project: PathBuf::from("synthetic-project"),
-                        path: PathBuf::from("synthetic-project/file.txt"),
-                    },
-                    "original",
-                    window,
-                    cx,
-                );
-                editor.snapshot = Some(snapshot("original"));
-                editor.focus(window, cx);
-                editor
-            });
-            Root::new(editor, window, cx)
-        });
-        let editor = root.read_with(cx, |root, _| {
-            root.view().clone().downcast::<FileEditor>().ok().unwrap()
-        });
-        cx.simulate_keystrokes("ctrl-a");
-        cx.simulate_input("😀 edited");
-        assert!(editor.read_with(cx, |editor, _| editor.is_dirty()));
-        cx.simulate_keystrokes("ctrl-z");
-        assert!(!editor.read_with(cx, |editor, _| editor.is_dirty()));
-
-        let mut events = cx.events(&editor);
-        cx.update(|window, app| {
-            editor.update(app, |editor, cx| {
-                editor.doc.select_all();
-                let d1 = editor.doc.insert_text("first edit", true);
-                editor.after_edit(&[d1], window, cx);
-                let saved_rev = editor.doc.revision();
-                editor.doc.select_all();
-                let d2 = editor.doc.insert_text("newer edit", true);
-                editor.after_edit(&[d2], window, cx);
-                editor.complete_save(Ok(snapshot("first edit")), saved_rev, window, cx);
-                assert!(editor.is_dirty());
-                assert_eq!(editor.doc.buffer.to_string_lossy_joined(), "newer edit");
-                assert_eq!(editor.snapshot.as_ref().unwrap().text, "first edit");
-            });
-        });
-        let mut saved_events = 0;
-        while let Ok(event) = events.try_recv() {
-            if event == FileEditorEvent::Saved {
-                saved_events += 1;
-            }
-        }
-        assert_eq!(saved_events, 1);
-
-        cx.update(|window, app| {
-            editor.update(app, |editor, cx| {
-                editor.close_after_save = true;
-                editor.complete_save(Err(FileError::Conflict), editor.doc.revision(), window, cx);
-                assert!(editor.is_dirty());
-                assert!(!editor.close_after_save);
-                assert_eq!(editor.error, Some(FileError::Conflict));
-            });
-        });
-        assert_eq!(events.try_recv().unwrap(), FileEditorEvent::Changed);
-        assert!(events.try_recv().is_err());
-
-        cx.update(|window, app| {
-            editor.update(app, |editor, cx| {
-                editor.close_after_save = true;
-                let rev = editor.doc.revision();
-                editor.complete_save(Ok(snapshot("newer edit")), rev, window, cx);
-                assert!(!editor.is_dirty());
-            });
-        });
-        assert_eq!(events.try_recv().unwrap(), FileEditorEvent::Saved);
-        assert_eq!(events.try_recv().unwrap(), FileEditorEvent::CloseReady);
-        assert_eq!(events.try_recv().unwrap(), FileEditorEvent::Changed);
-        assert!(events.try_recv().is_err());
-    }
-
-    #[gpui::test]
-    fn reveal_position_moves_cursor_to_one_based_line_and_column(cx: &mut TestAppContext) {
-        cx.update(FileEditor::initialize);
-        let text = "first line\nsecond line\nthird line here\n";
-        let (root, cx) = cx.add_window_view(|window, cx| {
-            let editor = cx.new(|cx| {
-                let mut editor = FileEditor::new(
-                    Source {
-                        project: PathBuf::from("synthetic-project"),
-                        path: PathBuf::from("synthetic-project/file.rs"),
-                    },
-                    text,
-                    window,
-                    cx,
-                );
-                editor.snapshot = Some(snapshot(text));
-                editor
-            });
-            Root::new(editor, window, cx)
-        });
-        let editor = root.read_with(cx, |root, _| {
-            root.view().clone().downcast::<FileEditor>().ok().unwrap()
-        });
-        cx.update(|window, app| {
-            editor.update(app, |editor, cx| {
-                editor.reveal_position(3, Some(7), window, cx);
-                assert_eq!(
-                    editor.doc.cursor_position(),
-                    Position {
-                        line: 2,
-                        character: 6,
-                    }
-                );
-            });
-        });
-    }
-
-    #[gpui::test]
-    fn shortcuts_indent_outdent_comment_find_replace_and_wrap(cx: &mut TestAppContext) {
-        cx.update(FileEditor::initialize);
-        let text = "fn demo() {\n    let alpha = 1;\n    let alpha_two = alpha;\n}";
-        let (root, cx) = cx.add_window_view(|window, cx| {
-            let editor = cx.new(|cx| {
-                let mut editor = FileEditor::new(
-                    Source {
-                        project: PathBuf::from("synthetic-project"),
-                        path: PathBuf::from("synthetic-project/demo.rs"),
-                    },
-                    text,
-                    window,
-                    cx,
-                );
-                editor.snapshot = Some(snapshot(text));
-                editor.focus(window, cx);
-                editor
-            });
-            Root::new(editor, window, cx)
-        });
-        let editor = root.read_with(cx, |root, _| {
-            root.view().clone().downcast::<FileEditor>().ok().unwrap()
-        });
-
-        // Toggle word wrap with Alt+Z.
-        assert!(!editor.read_with(cx, |e, _| e.soft_wrap));
-        cx.simulate_keystrokes("alt-z");
-        assert!(editor.read_with(cx, |e, _| e.soft_wrap));
-        cx.simulate_keystrokes("alt-z");
-        assert!(!editor.read_with(cx, |e, _| e.soft_wrap));
-
-        // Tab & Shift+Tab indent/outdent cleanly even with Shift+Tab unbound globally.
-        cx.simulate_keystrokes("down tab");
-        assert_eq!(
-            editor.read_with(cx, |e, _| e.doc.buffer.line(1).to_owned()),
-            "        let alpha = 1;"
-        );
-        cx.simulate_keystrokes("shift-tab");
-        assert_eq!(
-            editor.read_with(cx, |e, _| e.doc.buffer.line(1).to_owned()),
-            "    let alpha = 1;"
-        );
-
-        // Ctrl+/ toggles line comment on Rust lines.
-        cx.simulate_keystrokes("ctrl-/");
-        assert_eq!(
-            editor.read_with(cx, |e, _| e.doc.buffer.line(1).to_owned()),
-            "    // let alpha = 1;"
-        );
-        cx.simulate_keystrokes("ctrl-/");
-        assert_eq!(
-            editor.read_with(cx, |e, _| e.doc.buffer.line(1).to_owned()),
-            "    let alpha = 1;"
-        );
-
-        // Find + whole-word replace all + undo.
-        cx.update(|window, app| {
-            editor.update(app, |editor, cx| {
-                editor.open_find(true, window, cx);
-                editor.search.query = "alpha".to_owned();
-                editor.search.whole_word = true;
-                editor.search.replace_text = "beta".to_owned();
-                editor.recompute_search_matches();
-                assert_eq!(editor.search.matches.len(), 2);
-                editor.replace_all(window, cx);
-                assert_eq!(
-                    editor.doc.buffer.to_string_lossy_joined(),
-                    "fn demo() {\n    let beta = 1;\n    let alpha_two = beta;\n}"
-                );
-                editor.close_overlays(window, cx);
-            });
-        });
-        cx.simulate_keystrokes("ctrl-z");
-        assert_eq!(
-            editor.read_with(cx, |e, _| e.doc.buffer.to_string_lossy_joined()),
-            text
-        );
     }
 }

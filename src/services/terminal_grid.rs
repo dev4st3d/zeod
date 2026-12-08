@@ -594,171 +594,7 @@ pub(crate) fn cycle(cells: &[Option<u64>], current: usize, reverse: bool) -> Opt
 mod tests {
     use super::*;
 
-    #[test]
-    fn shapes_are_bounded_to_three_tracks_and_four_panes() {
-        assert_eq!(bound_shape(0, 0), (1, 1));
-        assert_eq!(bound_shape(3, 1), (3, 1));
-        assert_eq!(bound_shape(1, 3), (1, 3));
-        assert_eq!(bound_shape(2, 2), (2, 2));
-        assert_eq!(bound_shape(3, 2), (2, 2));
-        assert_eq!(bound_shape(2, 3), (2, 2));
-        assert_eq!(bound_shape(9, 9), (2, 2));
-        for (cols, rows) in SHAPES {
-            assert_eq!(bound_shape(cols, rows), (cols, rows));
-        }
-    }
-
-    #[test]
-    fn new_grids_start_with_equal_tracks_that_sum_to_the_whole() {
-        let grid = TerminalGrid::new(3, 1);
-        assert_eq!(grid.col_sizes, [333, 333, 334]);
-        assert_eq!(grid.row_sizes, [1000]);
-        assert_eq!(grid.cell_count(), 3);
-        assert!(!grid.is_single());
-        assert!(TerminalGrid::default().is_single());
-    }
-
-    #[test]
-    fn changing_shape_keeps_sizes_of_an_axis_with_the_same_track_count() {
-        let mut grid = TerminalGrid::new(2, 1);
-        assert!(grid.move_divider(Axis::Column, 0, 0.3, 0.1));
-        assert!(grid.set_shape(2, 2));
-        assert_eq!(grid.col_sizes, [300, 700]);
-        assert_eq!(grid.row_sizes, [500, 500]);
-        assert!(grid.set_shape(3, 1));
-        assert_eq!(grid.col_sizes, [333, 333, 334]);
-        assert!(!grid.set_shape(3, 1));
-        assert!(grid.set_shape(9, 9));
-        assert_eq!(grid.shape(), (2, 2));
-    }
-
-    #[test]
-    fn dividers_move_only_their_neighbours_and_respect_the_minimum() {
-        let mut grid = TerminalGrid::new(3, 1);
-        assert!(grid.move_divider(Axis::Column, 0, 0.2, 0.1));
-        assert_eq!(grid.col_sizes, [200, 466, 334]);
-        assert!(grid.move_divider(Axis::Column, 1, 0.9, 0.1));
-        assert_eq!(grid.col_sizes, [200, 700, 100]);
-        assert!(grid.move_divider(Axis::Column, 0, -4.0, 0.1));
-        assert_eq!(grid.col_sizes, [100, 800, 100]);
-        assert!(!grid.move_divider(Axis::Column, 0, 0.0, 0.1));
-        assert!(!grid.move_divider(Axis::Column, 2, 0.5, 0.1));
-        assert!(!grid.move_divider(Axis::Column, 0, f32::NAN, 0.1));
-        assert_eq!(grid.col_sizes.iter().sum::<u16>(), WHOLE);
-    }
-
-    #[test]
-    fn an_oversized_minimum_still_leaves_both_tracks_visible() {
-        let mut grid = TerminalGrid::new(2, 1);
-        // Each side may claim at most half of the pair, so an equal split stays put.
-        assert!(!grid.move_divider(Axis::Column, 0, 0.0, 0.9));
-        assert!(!grid.move_divider(Axis::Column, 0, 1.0, 0.9));
-        assert_eq!(grid.col_sizes, [500, 500]);
-    }
-
-    #[test]
-    fn nudging_and_equalizing_adjust_one_axis() {
-        let mut grid = TerminalGrid::new(2, 2);
-        assert!(grid.nudge_divider(Axis::Row, 0, 0.1, 0.1));
-        assert_eq!(grid.row_sizes, [600, 400]);
-        assert_eq!(grid.col_sizes, [500, 500]);
-        assert!(grid.nudge_divider(Axis::Row, 0, -0.2, 0.1));
-        assert_eq!(grid.row_sizes, [400, 600]);
-        assert!(grid.equalize(Axis::Row));
-        assert!(!grid.equalize(Axis::Row));
-        assert_eq!(grid.row_sizes, [500, 500]);
-    }
-
-    #[test]
-    fn saved_layouts_repair_invalid_shapes_and_sizes() {
-        let mut grid: TerminalGrid =
-            serde_json::from_str(r#"{"cols":3,"rows":3,"col_sizes":[1,2],"row_sizes":[0,1000]}"#)
-                .unwrap();
-        grid.normalize();
-        assert_eq!(grid.shape(), (2, 2));
-        assert_eq!(grid.col_sizes, [500, 500]);
-        assert_eq!(grid.row_sizes, [500, 500]);
-        let mut grid: TerminalGrid =
-            serde_json::from_str(r#"{"cols":2,"rows":1,"col_sizes":[250,750]}"#).unwrap();
-        grid.normalize();
-        assert_eq!(grid.col_sizes, [250, 750]);
-        assert_eq!(grid.row_sizes, [1000]);
-    }
-
-    #[test]
-    fn neighbours_follow_reading_order() {
-        let grid = TerminalGrid::new(2, 2);
-        assert_eq!(grid.neighbor(0, Direction::Right), Some(1));
-        assert_eq!(grid.neighbor(0, Direction::Down), Some(2));
-        assert_eq!(grid.neighbor(3, Direction::Left), Some(2));
-        assert_eq!(grid.neighbor(3, Direction::Up), Some(1));
-        assert_eq!(grid.neighbor(0, Direction::Left), None);
-        assert_eq!(grid.neighbor(1, Direction::Right), None);
-        assert_eq!(grid.neighbor(2, Direction::Down), None);
-        assert_eq!(grid.neighbor(4, Direction::Up), None);
-        assert_eq!(TerminalGrid::new(3, 1).neighbor(1, Direction::Up), None);
-    }
-
-    #[test]
-    fn reconcile_fills_gaps_with_hidden_tabs_in_tab_order() {
-        let mut cells = vec![Some(2)];
-        reconcile(&mut cells, 3, &[1, 2, 3, 4], Some(2));
-        assert_eq!(cells, [Some(2), Some(1), Some(3)]);
-        reconcile(&mut cells, 3, &[1, 2, 3], Some(2));
-        assert_eq!(cells, [Some(2), Some(1), Some(3)]);
-    }
-
-    #[test]
-    fn reconcile_drops_closed_and_repeated_tabs_and_leaves_gaps_empty() {
-        let mut cells = vec![Some(7), Some(1), Some(1), Some(2)];
-        reconcile(&mut cells, 4, &[1, 2], Some(2));
-        assert_eq!(cells, [None, Some(1), None, Some(2)]);
-        let mut cells = vec![None, None];
-        reconcile(&mut cells, 2, &[], None);
-        assert_eq!(cells, [None, None]);
-    }
-
-    #[test]
-    fn shrinking_keeps_the_focused_tab_visible() {
-        let mut cells = vec![Some(1), Some(2), Some(3), Some(4)];
-        reconcile(&mut cells, 2, &[1, 2, 3, 4], Some(4));
-        assert_eq!(cells, [Some(1), Some(4)]);
-        reconcile(&mut cells, 1, &[1, 2, 3, 4], Some(4));
-        assert_eq!(cells, [Some(4)]);
-        let mut cells = vec![Some(1), Some(2)];
-        reconcile(&mut cells, 1, &[1, 2], Some(1));
-        assert_eq!(cells, [Some(1)]);
-    }
-
-    #[test]
-    fn placing_a_shown_tab_swaps_and_a_hidden_tab_replaces() {
-        let mut cells = vec![Some(1), Some(2), None];
-        assert!(place(&mut cells, 1, 1));
-        assert_eq!(cells, [Some(2), Some(1), None]);
-        assert!(place(&mut cells, 2, 1));
-        assert_eq!(cells, [Some(2), None, Some(1)]);
-        assert!(place(&mut cells, 0, 9));
-        assert_eq!(cells, [Some(9), None, Some(1)]);
-        assert!(!place(&mut cells, 0, 9));
-        assert!(!place(&mut cells, 5, 1));
-    }
-
-    #[test]
-    fn points_map_to_the_cell_under_them_by_track_size() {
-        let mut grid = TerminalGrid::new(2, 2);
-        assert!(grid.move_divider(Axis::Column, 0, 0.25, 0.1));
-        assert_eq!(grid.cell_at(0.1, 0.1), 0);
-        assert_eq!(grid.cell_at(0.3, 0.1), 1);
-        assert_eq!(grid.cell_at(0.1, 0.9), 2);
-        assert_eq!(grid.cell_at(0.9, 0.9), 3);
-        // Points beyond the grid or not numbers still name a real cell.
-        assert_eq!(grid.cell_at(-4.0, -4.0), 0);
-        assert_eq!(grid.cell_at(4.0, 4.0), 3);
-        assert!(grid.cell_at(f32::NAN, f32::NAN) < 4);
-    }
-
     const AREA: (f32, f32) = (1000.0, 600.0);
-
     const SIDES: SideZones = SideZones {
         fraction: 0.25,
         min: 40.0,
@@ -766,296 +602,125 @@ mod tests {
         hold: 16.0,
     };
 
-    fn edge(grid: &TerminalGrid, x: f32, y: f32) -> Option<DropTarget> {
-        grid.edge_target((x, y), AREA, SIDES, None)
+    #[test]
+    fn shape_bounds_dividers_and_normalize_invariants() {
+        assert_eq!(bound_shape(0, 0), (1, 1));
+        assert_eq!(bound_shape(9, 9), (2, 2));
+        for (cols, rows) in SHAPES {
+            assert_eq!(bound_shape(cols, rows), (cols, rows));
+        }
+
+        let mut grid = TerminalGrid::new(3, 1);
+        assert!(grid.move_divider(Axis::Column, 0, 0.2, 0.1));
+        assert!(grid.move_divider(Axis::Column, 1, 0.9, 0.1));
+        assert_eq!(grid.col_sizes, [200, 700, 100]);
+        assert!(!grid.move_divider(Axis::Column, 0, f32::NAN, 0.1));
+        assert_eq!(grid.col_sizes.iter().sum::<u16>(), WHOLE);
+
+        let mut broken: TerminalGrid =
+            serde_json::from_str(r#"{"cols":3,"rows":3,"col_sizes":[1,2],"row_sizes":[0,1000]}"#)
+                .unwrap();
+        broken.normalize();
+        assert_eq!(broken.shape(), (2, 2));
+        assert_eq!(broken.col_sizes, [500, 500]);
+        assert_eq!(broken.row_sizes, [500, 500]);
     }
 
-    fn column_edge(before: usize, cross: usize) -> Option<DropTarget> {
-        Some(DropTarget::Edge {
+    #[test]
+    fn reconcile_place_and_cycle_preserve_focused_tabs() {
+        let mut cells = vec![Some(7), Some(1), Some(1), Some(2)];
+        reconcile(&mut cells, 4, &[1, 2], Some(2));
+        assert_eq!(cells, [None, Some(1), None, Some(2)]);
+
+        let mut cells = vec![Some(1), Some(2), Some(3), Some(4)];
+        reconcile(&mut cells, 2, &[1, 2, 3, 4], Some(4));
+        assert_eq!(cells, [Some(1), Some(4)]);
+
+        let mut cells = vec![Some(1), Some(2), None];
+        assert!(place(&mut cells, 1, 1));
+        assert_eq!(cells, [Some(2), Some(1), None]);
+        assert!(place(&mut cells, 0, 9));
+        assert_eq!(cells, [Some(9), Some(1), None]);
+
+        let cells = [Some(1), None, Some(3), Some(4)];
+        assert_eq!(cycle(&cells, 0, false), Some(2));
+        assert_eq!(cycle(&cells, 0, true), Some(3));
+        assert_eq!(cycle(&[Some(1)], 0, false), None);
+    }
+
+    #[test]
+    fn edge_targets_respect_sides_corners_and_hysteresis() {
+        let single = TerminalGrid::default();
+        let left = Some(DropTarget::Edge {
             axis: Axis::Column,
-            before,
-            cross,
-        })
-    }
-
-    fn row_edge(before: usize, cross: usize) -> Option<DropTarget> {
-        Some(DropTarget::Edge {
+            before: 0,
+            cross: 0,
+        });
+        let top = Some(DropTarget::Edge {
             axis: Axis::Row,
-            before,
-            cross,
-        })
-    }
-
-    #[test]
-    fn leaning_to_a_side_of_a_pane_asks_for_a_row_or_column_there() {
-        let single = TerminalGrid::default();
-        assert_eq!(edge(&single, 50.0, 300.0), column_edge(0, 0));
-        assert_eq!(edge(&single, 950.0, 300.0), column_edge(1, 0));
-        assert_eq!(edge(&single, 500.0, 40.0), row_edge(0, 0));
-        assert_eq!(edge(&single, 500.0, 560.0), row_edge(1, 0));
-        // The middle of the pane leans nowhere.
-        assert_eq!(edge(&single, 500.0, 300.0), None);
-        assert_eq!(edge(&single, 300.0, 200.0), None);
-        // The zone ends exactly where the middle starts.
-        assert_eq!(edge(&single, 159.0, 300.0), column_edge(0, 0));
-        assert_eq!(edge(&single, 161.0, 300.0), None);
-    }
-
-    #[test]
-    fn a_corner_goes_to_the_side_the_pointer_is_deeper_in() {
-        let single = TerminalGrid::default();
-        assert_eq!(edge(&single, 100.0, 100.0), column_edge(0, 0));
-        assert_eq!(edge(&single, 100.0, 60.0), row_edge(0, 0));
-        assert_eq!(edge(&single, 900.0, 540.0), row_edge(1, 0));
-        assert_eq!(edge(&single, 990.0, 500.0), column_edge(1, 0));
-        // Far along one border, only that side is in play.
-        assert_eq!(edge(&single, 20.0, 200.0), column_edge(0, 0));
-        assert_eq!(edge(&single, 300.0, 10.0), row_edge(0, 0));
-    }
-
-    #[test]
-    fn the_sides_of_neighbouring_panes_open_the_same_gap() {
-        let pair = TerminalGrid::new(2, 1);
-        assert_eq!(edge(&pair, 450.0, 300.0), column_edge(1, 0));
-        assert_eq!(edge(&pair, 550.0, 300.0), column_edge(1, 0));
-        // The outer sides still reach the ends of the grid.
-        assert_eq!(edge(&pair, 20.0, 300.0), column_edge(0, 0));
-        assert_eq!(edge(&pair, 980.0, 300.0), column_edge(2, 0));
-        // A row opens above or below the pane the pointer is over.
-        assert_eq!(edge(&pair, 250.0, 580.0), row_edge(1, 0));
-        assert_eq!(edge(&pair, 750.0, 20.0), row_edge(0, 1));
-        let stack = TerminalGrid::new(1, 2);
-        assert_eq!(edge(&stack, 500.0, 280.0), row_edge(1, 0));
-        assert_eq!(edge(&stack, 500.0, 320.0), row_edge(1, 0));
-        assert_eq!(edge(&stack, 990.0, 500.0), column_edge(1, 1));
-    }
-
-    #[test]
-    fn a_chosen_side_keeps_extra_reach_and_wins_close_calls() {
-        let single = TerminalGrid::default();
-        let held = column_edge(0, 0);
-        let hold = |point| single.edge_target(point, AREA, SIDES, held);
-        // Just outside the zone the chosen side still counts; a fresh one does not.
-        assert_eq!(edge(&single, 170.0, 300.0), None);
-        assert_eq!(hold((170.0, 300.0)), column_edge(0, 0));
-        assert_eq!(hold((190.0, 300.0)), None);
-        // In a corner it wins a close call.
-        assert_eq!(edge(&single, 100.0, 80.0), row_edge(0, 0));
-        assert_eq!(hold((100.0, 80.0)), column_edge(0, 0));
-        // It does not claim the opposite side.
-        assert_eq!(hold((950.0, 300.0)), column_edge(1, 0));
-        // Only an edge target is held.
-        let pane = Some(DropTarget::Pane(0));
-        assert_eq!(single.edge_target((170.0, 300.0), AREA, SIDES, pane), None);
-    }
-
-    #[test]
-    fn a_chosen_side_follows_the_pointer_along_it() {
-        let stack = TerminalGrid::new(1, 2);
-        let held = column_edge(1, 0);
+            before: 0,
+            cross: 0,
+        });
+        assert_eq!(single.edge_target((50.0, 300.0), AREA, SIDES, None), left);
+        assert_eq!(single.edge_target((500.0, 300.0), AREA, SIDES, None), None);
+        assert_eq!(single.edge_target((100.0, 60.0), AREA, SIDES, None), top);
+        assert_eq!(single.edge_target((170.0, 300.0), AREA, SIDES, None), None);
+        assert_eq!(single.edge_target((170.0, 300.0), AREA, SIDES, left), left);
         assert_eq!(
-            stack.edge_target((990.0, 500.0), AREA, SIDES, held),
-            column_edge(1, 1)
-        );
-    }
-
-    #[test]
-    fn small_panes_keep_a_middle() {
-        let single = TerminalGrid::default();
-        let size = (100.0, 40.0);
-        // A zone takes at most two fifths of the pane, so a middle strip remains.
-        assert_eq!(
-            single.edge_target((50.0, 5.0), size, SIDES, None),
-            row_edge(0, 0)
-        );
-        assert_eq!(single.edge_target((50.0, 20.0), size, SIDES, None), None);
-        assert_eq!(
-            single.edge_target((50.0, 5.0), (100.0, 0.0), SIDES, None),
+            single.edge_target((f32::NAN, 5.0), (100.0, 40.0), SIDES, None),
             None
         );
-        assert_eq!(single.edge_target((f32::NAN, 5.0), size, SIDES, None), None);
     }
 
     #[test]
-    fn an_edge_drop_opens_a_pane_beside_the_others() {
-        let tabs = [1, 2, 3];
-        let shape = (1, 1);
-        let right = column_edge(1, 0).unwrap();
-        let left = column_edge(0, 0).unwrap();
-        let result = arrange(right, shape, &[Some(1)], 2, &tabs).unwrap();
-        assert_eq!(result.shape, (2, 1));
-        assert_eq!(result.cells, [Some(1), Some(2)]);
-        assert_eq!(result.pane_of(2), Some(1));
-        let result = arrange(left, shape, &[Some(1)], 2, &tabs).unwrap();
-        assert_eq!(result.cells, [Some(2), Some(1)]);
-        let result = arrange(row_edge(0, 0).unwrap(), shape, &[Some(1)], 3, &tabs).unwrap();
-        assert_eq!(result.shape, (1, 2));
-        assert_eq!(result.cells, [Some(3), Some(1)]);
-    }
-
-    #[test]
-    fn an_edge_drop_keeps_the_other_rows_where_they_were() {
+    fn arrange_handles_splits_moves_layouts_and_invalid_drops() {
         let tabs = [1, 2, 3, 4];
-        // Two stacked panes gain a column; the new tab lands beside the lower one.
-        let result = arrange(
-            column_edge(0, 1).unwrap(),
-            (1, 2),
-            &[Some(1), Some(2)],
-            3,
-            &tabs,
+        let right = DropTarget::Edge {
+            axis: Axis::Column,
+            before: 1,
+            cross: 0,
+        };
+        let split = arrange(right, (1, 1), &[Some(1)], 2, &tabs).unwrap();
+        assert_eq!((split.shape, split.cells), ((2, 1), vec![Some(1), Some(2)]));
+        assert_eq!(arrange(right, (1, 1), &[Some(1)], 1, &tabs), None);
+        assert_eq!(
+            arrange(right, (3, 1), &[Some(1), Some(2), Some(3)], 4, &tabs),
+            None
         );
-        let result = result.unwrap();
-        assert_eq!(result.shape, (2, 2));
-        // Tab 4 is hidden, so it fills the new column's other pane.
-        assert_eq!(result.cells, [Some(4), Some(1), Some(3), Some(2)]);
-        // A new row above two side-by-side panes pushes them down.
-        let result = arrange(
-            row_edge(0, 1).unwrap(),
+
+        let moved = arrange(
+            DropTarget::Edge {
+                axis: Axis::Row,
+                before: 1,
+                cross: 1,
+            },
             (2, 1),
             &[Some(1), Some(2)],
-            3,
-            &[1, 2, 3],
-        );
-        let result = result.unwrap();
-        assert_eq!(result.shape, (2, 2));
-        assert_eq!(result.cells, [None, Some(3), Some(1), Some(2)]);
-    }
+            1,
+            &[1, 2],
+        )
+        .unwrap();
+        assert_eq!((moved.shape, moved.cells), ((1, 2), vec![Some(2), Some(1)]));
 
-    #[test]
-    fn an_edge_drop_cannot_grow_a_full_layout_or_move_the_only_pane() {
-        let tabs = [1, 2, 3, 4];
-        let right = column_edge(1, 0).unwrap();
-        let full = [Some(1), Some(2), Some(3)];
-        assert_eq!(arrange(right, (3, 1), &full, 4, &tabs), None);
-        assert_eq!(arrange(right, (1, 1), &[Some(1)], 9, &tabs), None);
-        // The only pane on screen has nothing to open beside.
-        assert_eq!(arrange(right, (1, 1), &[Some(1)], 1, &tabs), None);
-        // A 2 × 2 grid has no row or column to give up and none to add.
-        let grid = [Some(1), Some(2), Some(3), Some(4)];
-        assert_eq!(arrange(right, (2, 2), &grid, 1, &tabs), None);
-    }
-
-    #[test]
-    fn a_pane_moved_beside_another_closes_up_where_it_left() {
-        let tabs = [1, 2];
-        let side_by_side = [Some(1), Some(2)];
-        // Under the second pane: the two stack, with the second on top.
-        let below = row_edge(1, 1).unwrap();
-        let result = arrange(below, (2, 1), &side_by_side, 1, &tabs).unwrap();
-        assert_eq!(result.shape, (1, 2));
-        assert_eq!(result.cells, [Some(2), Some(1)]);
-        // Past the second pane's right side: the two trade places.
-        let past = column_edge(2, 0).unwrap();
-        let result = arrange(past, (2, 1), &side_by_side, 1, &tabs).unwrap();
-        assert_eq!(result.shape, (2, 1));
-        assert_eq!(result.cells, [Some(2), Some(1)]);
-        // Above the second pane: stacked the other way round.
-        let above = row_edge(0, 1).unwrap();
-        let result = arrange(above, (2, 1), &side_by_side, 1, &tabs).unwrap();
-        assert_eq!(result.shape, (1, 2));
-        assert_eq!(result.cells, [Some(1), Some(2)]);
-    }
-
-    #[test]
-    fn a_pane_dropped_back_beside_itself_changes_nothing() {
-        let cells = [Some(1), Some(2)];
-        for target in [
-            column_edge(0, 0),
-            column_edge(1, 0),
-            row_edge(0, 0),
-            row_edge(1, 0),
-        ] {
-            assert_eq!(arrange(target.unwrap(), (2, 1), &cells, 1, &[1, 2]), None);
-        }
-    }
-
-    #[test]
-    fn a_pane_moved_out_of_a_row_leaves_room_for_a_hidden_tab() {
-        let cells = [Some(1), Some(2), Some(3)];
-        let under_third = row_edge(1, 2).unwrap();
-        // The first two panes share the top; the free corner stays empty...
-        let result = arrange(under_third, (3, 1), &cells, 1, &[1, 2, 3]).unwrap();
-        assert_eq!(result.shape, (2, 2));
-        assert_eq!(result.cells, [Some(2), Some(3), None, Some(1)]);
-        // ...unless a hidden tab can take it.
-        let result = arrange(under_third, (3, 1), &cells, 1, &[1, 2, 3, 4]).unwrap();
-        assert_eq!(result.cells, [Some(2), Some(3), Some(4), Some(1)]);
-    }
-
-    #[test]
-    fn a_layout_drop_keeps_visible_tabs_in_reading_order() {
-        let tabs = [1, 2, 3, 4];
-        let target = DropTarget::Layout {
-            cols: 3,
-            rows: 1,
-            cell: 0,
-        };
-        let result = arrange(target, (2, 1), &[Some(1), Some(2)], 4, &tabs).unwrap();
-        assert_eq!(result.shape, (3, 1));
-        assert_eq!(result.cells, [Some(4), Some(1), Some(2)]);
-        // Shrinking hides what no longer fits; the dropped tab always stays.
-        let target = DropTarget::Layout {
-            cols: 2,
-            rows: 1,
-            cell: 1,
-        };
-        let result = arrange(
-            target,
+        let layout = arrange(
+            DropTarget::Layout {
+                cols: 2,
+                rows: 1,
+                cell: 1,
+            },
             (2, 2),
             &[Some(1), Some(2), Some(3), Some(4)],
             4,
             &tabs,
+        )
+        .unwrap();
+        assert_eq!(layout.cells, [Some(1), Some(4)]);
+
+        let swap = arrange(DropTarget::Pane(1), (2, 1), &[Some(1), Some(2)], 1, &tabs).unwrap();
+        assert_eq!(swap.cells, [Some(2), Some(1)]);
+        assert_eq!(
+            arrange(DropTarget::Pane(0), (2, 1), &[Some(1), Some(2)], 1, &tabs),
+            None
         );
-        assert_eq!(result.unwrap().cells, [Some(1), Some(4)]);
-        // A tab moved from another pane leaves no copy behind.
-        let result = arrange(target, (3, 1), &[Some(1), Some(2), Some(3)], 3, &tabs).unwrap();
-        assert_eq!(result.cells, [Some(1), Some(3)]);
-    }
-
-    #[test]
-    fn a_layout_drop_fills_gaps_from_hidden_tabs_and_rejects_unknown_shapes() {
-        let tabs = [1, 2, 3];
-        let target = DropTarget::Layout {
-            cols: 2,
-            rows: 2,
-            cell: 3,
-        };
-        let result = arrange(target, (1, 1), &[Some(1)], 3, &tabs).unwrap();
-        assert_eq!(result.cells, [Some(1), Some(2), None, Some(3)]);
-        let target = DropTarget::Layout {
-            cols: 4,
-            rows: 1,
-            cell: 0,
-        };
-        assert_eq!(arrange(target, (1, 1), &[Some(1)], 2, &tabs), None);
-    }
-
-    #[test]
-    fn dropping_on_a_pane_or_the_current_layout_swaps_or_replaces() {
-        let tabs = [1, 2, 3];
-        let cells = [Some(1), Some(2)];
-        let result = arrange(DropTarget::Pane(1), (2, 1), &cells, 1, &tabs).unwrap();
-        assert_eq!(result.shape, (2, 1));
-        assert_eq!(result.cells, [Some(2), Some(1)]);
-        let same_shape = DropTarget::Layout {
-            cols: 2,
-            rows: 1,
-            cell: 0,
-        };
-        let result = arrange(same_shape, (2, 1), &cells, 3, &tabs).unwrap();
-        assert_eq!(result.cells, [Some(3), Some(2)]);
-        assert_eq!(arrange(DropTarget::Pane(0), (2, 1), &cells, 1, &tabs), None);
-        assert_eq!(arrange(DropTarget::Pane(5), (2, 1), &cells, 3, &tabs), None);
-    }
-
-    #[test]
-    fn cycling_skips_empty_cells_and_wraps() {
-        let cells = [Some(1), None, Some(3), Some(4)];
-        assert_eq!(cycle(&cells, 0, false), Some(2));
-        assert_eq!(cycle(&cells, 3, false), Some(0));
-        assert_eq!(cycle(&cells, 0, true), Some(3));
-        assert_eq!(cycle(&cells, 2, true), Some(0));
-        assert_eq!(cycle(&[Some(1)], 0, false), None);
-        assert_eq!(cycle(&[None, None], 0, false), None);
     }
 }

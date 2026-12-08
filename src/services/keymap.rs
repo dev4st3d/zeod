@@ -4,15 +4,33 @@
 //! `views::shortcuts`, so this module stays free of view and action types.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use gpui::{App, Global, Keystroke};
+use gpui::{App, Global, Keystroke, SharedString};
 use serde::{Deserialize, Serialize};
 
+use super::atomic_file::{invalid_data, load_json, save_json};
+
 static DEFAULT_KEYMAP: LazyLock<Keymap> = LazyLock::new(Keymap::default);
+
+struct DefaultBindings {
+    keystrokes: [Vec<Keystroke>; Shortcut::COUNT],
+    hints: [SharedString; Shortcut::COUNT],
+}
+
+static DEFAULTS: LazyLock<DefaultBindings> = LazyLock::new(|| {
+    let keystrokes = Shortcut::ALL.map(|shortcut| {
+        shortcut
+            .defaults()
+            .iter()
+            .filter_map(|source| Keystroke::parse(source).ok())
+            .collect::<Vec<_>>()
+    });
+    let hints = std::array::from_fn(|index| SharedString::from(format_hint(&keystrokes[index])));
+    DefaultBindings { keystrokes, hints }
+});
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Shortcut {
@@ -51,7 +69,9 @@ impl ShortcutGroup {
 }
 
 impl Shortcut {
-    pub(crate) const ALL: [Self; 15] = [
+    const COUNT: usize = 15;
+
+    pub(crate) const ALL: [Self; Self::COUNT] = [
         Self::AddProject,
         Self::NewTerminal,
         Self::CloseTerminal,
@@ -68,6 +88,10 @@ impl Shortcut {
         Self::TerminalPaste,
         Self::TerminalSelectAll,
     ];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
 
     /// Persisted name; never change an existing value.
     pub(crate) const fn id(self) -> &'static str {
@@ -143,6 +167,10 @@ impl Shortcut {
             Self::TerminalSelectAll => &["ctrl-shift-a"],
         }
     }
+
+    pub(crate) fn default_hint(self) -> SharedString {
+        DEFAULTS.hints[self.index()].clone()
+    }
 }
 
 /// Why a keystroke cannot be assigned. Messages are user-facing.
@@ -166,11 +194,21 @@ impl Rejection {
     }
 }
 
-/// Overrides on top of the built-in defaults. An absent entry means "default".
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Overrides on top of the built-in defaults. Pre-parsed hints make hot-path
+/// key matching and tooltip rendering allocation-free.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Keymap {
     overrides: BTreeMap<Shortcut, Keystroke>,
+    hint_overrides: BTreeMap<Shortcut, SharedString>,
 }
+
+impl PartialEq for Keymap {
+    fn eq(&self, other: &Self) -> bool {
+        self.overrides == other.overrides
+    }
+}
+
+impl Eq for Keymap {}
 
 impl Global for Keymap {}
 
@@ -181,14 +219,10 @@ impl Keymap {
     }
 
     /// Current bindings for a shortcut: its override, otherwise every default.
-    pub(crate) fn bindings(&self, shortcut: Shortcut) -> Vec<Keystroke> {
+    pub(crate) fn bindings(&self, shortcut: Shortcut) -> &[Keystroke] {
         match self.overrides.get(&shortcut) {
-            Some(keystroke) => vec![keystroke.clone()],
-            None => shortcut
-                .defaults()
-                .iter()
-                .filter_map(|source| Keystroke::parse(source).ok())
-                .collect(),
+            Some(keystroke) => std::slice::from_ref(keystroke),
+            None => &DEFAULTS.keystrokes[shortcut.index()],
         }
     }
 
@@ -217,13 +251,21 @@ impl Keymap {
         .find(|shortcut| self.matches(*shortcut, keystroke))
     }
 
+    /// Whether this chord is currently bound to a workbench shortcut so terminals
+    /// let it bubble instead of encoding it to the PTY.
+    pub(crate) fn matches_workbench_shortcut(&self, keystroke: &Keystroke) -> bool {
+        Shortcut::ALL
+            .into_iter()
+            .filter(|shortcut| shortcut.group() == ShortcutGroup::Workbench)
+            .any(|shortcut| self.matches(shortcut, keystroke))
+    }
+
     /// Text for tooltips, for example "Ctrl+Shift+T or Ctrl+`".
-    pub(crate) fn hint(&self, shortcut: Shortcut) -> String {
-        self.bindings(shortcut)
-            .iter()
-            .map(display)
-            .collect::<Vec<_>>()
-            .join(" or ")
+    pub(crate) fn hint(&self, shortcut: Shortcut) -> SharedString {
+        self.hint_overrides
+            .get(&shortcut)
+            .cloned()
+            .unwrap_or_else(|| DEFAULTS.hints[shortcut.index()].clone())
     }
 
     pub(crate) fn check(&self, shortcut: Shortcut, keystroke: &Keystroke) -> Result<(), Rejection> {
@@ -240,23 +282,28 @@ impl Keymap {
         keystroke: &Keystroke,
     ) -> Result<(), Rejection> {
         self.check(shortcut, keystroke)?;
-        let defaults = shortcut.defaults();
-        let is_only_default = defaults.len() == 1
-            && Keystroke::parse(defaults[0]).is_ok_and(|default| same_chord(&default, keystroke));
+        let defaults = &DEFAULTS.keystrokes[shortcut.index()];
+        let is_only_default = defaults.len() == 1 && same_chord(&defaults[0], keystroke);
         if is_only_default {
             self.overrides.remove(&shortcut);
+            self.hint_overrides.remove(&shortcut);
         } else {
-            self.overrides.insert(shortcut, normalized(keystroke));
+            let clean = normalized(keystroke);
+            let hint = SharedString::from(display(&clean));
+            self.overrides.insert(shortcut, clean);
+            self.hint_overrides.insert(shortcut, hint);
         }
         Ok(())
     }
 
     pub(crate) fn reset(&mut self, shortcut: Shortcut) {
         self.overrides.remove(&shortcut);
+        self.hint_overrides.remove(&shortcut);
     }
 
     pub(crate) fn reset_all(&mut self) {
         self.overrides.clear();
+        self.hint_overrides.clear();
     }
 
     /// Another shortcut that already answers to this keystroke.
@@ -277,7 +324,14 @@ impl Keymap {
         for (shortcut, keystroke) in &overrides {
             standalone(*shortcut, keystroke)?;
         }
-        let keymap = Self { overrides };
+        let hint_overrides = overrides
+            .iter()
+            .map(|(shortcut, keystroke)| (*shortcut, SharedString::from(display(keystroke))))
+            .collect();
+        let keymap = Self {
+            overrides,
+            hint_overrides,
+        };
         for (shortcut, keystroke) in &keymap.overrides {
             if let Some(other) = keymap.conflict(*shortcut, keystroke) {
                 return Err(Rejection::Taken(other));
@@ -287,7 +341,7 @@ impl Keymap {
     }
 }
 
-fn same_chord(left: &Keystroke, right: &Keystroke) -> bool {
+pub(crate) fn same_chord(left: &Keystroke, right: &Keystroke) -> bool {
     left.modifiers == right.modifiers && left.key == right.key
 }
 
@@ -337,6 +391,11 @@ fn standalone(shortcut: Shortcut, keystroke: &Keystroke) -> Result<(), Rejection
     }
     let control_only =
         modifiers.control && !modifiers.alt && !modifiers.shift && !modifiers.platform;
+    if control_only && key == "[" {
+        return Err(Rejection::Reserved(
+            "Ctrl+[ sends Escape in terminals and outdents reminders.",
+        ));
+    }
     if control_only && key.len() == 1 && key.as_bytes()[0].is_ascii_lowercase() {
         // Saving never competes with a running program, so only text editing is off limits there.
         let editing = matches!(key, "a" | "c" | "v" | "x" | "y" | "z");
@@ -352,37 +411,44 @@ fn standalone(shortcut: Shortcut, keystroke: &Keystroke) -> Result<(), Rejection
     Ok(())
 }
 
-fn display_parts(keystroke: &Keystroke) -> Vec<String> {
-    let mut parts = Vec::with_capacity(5);
-    if keystroke.modifiers.control {
-        parts.push("Ctrl".to_owned());
-    }
-    if keystroke.modifiers.alt {
-        parts.push("Alt".to_owned());
-    }
-    if keystroke.modifiers.shift {
-        parts.push("Shift".to_owned());
-    }
-    if keystroke.modifiers.platform {
-        parts.push("Win".to_owned());
-    }
-    parts.push(match keystroke.key.as_str() {
-        "pageup" => "Page Up".to_owned(),
-        "pagedown" => "Page Down".to_owned(),
-        "escape" => "Esc".to_owned(),
-        key => {
-            let mut characters = key.chars();
-            characters.next().map_or_else(String::new, |first| {
-                first.to_uppercase().chain(characters).collect()
-            })
-        }
-    });
-    parts
+fn format_hint(bindings: &[Keystroke]) -> String {
+    bindings
+        .iter()
+        .map(display)
+        .collect::<Vec<_>>()
+        .join(" or ")
 }
 
 /// Readable chord, for example "Ctrl+Shift+T".
 pub(crate) fn display(keystroke: &Keystroke) -> String {
-    display_parts(keystroke).join("+")
+    let mut out = String::with_capacity(16);
+    if keystroke.modifiers.control {
+        out.push_str("Ctrl+");
+    }
+    if keystroke.modifiers.alt {
+        out.push_str("Alt+");
+    }
+    if keystroke.modifiers.shift {
+        out.push_str("Shift+");
+    }
+    if keystroke.modifiers.platform {
+        out.push_str("Win+");
+    }
+    match keystroke.key.as_str() {
+        "pageup" => out.push_str("Page Up"),
+        "pagedown" => out.push_str("Page Down"),
+        "escape" => out.push_str("Esc"),
+        key => {
+            let mut chars = key.chars();
+            if let Some(first) = chars.next() {
+                for ch in first.to_uppercase() {
+                    out.push(ch);
+                }
+                out.push_str(chars.as_str());
+            }
+        }
+    }
+    out
 }
 
 #[derive(Deserialize, Serialize)]
@@ -391,70 +457,41 @@ struct StoredKeymap {
     shortcuts: BTreeMap<String, String>,
 }
 
-fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
 pub(crate) fn load(path: &Path) -> io::Result<Keymap> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Keymap::default()),
-        Err(error) => return Err(error),
+    let Some(stored) = load_json::<StoredKeymap>(path)? else {
+        return Ok(Keymap::default());
     };
-    let stored: StoredKeymap = serde_json::from_slice(&bytes).map_err(invalid)?;
     if stored.version != 1 {
-        return Err(invalid("Unsupported keybindings version"));
+        return Err(invalid_data("Unsupported keybindings version"));
     }
     let mut overrides = BTreeMap::new();
     for (id, source) in stored.shortcuts {
-        let shortcut = Shortcut::from_id(&id).ok_or_else(|| invalid("Unknown shortcut"))?;
-        let keystroke = Keystroke::parse(&source).map_err(invalid)?;
+        let shortcut = Shortcut::from_id(&id).ok_or_else(|| invalid_data("Unknown shortcut"))?;
+        let keystroke = Keystroke::parse(&source).map_err(invalid_data)?;
         overrides.insert(shortcut, normalized(&keystroke));
     }
-    Keymap::from_overrides(overrides).map_err(|rejection| invalid(rejection.message()))
+    Keymap::from_overrides(overrides).map_err(|rejection| invalid_data(rejection.message()))
 }
 
 pub(crate) fn save(path: &Path, keymap: &Keymap) -> io::Result<()> {
-    let stored = StoredKeymap {
-        version: 1,
-        shortcuts: keymap
-            .overrides
-            .iter()
-            .map(|(shortcut, keystroke)| (shortcut.id().to_owned(), keystroke.unparse()))
-            .collect(),
-    };
-    let mut bytes = serde_json::to_vec_pretty(&stored).map_err(invalid)?;
-    bytes.push(b'\n');
-    super::atomic_file::write(path, &bytes)
+    save_json(
+        path,
+        &StoredKeymap {
+            version: 1,
+            shortcuts: keymap
+                .overrides
+                .iter()
+                .map(|(shortcut, keystroke)| (shortcut.id().to_owned(), keystroke.unparse()))
+                .collect(),
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
-
-    struct TestDirectory(PathBuf);
-
-    impl TestDirectory {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "zeod-keymap-{}-{}",
-                std::process::id(),
-                NEXT_TEST.fetch_add(1, Ordering::Relaxed),
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::services::test_support::TestDir;
+    use std::fs;
 
     fn key(source: &str) -> Keystroke {
         Keystroke::parse(source).unwrap()
@@ -505,6 +542,7 @@ mod tests {
             ("escape", Rejection::Reserved("")),
             ("shift-f6", Rejection::Reserved("")),
             ("alt-f4", Rejection::Reserved("")),
+            ("ctrl-[", Rejection::Reserved("")),
             ("ctrl-c", Rejection::Reserved("")),
             ("ctrl-k", Rejection::Reserved("")),
             ("shift-t", Rejection::NeedsModifier),
@@ -547,14 +585,12 @@ mod tests {
             .unwrap();
         assert!(keymap.is_customized(Shortcut::NewTerminal));
         assert_eq!(keymap.hint(Shortcut::NewTerminal), "Ctrl+Alt+N");
-        // The default chord is free for another shortcut after the move.
         keymap
             .assign(Shortcut::CloseTerminal, &key("ctrl-shift-t"))
             .unwrap();
         assert!(!keymap.matches(Shortcut::NewTerminal, &key("ctrl-`")));
         keymap.reset(Shortcut::NewTerminal);
         assert!(keymap.matches(Shortcut::NewTerminal, &key("ctrl-`")));
-        // Ctrl+Shift+T is still held by Close, so the default is no longer unique.
         assert_eq!(
             keymap.check(Shortcut::NewTerminal, &key("ctrl-shift-t")),
             Err(Rejection::Taken(Shortcut::CloseTerminal))
@@ -599,8 +635,8 @@ mod tests {
 
     #[test]
     fn preferences_roundtrip_including_a_swap_of_two_defaults() {
-        let root = TestDirectory::new();
-        let path = root.0.join("keybindings.json");
+        let root = TestDir::new("keymap");
+        let path = root.join("keybindings.json");
         assert_eq!(load(&path).unwrap(), Keymap::default());
         let mut keymap = Keymap::default();
         keymap
@@ -619,8 +655,8 @@ mod tests {
 
     #[test]
     fn corrupt_unknown_conflicting_and_future_preferences_are_preserved() {
-        let root = TestDirectory::new();
-        let path = root.0.join("keybindings.json");
+        let root = TestDir::new("keymap");
+        let path = root.join("keybindings.json");
         for bytes in [
             b"invalid json".as_slice(),
             br#"{"version":2,"shortcuts":{}}"#.as_slice(),

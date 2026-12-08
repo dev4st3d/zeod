@@ -70,6 +70,11 @@ pub(crate) fn link_at(row: usize, cells: &[TerminalCell], col: usize) -> Option<
         });
     }
 
+    // Early exit on blank cells before rebuilding the row string.
+    if cells[anchor].text.trim().is_empty() {
+        return None;
+    }
+
     // 2. Reconstruct the visible row with a byte-offset -> column table.
     let mut line = String::with_capacity(cells.len());
     let mut byte_to_col: Vec<usize> = Vec::with_capacity(cells.len());
@@ -82,15 +87,12 @@ pub(crate) fn link_at(row: usize, cells: &[TerminalCell], col: usize) -> Option<
         } else {
             cell.text.as_ref()
         };
-        let width = if cell.wide { 2 } else { 1 };
         let start_byte = line.len();
         line.push_str(text);
         let added = line.len() - start_byte;
         for _ in 0..added {
             byte_to_col.push(index);
         }
-        // Keep trailing cell of a wide character mapped to its leading column during lookup.
-        let _ = width;
     }
     if line.is_empty() {
         return None;
@@ -141,6 +143,14 @@ pub(crate) fn link_at(row: usize, cells: &[TerminalCell], col: usize) -> Option<
 /// Resolve a file candidate against `project` on a background worker, enforcing confinement.
 pub(crate) fn resolve_project_file(project: &Path, candidate: &FileCandidate) -> Option<PathBuf> {
     let root = fs::canonicalize(project).ok()?;
+    resolve_project_file_in_root(&root, candidate)
+}
+
+/// Resolve a file candidate using an already-canonicalized project root.
+pub(crate) fn resolve_project_file_in_root(
+    root: &Path,
+    candidate: &FileCandidate,
+) -> Option<PathBuf> {
     let raw = candidate.path.trim();
     if raw.is_empty() {
         return None;
@@ -167,7 +177,7 @@ pub(crate) fn resolve_project_file(project: &Path, candidate: &FileCandidate) ->
         let Ok(canonical) = fs::canonicalize(&probe) else {
             continue;
         };
-        if canonical.starts_with(&root) && canonical.is_file() {
+        if canonical.starts_with(root) && canonical.is_file() {
             return Some(super::paths::without_windows_verbatim_prefix(&canonical));
         }
     }
@@ -179,12 +189,14 @@ fn parse_osc8_uri(uri: &str) -> Option<LinkTarget> {
     if uri.is_empty() || uri.len() > MAX_LINK_BYTES || uri.chars().any(char::is_control) {
         return None;
     }
-    let lower = uri.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") {
+    if strip_prefix_ignore_ascii_case(uri, "https://").is_some()
+        || strip_prefix_ignore_ascii_case(uri, "http://").is_some()
+    {
         return Some(LinkTarget::Url(uri.to_owned()));
     }
     if let Some(rest) = strip_prefix_ignore_ascii_case(uri, "file://") {
-        let path = decode_file_uri_path(rest)?;
+        let path_part = rest.split(['#', '?']).next().unwrap_or(rest);
+        let path = decode_file_uri_path(path_part)?;
         return Some(LinkTarget::File(FileCandidate {
             path,
             line: None,
@@ -368,7 +380,7 @@ fn extract_file_candidate(token: &str) -> Option<(usize, usize, FileCandidate)> 
         if !keep_paren
             && matches!(
                 last,
-                '"' | '\'' | '`' | ')' | ']' | '>' | '}' | ',' | ';' | ':'
+                '"' | '\'' | '`' | ')' | ']' | '>' | '}' | ',' | ';' | ':' | '.'
             )
         {
             end -= last.len_utf8();
@@ -490,34 +502,12 @@ fn looks_like_file_path(path: &str) -> bool {
 mod tests {
     use super::*;
     use crate::services::terminal_engine::TerminalEngine;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
-
-    struct TestDirectory(PathBuf);
-
-    impl TestDirectory {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "zeod-terminal-links-{}-{}",
-                std::process::id(),
-                NEXT_TEST.fetch_add(1, Ordering::Relaxed),
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(fs::canonicalize(path).unwrap())
-        }
-    }
-
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::services::test_support::TestDir;
 
     fn row_from(output: &[u8]) -> Vec<TerminalCell> {
         let mut engine = TerminalEngine::new(2, 120);
         engine.feed(output);
-        engine.snapshot().rows.into_iter().next().unwrap()
+        engine.row_cells(0).unwrap()
     }
 
     #[test]
@@ -571,12 +561,12 @@ mod tests {
 
     #[test]
     fn resolves_project_files_and_rejects_paths_outside_project() {
-        let root = TestDirectory::new();
+        let root = TestDir::new("terminal-links");
         let file = root.0.join("src/main.rs");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, "fn main() {}\n").unwrap();
 
-        let outside = TestDirectory::new();
+        let outside = TestDir::new("terminal-links-outside");
         let escaped = outside.0.join("secret.txt");
         fs::write(&escaped, "nope").unwrap();
 

@@ -18,7 +18,7 @@ pub(crate) struct CommitSummary {
 
 impl CommitSummary {
     pub(crate) fn short_id(&self) -> &str {
-        &self.id[..7]
+        self.id.get(..7).unwrap_or(&self.id)
     }
     pub(crate) fn day(&self) -> &str {
         self.date.get(..10).unwrap_or(&self.date)
@@ -288,32 +288,50 @@ pub(crate) fn history_page(
     if project_root != repository.root {
         arguments.push(".".into());
     }
-    let mut commits = parse_log(&read(&project_root, &arguments)?)?;
+    let (commits, remote_tip, outgoing) = thread::scope(|scope| {
+        let log_task = scope.spawn(|| {
+            let bytes = read(&project_root, &arguments)?;
+            parse_log(&bytes)
+        });
+        let tracking_task = scope.spawn(
+            || -> Result<(Option<String>, Option<HashSet<String>>), String> {
+                let Some(upstream) = &repository.upstream else {
+                    return Ok((None, None));
+                };
+                let tip = run_git(
+                    &repository.root,
+                    &args(&["rev-parse", "--verify", &upstream.tracking_ref]),
+                )
+                .map_err(|e| e.to_string())?;
+                if !tip.success {
+                    return Ok((None, None));
+                }
+                let remote_tip = Some(String::from_utf8_lossy(&tip.bytes).trim().to_owned());
+                let outgoing = read(
+                    &repository.root,
+                    &args(&["rev-list", anchor, "--not", &upstream.tracking_ref, "--"]),
+                )
+                .ok()
+                .map(|bytes| {
+                    String::from_utf8_lossy(&bytes)
+                        .lines()
+                        .map(str::to_owned)
+                        .collect::<HashSet<_>>()
+                });
+                Ok((remote_tip, outgoing))
+            },
+        );
+        let commits = log_task
+            .join()
+            .map_err(|_| GitError::ReadFailed.to_string())??;
+        let (remote_tip, outgoing) = tracking_task
+            .join()
+            .map_err(|_| GitError::ReadFailed.to_string())??;
+        Ok::<_, String>((commits, remote_tip, outgoing))
+    })?;
+    let mut commits = commits;
     let more = commits.len() > HISTORY_PAGE_SIZE;
     commits.truncate(HISTORY_PAGE_SIZE);
-    let mut outgoing = None;
-    let mut remote_tip = None;
-    if let Some(upstream) = &repository.upstream {
-        let tip = run_git(
-            &repository.root,
-            &args(&["rev-parse", "--verify", &upstream.tracking_ref]),
-        )
-        .map_err(|e| e.to_string())?;
-        if tip.success {
-            remote_tip = Some(String::from_utf8_lossy(&tip.bytes).trim().to_owned());
-            outgoing = read(
-                &repository.root,
-                &args(&["rev-list", anchor, "--not", &upstream.tracking_ref, "--"]),
-            )
-            .ok()
-            .map(|bytes| {
-                String::from_utf8_lossy(&bytes)
-                    .lines()
-                    .map(str::to_owned)
-                    .collect::<HashSet<_>>()
-            });
-        }
-    }
     for commit in &mut commits {
         commit.local = outgoing.as_ref().map(|ids| ids.contains(&commit.id));
         commit.head = repository.head.as_ref() == Some(&commit.id);

@@ -206,13 +206,14 @@ impl DiffView {
                         .max_h(px(140.0))
                         .overflow_y_scroll()
                         .children(summary.parents.iter().enumerate().map(|(index, parent)| {
+                            let short_parent: String = parent.chars().take(7).collect();
                             Self::control(
                                 ("choose-commit-parent", index),
                                 format!("Compare with parent {}", index + 1),
                                 true,
                             )
                             .w_full()
-                            .child(format!("Parent {} · {}", index + 1, &parent[..7]))
+                            .child(format!("Parent {} · {short_parent}", index + 1))
                             .on_click(cx.listener(
                                 move |view, _, _, cx| {
                                     view.parent_picker = false;

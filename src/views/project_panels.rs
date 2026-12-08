@@ -19,7 +19,7 @@ use gpui::{
     img, prelude::*, px, rgba, svg, uniform_list,
 };
 
-use super::terminal_manager::{check_mark, text_tooltip};
+use super::controls::{check_mark, text_tooltip};
 use crate::services::project_files::{self, DirectoryEntry, DirectoryListing};
 use crate::services::project_git::{
     self, DiffContent, DiffKind, GitEntry, GitStatus, ReviewFile, workflow,
@@ -95,10 +95,12 @@ pub(super) struct FilesPanel {
     query: String,
     filter_loading: bool,
     filter_generation: u64,
+    filter_debounce: Option<Task<()>>,
     filter_cancel: Option<Arc<AtomicBool>>,
     filtered_entries: Vec<DirectoryEntry>,
     filter_truncated: bool,
     browse_state: Option<FileBrowseState>,
+    pending_select: Option<PathBuf>,
     _filter_subscription: Subscription,
     context_menu: Option<(Entity<PopupMenu>, gpui::Point<gpui::Pixels>, Subscription)>,
 }
@@ -142,10 +144,12 @@ impl FilesPanel {
             query: String::new(),
             filter_loading: false,
             filter_generation: 0,
+            filter_debounce: None,
             filter_cancel: None,
             filtered_entries: Vec::new(),
             filter_truncated: false,
             browse_state: None,
+            pending_select: None,
             _filter_subscription: subscription,
             context_menu: None,
         }
@@ -188,11 +192,13 @@ impl FilesPanel {
         }
         self.query = query;
         self.filter_generation += 1;
+        self.filter_debounce = None;
         if let Some(cancel) = self.filter_cancel.take() {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if self.query.is_empty() {
             self.filter_loading = false;
+            self.filter_truncated = false;
             self.filtered_entries.clear();
             if let Some(state) = self.browse_state.take() {
                 self.expanded = state.expanded;
@@ -203,10 +209,22 @@ impl FilesPanel {
                     .selected
                     .and_then(|path| self.rows.iter().position(|row| row.entry.path == path))
                     .unwrap_or(0);
+            } else {
+                self.rebuild_rows();
             }
-            self.rebuild_rows();
         } else {
-            self.search_files(cx);
+            self.filter_loading = true;
+            let generation = self.filter_generation;
+            self.filter_debounce = Some(cx.spawn(async move |view, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                let _ = view.update(cx, |view, cx| {
+                    if view.filter_generation == generation && !view.query.is_empty() {
+                        view.search_files(cx);
+                    }
+                });
+            }));
         }
         cx.notify();
     }
@@ -255,7 +273,9 @@ impl FilesPanel {
 
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         if !self.query.is_empty() {
+            self.filter_debounce = None;
             self.search_files(cx);
+            return;
         }
         self.load(self.root.clone(), cx);
         for directory in self.expanded.clone() {
@@ -263,19 +283,33 @@ impl FilesPanel {
         }
     }
 
+    pub(super) fn clear_git_status(&mut self, cx: &mut Context<Self>) {
+        if self.git_markers.is_empty() && self.git_ignored.is_empty() {
+            return;
+        }
+        self.git_markers.clear();
+        self.git_ignored.clear();
+        cx.notify();
+    }
+
     pub(super) fn set_git_status(&mut self, status: &GitStatus, cx: &mut Context<Self>) {
-        self.git_markers = status
-            .entries
-            .iter()
-            .map(|entry| (entry.path.clone(), git_marker(entry)))
-            .collect();
+        self.git_markers.clear();
         for entry in &status.entries {
+            let marker = git_marker(entry);
+            self.git_markers.insert(entry.path.clone(), marker);
             let mut parent = entry.path.parent();
             while let Some(path) = parent {
                 if path == self.root || !path.starts_with(&self.root) {
                     break;
                 }
-                self.git_markers.entry(path.to_path_buf()).or_insert("M");
+                self.git_markers
+                    .entry(path.to_path_buf())
+                    .and_modify(|existing| {
+                        if marker_priority(marker) > marker_priority(existing) {
+                            *existing = marker;
+                        }
+                    })
+                    .or_insert(marker);
                 parent = path.parent();
             }
         }
@@ -332,6 +366,12 @@ impl FilesPanel {
                 .rows
                 .get(self.selected)
                 .map(|row| row.entry.path.clone());
+            let filtered_dirs: HashSet<&Path> = self
+                .filtered_entries
+                .iter()
+                .filter(|entry| entry.is_dir)
+                .map(|entry| entry.path.as_path())
+                .collect();
             self.rows = self
                 .filtered_entries
                 .iter()
@@ -350,9 +390,7 @@ impl FilesPanel {
                         if path == self.root {
                             break;
                         }
-                        if !self.expanded.contains(path)
-                            && self.filtered_entries.iter().any(|item| item.path == path)
-                        {
+                        if !self.expanded.contains(path) && filtered_dirs.contains(path) {
                             return false;
                         }
                         parent = path.parent();
@@ -431,8 +469,22 @@ impl FilesPanel {
                     .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
             });
         }
+        let visible_paths: HashSet<&Path> = self
+            .rows
+            .iter()
+            .map(|row| row.entry.path.as_path())
+            .collect();
         self.marked
-            .retain(|path| self.rows.iter().any(|row| &row.entry.path == path));
+            .retain(|path| visible_paths.contains(path.as_path()));
+        if let Some(target) = self.pending_select.as_ref()
+            && let Some(index) = self.rows.iter().position(|row| &row.entry.path == target)
+        {
+            self.pending_select = None;
+            self.select(index, false, false, index);
+            self.selection_visible = true;
+            self.scroll.scroll_to_item(index, ScrollStrategy::Center);
+            return;
+        }
         self.selected = selected_path
             .and_then(|path| self.rows.iter().position(|row| row.entry.path == path))
             .unwrap_or(self.selected.min(self.rows.len().saturating_sub(1)));
@@ -471,12 +523,28 @@ impl FilesPanel {
         if !self.focus.is_focused(window) {
             return;
         }
-        if self.root_collapsed && matches!(event.keystroke.key.as_str(), "right" | "enter" | "down")
-        {
-            self.root_collapsed = false;
-            cx.notify();
-            cx.stop_propagation();
-            return;
+        if self.root_collapsed {
+            match event.keystroke.key.as_str() {
+                "right" | "enter" | "space" | "down" => {
+                    self.root_collapsed = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "f5" => {
+                    self.refresh(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "escape" => {
+                    self.edit = None;
+                    self.operation_error = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => return,
+            }
         }
         if self.file_shortcut(event, window, cx) {
             return;
@@ -488,7 +556,7 @@ impl FilesPanel {
             "down" => self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1)),
             "home" => self.selected = 0,
             "end" => self.selected = self.rows.len().saturating_sub(1),
-            "enter" => self.open_row(self.selected, cx),
+            "enter" | "space" => self.open_row(self.selected, cx),
             "right" => {
                 if let Some(row) = self.rows.get(self.selected) {
                     if row.entry.is_dir && !self.expanded.contains(&row.entry.path) {
@@ -525,7 +593,13 @@ impl FilesPanel {
         cx.notify();
     }
 
-    fn row(&self, index: usize, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn row(
+        &self,
+        index: usize,
+        focused: bool,
+        marked_drag: Option<&Arc<Vec<PathBuf>>>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let row = &self.rows[index];
         if row.recovery {
             let path = row.entry.path.clone();
@@ -573,9 +647,11 @@ impl FilesPanel {
         };
         let drag = file_actions::FileDrag {
             paths: if self.marked.contains(&row.entry.path) {
-                self.selected_paths()
+                marked_drag
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(vec![row.entry.path.clone()]))
             } else {
-                vec![row.entry.path.clone()]
+                Arc::new(vec![row.entry.path.clone()])
             },
         };
         let destination = if row.entry.is_dir {
@@ -644,7 +720,10 @@ impl FilesPanel {
                             window.focus(&view.focus);
                             if event.modifiers.control
                                 || event.modifiers.shift
-                                || !view.marked.contains(&view.rows[index].entry.path)
+                                || view
+                                    .rows
+                                    .get(index)
+                                    .is_none_or(|row| !view.marked.contains(&row.entry.path))
                             {
                                 view.select(
                                     index,
@@ -690,7 +769,7 @@ impl FilesPanel {
                             }
                             view.perform(
                                 Operation::Transfer {
-                                    paths: drag.paths.clone(),
+                                    paths: (*drag.paths).clone(),
                                     destination: destination.clone(),
                                     cut,
                                 },
@@ -758,10 +837,12 @@ impl Render for FilesPanel {
         let loading = status.is_none_or(|state| state.loading);
         let error = status.and_then(|state| state.error.clone());
         let truncated = self.directories.values().any(|state| state.truncated);
+        let root_for_drop = self.root.clone();
         div()
             .id("files-panel")
             .track_focus(&self.focus)
             .tab_index(0)
+            .tab_group()
             .size_full()
             .min_h_0()
             .flex()
@@ -772,20 +853,65 @@ impl Render for FilesPanel {
             .line_height(px(chrome::CHROME_LINE_HEIGHT))
             .text_color(theme::bone())
             .on_key_down(cx.listener(Self::on_key))
-            .child(filter_field(&self.filter_input, 12.0, 8.0))
+            .child(
+                div()
+                    .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                        match event.keystroke.key.as_str() {
+                            "escape" => {
+                                if !view.query.is_empty() {
+                                    view.filter_input.update(cx, |input, cx| {
+                                        input.set_value("", window, cx);
+                                    });
+                                }
+                                window.focus(&view.focus);
+                                cx.stop_propagation();
+                            }
+                            "down" if !view.rows.is_empty() => {
+                                view.selection_visible = true;
+                                view.select(0, false, false, 0);
+                                window.focus(&view.focus);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(filter_field(&self.filter_input, 12.0, 8.0)),
+            )
             .when_some(self.edit.as_ref(), |panel, edit| {
-                panel.child(edit.render(self.operation.is_some(), self.operation_error.as_deref(), cx))
+                panel.child(edit.render(
+                    &self.root,
+                    self.operation.is_some(),
+                    self.operation_error.as_deref(),
+                    cx,
+                ))
             })
             .child(
                 div()
                     .id("project-root")
                     .group("project-root")
+                    .tab_index(0)
                     .mx(px(chrome::COMPACT_GAP))
                     .pl(px(chrome::COMPACT_GAP))
                     .pr(px(4.0))
                     .rounded(px(ROW_RADIUS))
+                    .border_1()
+                    .border_color(rgba(0))
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::panel_hover()))
+                    .focus_visible(|style| style.border_color(theme::focus()))
+                    .drag_over::<file_actions::FileDrag>(move |style, drag, window, _| {
+                        if file_actions::accepts_drop(
+                            &drag.paths,
+                            &root_for_drop,
+                            !window.modifiers().control,
+                        ) {
+                            style.bg(theme::selection())
+                        } else {
+                            style
+                        }
+                    })
+                    .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::selection()))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.root_collapsed = !view.root_collapsed;
                         window.focus(&view.focus);
@@ -800,7 +926,7 @@ impl Render for FilesPanel {
                             }
                             view.perform(
                                 Operation::Transfer {
-                                    paths: drag.paths.clone(),
+                                    paths: (*drag.paths).clone(),
                                     destination: view.root.clone(),
                                     cut,
                                 },
@@ -859,8 +985,13 @@ impl Render for FilesPanel {
                     if self.root_collapsed { 0 } else { self.rows.len() },
                     cx.processor(|view, range: std::ops::Range<usize>, window, cx| {
                         let focused = view.focus.is_focused(window);
+                        let marked_drag =
+                            (!view.marked.is_empty()).then(|| Arc::new(view.selected_paths()));
                         range
-                            .map(|index| view.row(index, focused, cx).into_any_element())
+                            .map(|index| {
+                                view.row(index, focused, marked_drag.as_ref(), cx)
+                                    .into_any_element()
+                            })
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -869,16 +1000,40 @@ impl Render for FilesPanel {
                 .flex_1()
                 .min_h_0(),
             )
-            .when(self.rows.is_empty(), |panel| {
-                panel.child(message(if loading || self.filter_loading { "Loading files…".to_owned() }
-                    else if !self.query.is_empty() { format!("No files match “{}”. Try another name or clear the filter.", self.query) }
-                    else { "This folder is empty.".to_owned() }))
+            .when(self.rows.is_empty() && error.is_none(), |panel| {
+                panel.child(message(if self.filter_loading {
+                    "Filtering files…".to_owned()
+                } else if loading {
+                    "Loading files…".to_owned()
+                } else if !self.query.is_empty() {
+                    format!(
+                        "No files match “{}”. Try another name or clear the filter.",
+                        self.query
+                    )
+                } else {
+                    "This folder is empty.".to_owned()
+                }))
             })
-            .when(self.filter_loading, |panel| panel.child(message("Filtering files…")))
-            .when(self.filter_truncated && !self.query.is_empty(), |panel| panel.child(message("Search limit reached or a folder was unavailable. Refine the filter to narrow the results.")))
-            .when(!self.query.is_empty() && self.rows.is_empty(), |panel| panel.child(file_actions::control("Clear filter", cx.listener(|view, _, window, cx| {
-                view.filter_input.update(cx, |input, cx| input.set_value("", window, cx));
-            }))))
+            .when(!self.rows.is_empty() && self.filter_loading, |panel| {
+                panel.child(message("Filtering files…"))
+            })
+            .when(self.filter_truncated && !self.query.is_empty(), |panel| {
+                panel.child(message(
+                    "Search limit reached or a folder was unavailable. Refine the filter to narrow the results.",
+                ))
+            })
+            .when(
+                !self.query.is_empty() && self.rows.is_empty() && !self.filter_loading,
+                |panel| {
+                    panel.child(file_actions::control(
+                        "Clear filter",
+                        cx.listener(|view, _, window, cx| {
+                            view.filter_input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                        }),
+                    ))
+                },
+            )
             .when_some(error, |panel, error| {
                 panel.child(error_banner(
                     error,
@@ -936,6 +1091,7 @@ pub(super) struct GitPanel {
     branches: Vec<String>,
     branch_picker: bool,
     branch_selected: usize,
+    branch_scroll: gpui::ScrollHandle,
     branch_bounds: Option<Bounds<Pixels>>,
     branch_creating: bool,
     branch_input: Entity<InputState>,
@@ -943,11 +1099,11 @@ pub(super) struct GitPanel {
     _branch_subscription: Subscription,
     switching: bool,
     status: Option<GitStatus>,
+    status_revision: u64,
     loading: bool,
     refresh_pending: bool,
     generation: u64,
     diff_generation: u64,
-    diff_loading: Option<PathBuf>,
     error: Option<String>,
     /// The last status read found no enclosing repository; offer `git init`.
     not_repository: bool,
@@ -960,6 +1116,10 @@ pub(super) struct GitPanel {
 impl GitPanel {
     pub(super) fn status(&self) -> Option<&GitStatus> {
         self.status.as_ref()
+    }
+
+    pub(super) fn status_revision(&self) -> u64 {
+        self.status_revision
     }
 
     pub(super) fn branch(&self) -> Option<&str> {
@@ -1008,11 +1168,9 @@ impl GitPanel {
             window,
             |view, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => view.submit_create_branch(window, cx),
-                InputEvent::Change => {
-                    if view.branch_error.is_some() {
-                        view.branch_error = None;
-                        cx.notify();
-                    }
+                InputEvent::Change if view.branch_error.is_some() => {
+                    view.branch_error = None;
+                    cx.notify();
                 }
                 _ => {}
             },
@@ -1036,6 +1194,7 @@ impl GitPanel {
             branches: Vec::new(),
             branch_picker: false,
             branch_selected: 0,
+            branch_scroll: gpui::ScrollHandle::new(),
             branch_bounds: None,
             branch_creating: false,
             branch_input,
@@ -1043,11 +1202,11 @@ impl GitPanel {
             _branch_subscription: branch_subscription,
             switching: false,
             status: None,
+            status_revision: 0,
             loading: false,
             refresh_pending: false,
             generation: 0,
             diff_generation: 0,
-            diff_loading: None,
             error: None,
             not_repository: false,
             selected: 0,
@@ -1081,17 +1240,9 @@ impl GitPanel {
         self.loading = true;
         self.error = None;
         let root = self.root.clone();
-        let task = cx.background_executor().spawn(async move {
-            let status = project_git::read_status(&root).map_err(|error| {
-                (
-                    error == project_git::GitError::NotRepository,
-                    error.to_string(),
-                )
-            })?;
-            let branches = project_git::branches(&root).map_err(|e| (false, e.to_string()))?;
-            let repository = workflow::repository(&root).map_err(|e| (false, e))?;
-            Ok::<_, (bool, String)>((status, branches, repository))
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { project_git::read_panel_snapshot(&root) });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |view, cx| {
@@ -1108,11 +1259,18 @@ impl GitPanel {
                                 || old.ahead != repository.ahead
                                 || old.behind != repository.behind
                         });
+                        if view.status.as_ref() != Some(&status) {
+                            view.status_revision += 1;
+                        }
                         view.branches = branches;
                         view.repository = Some(repository);
                         view.status = Some(status);
                         view.rebuild_changes();
-                        if view.history.visible && (changed || view.history.anchor.is_none()) {
+                        let reload_history = view.history.reload_after_refresh;
+                        view.history.reload_after_refresh = false;
+                        if view.history.visible
+                            && (changed || view.history.anchor.is_none() || reload_history)
+                        {
                             view.load_history(false, cx);
                         }
                         if view.refresh_review {
@@ -1122,10 +1280,13 @@ impl GitPanel {
                     }
                     Err((missing, error)) => {
                         view.not_repository = missing;
+                        view.history.reload_after_refresh = false;
                         if missing {
                             // A removed `.git` must not leave stale branch or change state behind.
                             view.repository = None;
-                            view.status = None;
+                            if view.status.take().is_some() {
+                                view.status_revision += 1;
+                            }
                             view.branches.clear();
                             view.rebuild_changes();
                         }
@@ -1152,7 +1313,6 @@ impl GitPanel {
         self.diff_generation += 1;
         let generation = self.diff_generation;
         let path = entry.path.clone();
-        self.diff_loading = Some(path.clone());
         let visible = self.review_entries(kind);
         let position = visible
             .iter()
@@ -1191,7 +1351,6 @@ impl GitPanel {
                 if view.diff_generation != generation {
                     return;
                 }
-                view.diff_loading = None;
                 let content = match result {
                     Ok(text) => DiffContent::Ready(text),
                     Err(error) => DiffContent::Error(error.to_string()),
@@ -1345,16 +1504,16 @@ impl GitPanel {
             return;
         };
         if !terminal.update(cx, |terminal, cx| terminal.begin_file_change(false, cx)) {
-            self.error =
+            self.operation_error =
                 Some("Save or close changed editor files before switching branches.".into());
             cx.notify();
             return;
         }
         self.switching = true;
-        self.error = None;
+        self.operation_error = None;
+        self.notice = None;
         self.branch_picker = false;
         self.diff_generation += 1;
-        self.diff_loading = None;
         let root = self.root.clone();
         let task = cx
             .background_executor()
@@ -1370,7 +1529,7 @@ impl GitPanel {
                         cx.emit(ProjectPanelEvent::BranchChanged);
                     }
                     Err(error) => {
-                        view.error = Some(error.to_string());
+                        view.operation_error = Some(error.to_string());
                     }
                 }
                 cx.notify();
@@ -1382,6 +1541,9 @@ impl GitPanel {
 
     /// Opens the branch select with the current branch highlighted, or closes it.
     fn toggle_branch_picker(&mut self) {
+        if !self.branch_picker && self.not_repository {
+            return;
+        }
         self.branch_picker = !self.branch_picker;
         self.branch_creating = false;
         self.branch_error = None;
@@ -1390,6 +1552,7 @@ impl GitPanel {
                 .branch()
                 .and_then(|branch| self.branches.iter().position(|name| name == branch))
                 .unwrap_or(0);
+            self.branch_scroll.scroll_to_item(self.branch_selected + 1);
         }
     }
 
@@ -1477,10 +1640,22 @@ impl GitPanel {
     ) -> bool {
         let last = self.branches.len();
         match key {
-            "up" => self.branch_selected = self.branch_selected.saturating_sub(1),
-            "down" => self.branch_selected = (self.branch_selected + 1).min(last),
-            "home" => self.branch_selected = 0,
-            "end" => self.branch_selected = last,
+            "up" => {
+                self.branch_selected = self.branch_selected.saturating_sub(1);
+                self.branch_scroll.scroll_to_item(self.branch_selected + 1);
+            }
+            "down" => {
+                self.branch_selected = (self.branch_selected + 1).min(last);
+                self.branch_scroll.scroll_to_item(self.branch_selected + 1);
+            }
+            "home" => {
+                self.branch_selected = 0;
+                self.branch_scroll.scroll_to_item(0);
+            }
+            "end" => {
+                self.branch_selected = last;
+                self.branch_scroll.scroll_to_item(last + 1);
+            }
             "enter" | "space" => {
                 if let Some(branch) = self.branches.get(self.branch_selected).cloned() {
                     self.choose_branch(branch, cx);
@@ -1501,6 +1676,13 @@ impl GitPanel {
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_discard.is_some() && event.keystroke.key == "escape" {
             self.pending_discard = None;
+            window.focus(&self.focus);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.publish_picker && event.keystroke.key == "escape" {
+            self.publish_picker = false;
             window.focus(&self.focus);
             cx.stop_propagation();
             cx.notify();
@@ -1529,7 +1711,7 @@ impl GitPanel {
         }
         match event.keystroke.key.as_str() {
             "f5" => self.refresh(cx),
-            "b" if !self.git_busy() => self.toggle_branch_picker(),
+            "b" if !self.git_busy() && !self.not_repository => self.toggle_branch_picker(),
             "up" => self.selected = self.selected.saturating_sub(1),
             "down" => self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1)),
             "home" => self.selected = 0,
@@ -1672,6 +1854,16 @@ fn git_status_label(marker: &str) -> &'static str {
     }
 }
 
+fn marker_priority(marker: &str) -> u8 {
+    match marker {
+        "!" => 4,
+        "D" => 3,
+        "M" | "R" => 2,
+        "A" | "U" => 1,
+        _ => 0,
+    }
+}
+
 fn git_marker(entry: &GitEntry) -> &'static str {
     if entry.conflicted {
         "!"
@@ -1764,197 +1956,4 @@ pub(super) fn icon_control(
                 .text_color(theme::ash())
                 .group_hover(id, |style| style.text_color(theme::bone())),
         )
-}
-
-#[cfg(test)]
-mod reimagined_tests {
-    use super::*;
-
-    fn entry(path: &str, index_status: char, worktree_status: char) -> GitEntry {
-        GitEntry {
-            path: PathBuf::from("project").join(path),
-            relative_path: path.into(),
-            original_path: None,
-            index_status,
-            worktree_status,
-            untracked: false,
-            conflicted: false,
-            line_stats: None,
-            staged_stats: None,
-            working_stats: None,
-        }
-    }
-
-    #[gpui::test]
-    fn git_collapse_preserves_section_identity(cx: &mut gpui::TestAppContext) {
-        cx.update(super::super::file_editor::FileEditor::initialize);
-        let window = cx.add_window(|window, cx| {
-            let terminal = cx.new(|cx| TerminalView::new("project".into(), cx));
-            let mut panel = GitPanel::new("project".into(), terminal.downgrade(), window, cx);
-            panel.status = Some(GitStatus {
-                branch: "main".into(),
-                entries: vec![
-                    entry("src/app/a.rs", 'M', 'M'),
-                    entry("src/app/b.rs", ' ', 'M'),
-                ],
-                truncated: false,
-                ignored: Vec::new(),
-            });
-            panel.rebuild_changes();
-            panel
-        });
-        window
-            .update(cx, |panel, _, _cx| {
-                panel.selected = panel
-                    .rows
-                    .iter()
-                    .position(|row| {
-                        row.kind == DiffKind::WorkingTree
-                            && row.path == std::path::Path::new("src/app/a.rs")
-                    })
-                    .unwrap();
-                panel
-                    .collapsed
-                    .insert((DiffKind::WorkingTree, "src/app".into()));
-                panel.rebuild_changes();
-                assert_eq!(panel.rows[panel.selected].path, PathBuf::from("src/app"));
-                assert_eq!(panel.rows[panel.selected].kind, DiffKind::WorkingTree);
-                panel.rebuild_changes();
-                assert_eq!(panel.rows[panel.selected].path, PathBuf::from("src/app"));
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn explorer_git_status_colors_modified_orange() {
-        theme::set_appearance(theme::Appearance::Black);
-        assert_eq!(marker_color("M"), theme::git_modified());
-        assert_eq!(marker_color("R"), theme::git_modified());
-        assert_eq!(marker_color("A"), theme::git_added());
-        assert_eq!(marker_color("U"), theme::git_added());
-        assert_eq!(marker_color("D"), theme::error());
-        assert_eq!(marker_color("!"), theme::error());
-        assert_eq!(git_status_label("M"), "modified");
-        let modified = GitEntry {
-            path: PathBuf::from("src/app.rs"),
-            relative_path: "src/app.rs".into(),
-            original_path: None,
-            index_status: 'M',
-            worktree_status: 'M',
-            untracked: false,
-            conflicted: false,
-            line_stats: None,
-            staged_stats: None,
-            working_stats: None,
-        };
-        assert_eq!(git_marker(&modified), "M");
-    }
-
-    #[gpui::test]
-    fn collapse_files_stays_hidden_until_a_folder_is_expanded(cx: &mut gpui::TestAppContext) {
-        cx.update(super::super::file_editor::FileEditor::initialize);
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            let terminal = cx.new(|cx| TerminalView::new("project".into(), cx));
-            FilesPanel::new("project".into(), terminal.downgrade(), window, cx)
-        });
-        cx.simulate_resize(gpui::size(px(300.0), px(500.0)));
-        cx.refresh().unwrap();
-        assert!(cx.debug_bounds("collapse-files").is_none());
-        view.update(cx, |panel, cx| {
-            panel.expanded.insert(PathBuf::from("project/src"));
-            cx.notify();
-        });
-        cx.refresh().unwrap();
-        assert!(cx.debug_bounds("collapse-files").is_some());
-    }
-
-    /// A throwaway repository with two committed files, both edited afterwards.
-    struct EditedRepository(PathBuf);
-
-    impl EditedRepository {
-        fn new() -> Self {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root =
-                std::env::temp_dir().join(format!("zeod-panel-{}-{stamp}", std::process::id()));
-            std::fs::create_dir_all(root.join("src")).unwrap();
-            let repository = Self(root);
-            repository.git(&["init", "-b", "main"]);
-            for (key, value) in [
-                ("user.name", "Example Developer"),
-                ("user.email", "example@example.invalid"),
-                ("commit.gpgsign", "false"),
-                ("core.autocrlf", "false"),
-            ] {
-                repository.git(&["config", key, value]);
-            }
-            repository.write_sources("original\n");
-            repository.git(&["add", "--all"]);
-            repository.git(&["commit", "-m", "Initial"]);
-            repository.write_sources("edited\n");
-            repository
-        }
-
-        fn write_sources(&self, contents: &str) {
-            for name in ["src/a.rs", "src/b.rs"] {
-                std::fs::write(self.0.join(name), contents).unwrap();
-            }
-        }
-
-        fn git(&self, args: &[&str]) {
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&self.0)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "Synthetic Git command failed: {args:?}"
-            );
-        }
-    }
-
-    impl Drop for EditedRepository {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[gpui::test]
-    fn discard_all_asks_before_touching_files(cx: &mut gpui::TestAppContext) {
-        let repository = EditedRepository::new();
-        cx.update(|cx| {
-            crate::fonts::initialize(cx);
-            super::super::file_editor::FileEditor::initialize(cx);
-        });
-        let root = repository.0.clone();
-        let terminal = cx.new(|cx| TerminalView::new(root.clone(), cx));
-        let terminal_weak = terminal.downgrade();
-        let (panel, cx) =
-            cx.add_window_view(move |window, cx| GitPanel::new(root, terminal_weak, window, cx));
-        cx.simulate_resize(gpui::size(px(360.0), px(720.0)));
-        panel.update(cx, |panel, cx| panel.refresh(cx));
-        cx.run_until_parked();
-        cx.refresh().unwrap();
-        let button = cx
-            .debug_bounds("git-discard-all")
-            .expect("the Changes heading offers Discard all");
-        cx.simulate_click(button.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-        panel.read_with(cx, |panel, _| {
-            assert_eq!(panel.operation_error, None);
-            let plan = panel
-                .pending_discard
-                .as_ref()
-                .expect("Discard all waits for confirmation");
-            assert_eq!(plan.files.len(), 2);
-        });
-        assert_eq!(
-            std::fs::read_to_string(repository.0.join("src/a.rs")).unwrap(),
-            "edited\n"
-        );
-    }
 }

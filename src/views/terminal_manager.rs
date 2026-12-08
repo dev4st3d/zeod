@@ -15,7 +15,8 @@ use gpui::{
 
 use super::checklist::ChecklistView;
 use super::controls::{
-    FocusVisible, hover_label, keyboard_in_use, menu_item, watch_keyboard, watch_pointer,
+    FocusVisible, action_button, check_mark, focus_bar, hover_label, keyboard_in_use, menu_item,
+    text_tooltip, watch_keyboard, watch_pointer,
 };
 use super::project_panels::{FilesPanel, GitPanel, ProjectPanelEvent};
 use super::settings::{SettingsEvent, SettingsPanel};
@@ -102,6 +103,14 @@ struct PreferenceSaves {
     saving: bool,
 }
 
+impl PreferenceSaves {
+    fn any_dirty(&self) -> bool {
+        self.font_revision != self.font_saved
+            || self.shell_revision != self.shell_saved
+            || self.keymap_revision != self.keymap_saved
+    }
+}
+
 struct ProjectTerminals {
     terminal: Entity<TerminalView>,
     _subscription: Subscription,
@@ -130,6 +139,7 @@ pub(crate) struct TerminalManager {
     picker_pending: bool,
     prompt_pending: bool,
     saving: bool,
+    _save_debounce: Option<Task<()>>,
     revision: u64,
     saved_revision: u64,
     close_after_save: bool,
@@ -139,6 +149,8 @@ pub(crate) struct TerminalManager {
     selector_bounds: Option<Bounds<Pixels>>,
     selector_scroll: ScrollHandle,
     selector_selected: usize,
+    project_tabs_scroll: ScrollHandle,
+    project_list_scroll: ScrollHandle,
     appearance_revision: u64,
     appearance_saving: bool,
     settings: Option<Entity<SettingsPanel>>,
@@ -197,7 +209,7 @@ impl TerminalManager {
                             }
                             Err(error) => {
                                 eprintln!("Appearance preference could not be read: {error}");
-                                view.notice = Some(APPEARANCE_LOAD_ERROR.into());
+                                view.add_notice(APPEARANCE_LOAD_ERROR);
                             }
                         }
                     }
@@ -229,13 +241,20 @@ impl TerminalManager {
                             }
                         }
                     }
-                    if let Some(dir) = requested_project {
+                    let mutated = if let Some(dir) = requested_project {
                         workspace.insert_project(dir);
-                    }
+                        true
+                    } else {
+                        false
+                    };
                     view.restore_warning = warning;
                     view.workspace = Some(workspace);
                     view.restore_terminals(window, cx);
-                    view.start_save(window, cx);
+                    if mutated {
+                        view.start_save(window, cx);
+                    } else {
+                        view.saved_revision = view.revision;
+                    }
                     cx.notify();
                 });
             });
@@ -261,6 +280,7 @@ impl TerminalManager {
             picker_pending: false,
             prompt_pending: false,
             saving: false,
+            _save_debounce: None,
             revision: 1,
             saved_revision: 0,
             close_after_save: false,
@@ -270,6 +290,8 @@ impl TerminalManager {
             selector_bounds: None,
             selector_scroll: ScrollHandle::new(),
             selector_selected: 0,
+            project_tabs_scroll: ScrollHandle::new(),
+            project_list_scroll: ScrollHandle::new(),
             appearance_revision: 0,
             appearance_saving: false,
             settings: None,
@@ -519,6 +541,7 @@ impl TerminalManager {
                 .update(cx, |pane, cx| pane.apply_appearance(cx));
             project.files.update(cx, |_, cx| cx.notify());
             project.git.update(cx, |_, cx| cx.notify());
+            project.checklist.update(cx, |_, cx| cx.notify());
         }
         self.appearance_revision = self.appearance_revision.wrapping_add(1);
         self.save_appearance(window, cx);
@@ -547,21 +570,16 @@ impl TerminalManager {
                     view.appearance_saving = false;
                     if let Err(error) = result {
                         eprintln!("Appearance preference could not be saved: {error}");
-                        view.notice = Some(APPEARANCE_SAVE_ERROR.into());
+                        view.add_notice(APPEARANCE_SAVE_ERROR);
                         view.close_after_save = false;
-                    } else if matches!(
-                        view.notice.as_deref(),
-                        Some(APPEARANCE_SAVE_ERROR | APPEARANCE_LOAD_ERROR)
-                    ) {
-                        view.notice = None;
+                    } else {
+                        view.remove_notice(APPEARANCE_SAVE_ERROR);
+                        view.remove_notice(APPEARANCE_LOAD_ERROR);
                     }
                     // Serialize writes so a slow previous choice cannot overwrite the latest one.
                     if view.appearance_revision != revision {
                         view.save_appearance(window, cx);
-                    } else if view.close_after_save
-                        && !view.saving
-                        && view.revision == view.saved_revision
-                    {
+                    } else if view.close_after_save {
                         view.complete_window_close(window, cx);
                     }
                     cx.notify();
@@ -586,9 +604,15 @@ impl TerminalManager {
         let Some(existing) = &mut self.notice else {
             return;
         };
-        *existing = existing.replace(message, "").trim().to_owned();
-        if existing.is_empty() {
+        let cleaned = existing
+            .replace(message, "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() {
             self.notice = None;
+        } else {
+            *existing = cleaned;
         }
     }
 
@@ -727,6 +751,9 @@ impl TerminalManager {
                     } else {
                         view.remove_notice(PREFERENCES_SAVE_ERROR);
                         view.save_preferences(window, cx);
+                        if view.close_after_save {
+                            view.complete_window_close(window, cx);
+                        }
                     }
                     cx.notify();
                 });
@@ -773,26 +800,31 @@ impl TerminalManager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut keymap = Keymap::global(cx).clone();
         match event {
             SettingsEvent::AppearanceChanged(appearance) => {
-                return self.choose_appearance(*appearance, window, cx);
+                self.choose_appearance(*appearance, window, cx);
             }
-            SettingsEvent::FontChanged(font) => return self.set_font(font.clone(), window, cx),
-            SettingsEvent::ShellChanged(shell) => {
-                return self.set_shell(shell.clone(), window, cx);
-            }
-            SettingsEvent::Closed => return self.close_settings(window, cx),
+            SettingsEvent::FontChanged(font) => self.set_font(font.clone(), window, cx),
+            SettingsEvent::ShellChanged(shell) => self.set_shell(shell.clone(), window, cx),
+            SettingsEvent::Closed => self.close_settings(window, cx),
             SettingsEvent::ShortcutChanged(shortcut, keystroke) => {
+                let mut keymap = Keymap::global(cx).clone();
                 // The dialog checked this chord already; a late conflict keeps the old binding.
-                if keymap.assign(*shortcut, keystroke).is_err() {
-                    return;
+                if keymap.assign(*shortcut, keystroke).is_ok() {
+                    self.set_keymap(keymap, window, cx);
                 }
             }
-            SettingsEvent::ShortcutReset(shortcut) => keymap.reset(*shortcut),
-            SettingsEvent::AllShortcutsReset => keymap.reset_all(),
+            SettingsEvent::ShortcutReset(shortcut) => {
+                let mut keymap = Keymap::global(cx).clone();
+                keymap.reset(*shortcut);
+                self.set_keymap(keymap, window, cx);
+            }
+            SettingsEvent::AllShortcutsReset => {
+                let mut keymap = Keymap::global(cx).clone();
+                keymap.reset_all();
+                self.set_keymap(keymap, window, cx);
+            }
         }
-        self.set_keymap(keymap, window, cx);
     }
 
     fn push_terminal(
@@ -904,13 +936,33 @@ impl TerminalManager {
             view.open_panel_item(&git_pane, event, window, cx);
         });
         let observed_files = files.clone();
+        let mut last_status_revision = 0u64;
+        let mut last_sync = None;
         let git_observation = cx.observe(&git, move |_, git, cx| {
-            if let Some(status) = git.read(cx).status().cloned() {
-                observed_files.update(cx, |files, cx| files.set_git_status(&status, cx));
+            let (status_revision, sync, status) = {
+                let git = git.read(cx);
+                let rev = git.status_revision();
+                let sync = git.sync_counts();
+                let status = (rev != last_status_revision).then(|| git.status().cloned());
+                (rev, sync, status)
+            };
+            if let Some(status) = status {
+                last_status_revision = status_revision;
+                last_sync = sync;
+                match status {
+                    Some(status) => {
+                        observed_files.update(cx, |files, cx| files.set_git_status(&status, cx));
+                    }
+                    None => {
+                        observed_files.update(cx, |files, cx| files.clear_git_status(cx));
+                    }
+                }
+                cx.notify();
+            } else if sync != last_sync {
+                last_sync = sync;
+                cx.notify();
             }
-            cx.notify();
         });
-        git.update(cx, |git, cx| git.activate(cx));
         let terminal_id = terminal.entity_id();
         let kind_task = cx
             .background_executor()
@@ -959,7 +1011,7 @@ impl TerminalManager {
         }
         self.activate_sidebar(cx);
         if let Some(project) = self.active_project() {
-            project.git.clone().update(cx, |git, cx| git.refresh(cx));
+            project.git.clone().update(cx, |git, cx| git.activate(cx));
         }
         if let Some(workspace) = &self.workspace {
             let name = project_name(&workspace.projects[workspace.active].path);
@@ -1046,11 +1098,20 @@ impl TerminalManager {
         let Some(workspace) = &mut self.workspace else {
             return;
         };
+        let previous = workspace.active;
         if !workspace.select_project(index) {
             return;
         }
         self.selector_open = false;
+        self.project_tabs_scroll.scroll_to_item(index);
+        self.project_list_scroll.scroll_to_item(index);
         self.focus_active(window, cx);
+        if previous != index
+            && let Some(project) = self.active_project()
+            && project.git.read(cx).status().is_some()
+        {
+            project.git.clone().update(cx, |git, cx| git.refresh(cx));
+        }
         self.persist(window, cx);
         cx.notify();
     }
@@ -1060,6 +1121,9 @@ impl TerminalManager {
             return;
         };
         let count = workspace.projects.len();
+        if count <= 1 {
+            return;
+        }
         let next = if reverse {
             (workspace.active + count - 1) % count
         } else {
@@ -1137,6 +1201,30 @@ impl TerminalManager {
         cx.notify();
     }
 
+    fn prompt_confirm(
+        &mut self,
+        title: &str,
+        detail: &str,
+        buttons: [&str; 2],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_result: impl FnOnce(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.prompt_pending = true;
+        let prompt = window.prompt(PromptLevel::Warning, title, Some(detail), &buttons, cx);
+        cx.spawn_in(window, async move |view, cx| {
+            let accepted = prompt.await == Ok(1);
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.prompt_pending = false;
+                    on_result(view, accepted, window, cx);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
     fn remove_project(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.interaction_locked() {
             return;
@@ -1154,47 +1242,61 @@ impl TerminalManager {
             self.confirm_dirty_close(PendingClose::Project(path), window, cx);
             return;
         }
-        self.prompt_pending = true;
         let title = format!("Remove {}?", project_name(&path));
         let count = self.projects[index].terminal.read(cx).terminal_count();
         let detail = format!(
-            "Its {count} terminal{} will close and its saved checklist will be removed. Files on disk stay in place.",
+            "Its {count} terminal{} will close and its saved reminders will be removed. Files on disk stay in place.",
             if count == 1 { "" } else { "s" }
         );
-        let prompt = window.prompt(
-            PromptLevel::Warning,
+        self.prompt_confirm(
             &title,
-            Some(&detail),
-            &["Keep project", "Remove project"],
+            &detail,
+            ["Keep project", "Remove project"],
+            window,
             cx,
+            move |view, accepted, window, cx| {
+                if accepted
+                    && let Some(workspace) = &mut view.workspace
+                    && let Some(index) = workspace
+                        .projects
+                        .iter()
+                        .position(|project| project.path == path)
+                    && workspace.remove_project(index)
+                {
+                    view.projects.remove(index);
+                    view.focus_active(window, cx);
+                    view.persist(window, cx);
+                }
+            },
         );
-        cx.spawn_in(window, async move |view, cx| {
-            let accepted = prompt.await == Ok(1);
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.prompt_pending = false;
-                    if accepted
-                        && let Some(workspace) = &mut view.workspace
-                        && let Some(index) = workspace
-                            .projects
-                            .iter()
-                            .position(|project| project.path == path)
-                        && workspace.remove_project(index)
-                    {
-                        view.projects.remove(index);
-                        view.focus_active(window, cx);
-                        view.persist(window, cx);
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
     }
 
     fn persist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.revision += 1;
-        self.start_save(window, cx);
+        if self.restore_warning.is_some() {
+            return;
+        }
+        if self.close_after_save {
+            self._save_debounce = None;
+            self.start_save(window, cx);
+            return;
+        }
+        if self.saving {
+            return;
+        }
+        let target_revision = self.revision;
+        self._save_debounce = Some(cx.spawn_in(window, async move |view, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(200))
+                .await;
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    if view.revision == target_revision && view.saved_revision != target_revision {
+                        view.start_save(window, cx);
+                    }
+                });
+            });
+        }));
     }
 
     fn start_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1204,6 +1306,7 @@ impl TerminalManager {
         let Some(workspace) = self.workspace.clone() else {
             return;
         };
+        self._save_debounce = None;
         self.saving = true;
         self.save_failed = false;
         let revision = self.revision;
@@ -1218,7 +1321,7 @@ impl TerminalManager {
             if let Some(state) = window_state_to_save {
                 let _ = window_state::save(&window_path, state);
             }
-            workspace.save(&path)
+            workspace.save_owned(&path)
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = save.await;
@@ -1273,22 +1376,18 @@ impl TerminalManager {
             return false;
         }
         if self.restore_warning.is_some() || self.save_failed {
-            self.prompt_pending = true;
-            let prompt = window.prompt(PromptLevel::Warning, "Close without saving this layout?",
-                Some("Running shells and commands will stop. The previous saved layout will be kept."), &["Cancel", "Close without saving"], cx);
-            cx.spawn_in(window, async move |view, cx| {
-                let accepted = prompt.await == Ok(1);
-                let _ = cx.update(|window, cx| {
-                    let _ = view.update(cx, |view, cx| {
-                        view.prompt_pending = false;
-                        if accepted {
-                            window.remove_window();
-                        }
-                        cx.notify();
-                    });
-                });
-            })
-            .detach();
+            self.prompt_confirm(
+                "Close without saving this layout?",
+                "Running shells and commands will stop. The previous saved layout will be kept.",
+                ["Cancel", "Close without saving"],
+                window,
+                cx,
+                |_, accepted, window, _| {
+                    if accepted {
+                        window.remove_window();
+                    }
+                },
+            );
             return false;
         }
         let running = self
@@ -1300,23 +1399,19 @@ impl TerminalManager {
             self.persist(window, cx);
             return false;
         }
-        self.prompt_pending = true;
-        let prompt = window.prompt(PromptLevel::Warning, "Close all terminals?",
-            Some("Running shells and commands will stop. Your project folders and terminal layout will be saved."), &["Cancel", "Close terminals"], cx);
-        cx.spawn_in(window, async move |view, cx| {
-            let accepted = prompt.await == Ok(1);
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.prompt_pending = false;
-                    if accepted {
-                        view.close_after_save = true;
-                        view.persist(window, cx);
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+        self.prompt_confirm(
+            "Close all terminals?",
+            "Running shells and commands will stop. Your project folders and terminal layout will be saved.",
+            ["Cancel", "Close terminals"],
+            window,
+            cx,
+            |view, accepted, window, cx| {
+                if accepted {
+                    view.close_after_save = true;
+                    view.persist(window, cx);
+                }
+            },
+        );
         false
     }
 
@@ -1324,23 +1419,19 @@ impl TerminalManager {
         if self.prompt_pending || self.picker_pending || self.restore_warning.is_none() {
             return;
         }
-        self.prompt_pending = true;
-        let prompt = window.prompt(PromptLevel::Warning, "Replace the saved layout?",
-            Some("The saved layout could not be restored. Replace it with the projects and terminal tabs currently open?"), &["Cancel", "Replace saved layout"], cx);
-        cx.spawn_in(window, async move |view, cx| {
-            let accepted = prompt.await == Ok(1);
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.prompt_pending = false;
-                    if accepted {
-                        view.restore_warning = None;
-                        view.persist(window, cx);
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+        self.prompt_confirm(
+            "Replace the saved layout?",
+            "The saved layout could not be restored. Replace it with the projects and terminal tabs currently open?",
+            ["Cancel", "Replace saved layout"],
+            window,
+            cx,
+            |view, accepted, window, cx| {
+                if accepted {
+                    view.restore_warning = None;
+                    view.persist(window, cx);
+                }
+            },
+        );
     }
 
     fn toggle_checklist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1353,7 +1444,7 @@ impl TerminalManager {
         workspace.inspector_visible = !workspace.inspector_visible;
         if workspace.inspector_visible {
             if f32::from(window.viewport_size().width) < 720.0 {
-                self.notice = Some("Widen the window to show the checklist.".into());
+                self.notice = Some("Widen the window to show reminders.".into());
             } else if let Some(project) = self.active_project() {
                 project
                     .checklist
@@ -1477,11 +1568,10 @@ impl TerminalManager {
                 .iter()
                 .find(|project| project.terminal.entity_id() == pane.entity_id())
             {
-                project.git.update(cx, |git, cx| git.refresh(cx));
-                if matches!(
-                    event,
-                    ProjectPanelEvent::BranchChanged | ProjectPanelEvent::WorktreeChanged
-                ) {
+                if matches!(event, ProjectPanelEvent::FilesChanged) {
+                    project.git.update(cx, |git, cx| git.refresh(cx));
+                } else {
+                    // GitPanel already refreshes itself on branch/worktree mutations.
                     project.files.update(cx, |files, cx| files.refresh(cx));
                     pane.update(cx, |pane, cx| pane.reload_clean_files(window, cx));
                 }
@@ -1574,7 +1664,9 @@ impl TerminalManager {
             project.sidebar_tab = tab;
         }
         self.focus_sidebar(window, cx);
-        if let Some(project) = self.active_project() {
+        if tab == SidebarTab::Git
+            && let Some(project) = self.active_project()
+        {
             project.git.clone().update(cx, |git, cx| git.refresh(cx));
         }
         cx.notify();
@@ -1600,21 +1692,15 @@ impl TerminalManager {
     }
 
     fn project_strip(&self, available: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let entries = self
-            .workspace
-            .as_ref()
-            .map(|workspace| (workspace.projects.clone(), workspace.active));
-        let count = entries.as_ref().map_or(0, |(projects, _)| projects.len());
-        let can_remove = available && !self.picker_pending && count > 1;
-        let tabs = entries
-            .into_iter()
-            .flat_map(|(projects, active)| {
-                projects
-                    .into_iter()
-                    .enumerate()
-                    .map(move |(index, project)| (index, project, index == active))
-            })
-            .map(|(index, project, active)| {
+        let (projects, active_index) = self.workspace.as_ref().map_or((&[][..], 0), |workspace| {
+            (workspace.projects.as_slice(), workspace.active)
+        });
+        let can_remove = available && !self.picker_pending && projects.len() > 1;
+        let tabs = projects
+            .iter()
+            .enumerate()
+            .map(|(index, project)| {
+                let active = index == active_index;
                 let name = project_name(&project.path);
                 let (branch, changes, (exited, failed), attention) =
                     self.project_signals(index, cx);
@@ -1696,20 +1782,13 @@ impl TerminalManager {
                             tab.child(div().min_w_0().truncate().child(name))
                         }
                     })
-                    .when_some(changes, |tab, changes| {
-                        tab.child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(theme::mono())
-                                .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                                .text_color(if active { theme::focus() } else { theme::ash() })
-                                .child(changes.to_string()),
-                        )
-                    })
-                    .when(attention > 0, |tab| tab.child(attention_mark()))
-                    .when(failed > 0 || exited > 0, |tab| {
-                        tab.child(stopped_shell_mark(failed > 0))
-                    });
+                    .children(project_signal_badges(
+                        changes,
+                        if active { theme::focus() } else { theme::ash() },
+                        attention,
+                        exited,
+                        failed,
+                    ));
                 div()
                     .id(("project-tab-wrap", index))
                     .h_full()
@@ -1734,6 +1813,7 @@ impl TerminalManager {
             .child(
                 div()
                     .id("project-tabs")
+                    .track_scroll(&self.project_tabs_scroll)
                     .flex_initial()
                     .min_w_0()
                     .h_full()
@@ -1932,7 +2012,7 @@ impl TerminalManager {
             )
     }
 
-    fn update_footer(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn update_footer(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let status = match &self.update_state {
             UpdateState::Unavailable => {
                 format!("Zeod {} · dev build", app_update::CURRENT_VERSION)
@@ -1947,127 +2027,123 @@ impl TerminalManager {
         };
         let owner = cx.weak_entity();
         let state = self.update_state.clone();
-        Some(
-            div()
-                .id("app-update-status")
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .child({
-                    let actionable = matches!(
-                        self.update_state,
-                        UpdateState::Available(_)
-                            | UpdateState::Prepared(_)
-                            | UpdateState::Error(_)
-                    );
-                    let tooltip = match &self.update_state {
-                        UpdateState::Current => "Zeod is up to date".to_owned(),
-                        UpdateState::Available(_) => "Download, then restart to update".to_owned(),
-                        UpdateState::Prepared(_) => "Restart to finish updating".to_owned(),
-                        UpdateState::Error(_) => "Check for updates again".to_owned(),
-                        _ => status.clone(),
-                    };
+        div()
+            .id("app-update-status")
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .child({
+                let actionable = matches!(
+                    self.update_state,
+                    UpdateState::Available(_) | UpdateState::Prepared(_) | UpdateState::Error(_)
+                );
+                let tooltip = match &self.update_state {
+                    UpdateState::Current => "Zeod is up to date".to_owned(),
+                    UpdateState::Available(_) => "Download, then restart to update".to_owned(),
+                    UpdateState::Prepared(_) => "Restart to finish updating".to_owned(),
+                    UpdateState::Error(detail) => {
+                        format!("{detail}\nClick to check for updates again")
+                    }
+                    _ => status.clone(),
+                };
+                if actionable {
                     status_segment("update-message")
                         .min_w_0()
-                        .when(actionable, |segment| {
-                            segment
-                                .text_color(if matches!(self.update_state, UpdateState::Error(_)) {
-                                    theme::error()
-                                } else {
-                                    theme::focus()
-                                })
-                                .on_click(cx.listener(
-                                    |view, _, window, cx| match view.update_state {
-                                        UpdateState::Available(_) => {
-                                            view.prepare_and_restart(window, cx)
-                                        }
-                                        UpdateState::Prepared(_) => {
-                                            view.request_update_restart(window, cx)
-                                        }
-                                        UpdateState::Error(_) => view.check_for_updates(window, cx),
-                                        _ => {}
-                                    },
-                                ))
+                        .text_color(if matches!(self.update_state, UpdateState::Error(_)) {
+                            theme::error()
+                        } else {
+                            theme::focus()
                         })
                         .tooltip(text_tooltip(tooltip))
-                        .map(|segment| {
-                            // An actionable message keeps its own color on hover.
-                            if actionable {
-                                segment.child(div().min_w_0().truncate().child(status))
-                            } else {
-                                segment.child(hover_label("update-message", status).truncate())
-                            }
-                        })
-                })
-                .child(
+                        .on_click(cx.listener(|view, _, window, cx| match view.update_state {
+                            UpdateState::Available(_) => view.prepare_and_restart(window, cx),
+                            UpdateState::Prepared(_) => view.request_update_restart(window, cx),
+                            UpdateState::Error(_) => view.check_for_updates(window, cx),
+                            _ => {}
+                        }))
+                        .child(div().min_w_0().truncate().child(status))
+                        .into_any_element()
+                } else {
                     div()
-                        .id("status-menu-tip")
-                        .tooltip(text_tooltip("Version and updates"))
-                        .child(
-                            Button::new("status-menu")
-                                .ghost()
-                                .size(px(24.0))
-                                .p_0()
-                                .child(overflow_icon())
-                                .dropdown_menu(move |menu, _, _| {
-                                    let owner = owner.clone();
-                                    let settings_owner = owner.clone();
-                                    let menu = menu.item(
-                                        menu_item(
-                                            format!("Zeod {}", app_update::CURRENT_VERSION),
-                                            None,
-                                        )
-                                        .disabled(true),
-                                    );
-                                    let menu = menu.item(menu_item("Settings…", None).on_click(
-                                        move |_, window, cx| {
-                                            let owner = settings_owner.clone();
-                                            window.defer(cx, move |window, cx| {
-                                                let _ = owner.update(cx, |view, cx| {
-                                                    view.open_settings(window, cx)
-                                                });
+                        .id("update-message")
+                        .h(px(22.0))
+                        .px(px(6.0))
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .tooltip(text_tooltip(tooltip))
+                        .child(div().min_w_0().truncate().child(status))
+                        .into_any_element()
+                }
+            })
+            .child(
+                div()
+                    .id("status-menu-tip")
+                    .tooltip(text_tooltip("Version and updates"))
+                    .child(
+                        Button::new("status-menu")
+                            .ghost()
+                            .size(px(24.0))
+                            .p_0()
+                            .child(overflow_icon())
+                            .dropdown_menu(move |menu, _, _| {
+                                let owner = owner.clone();
+                                let settings_owner = owner.clone();
+                                let menu = menu.item(
+                                    menu_item(
+                                        format!("Zeod {}", app_update::CURRENT_VERSION),
+                                        None,
+                                    )
+                                    .disabled(true),
+                                );
+                                let menu = menu.item(menu_item("Settings…", None).on_click(
+                                    move |_, window, cx| {
+                                        let owner = settings_owner.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            let _ = owner.update(cx, |view, cx| {
+                                                view.open_settings(window, cx)
                                             });
-                                        },
-                                    ));
-                                    let (label, enabled) = match state {
-                                        UpdateState::Available(_) => ("Update and restart", true),
-                                        UpdateState::Prepared(_) => ("Restart to update", true),
-                                        UpdateState::Current | UpdateState::Error(_) => {
-                                            ("Check for updates", true)
-                                        }
-                                        UpdateState::Unavailable => {
-                                            ("Updates are available in installed builds", false)
-                                        }
-                                        _ => ("Update in progress…", false),
-                                    };
-                                    menu.item(menu_item(label, None).disabled(!enabled).on_click(
-                                        move |_, window, cx| {
-                                            let owner = owner.clone();
-                                            window.defer(cx, move |window, cx| {
-                                                let _ = owner.update(cx, |view, cx| {
-                                                    match view.update_state {
-                                                        UpdateState::Available(_) => {
-                                                            view.prepare_and_restart(window, cx)
-                                                        }
-                                                        UpdateState::Prepared(_) => {
-                                                            view.request_update_restart(window, cx)
-                                                        }
-                                                        UpdateState::Current
-                                                        | UpdateState::Error(_) => {
-                                                            view.check_for_updates(window, cx)
-                                                        }
-                                                        _ => {}
+                                        });
+                                    },
+                                ));
+                                let (label, enabled) = match state {
+                                    UpdateState::Available(_) => ("Update and restart", true),
+                                    UpdateState::Prepared(_) => ("Restart to update", true),
+                                    UpdateState::Current | UpdateState::Error(_) => {
+                                        ("Check for updates", true)
+                                    }
+                                    UpdateState::Unavailable => {
+                                        ("Updates are available in installed builds", false)
+                                    }
+                                    _ => ("Update in progress…", false),
+                                };
+                                menu.item(menu_item(label, None).disabled(!enabled).on_click(
+                                    move |_, window, cx| {
+                                        let owner = owner.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            let _ = owner.update(cx, |view, cx| {
+                                                match view.update_state {
+                                                    UpdateState::Available(_) => {
+                                                        view.prepare_and_restart(window, cx)
                                                     }
-                                                });
+                                                    UpdateState::Prepared(_) => {
+                                                        view.request_update_restart(window, cx)
+                                                    }
+                                                    UpdateState::Current
+                                                    | UpdateState::Error(_) => {
+                                                        view.check_for_updates(window, cx)
+                                                    }
+                                                    _ => {}
+                                                }
                                             });
-                                        },
-                                    ))
-                                }),
-                        ),
-                )
-                .into_any_element(),
-        )
+                                        });
+                                    },
+                                ))
+                            }),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2189,12 +2265,77 @@ impl TerminalManager {
     }
 
     fn project_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let entries = self
-            .workspace
-            .as_ref()
-            .map(|workspace| workspace.projects.clone())
-            .unwrap_or_default();
-        let add_selected = self.selector_selected == entries.len();
+        let (projects, active_index) = self.workspace.as_ref().map_or((&[][..], 0), |workspace| {
+            (workspace.projects.as_slice(), workspace.active)
+        });
+        let add_selected = self.selector_selected == projects.len();
+        let rows = projects
+            .iter()
+            .enumerate()
+            .map(|(index, project)| {
+                let active = active_index == index;
+                let (branch, changes, (exited, failed), attention) =
+                    self.project_signals(index, cx);
+                div()
+                    .id(("choose-project", index))
+                    .h(px(chrome::MENU_ROW_HEIGHT))
+                    .px(px(chrome::COMPACT_GAP))
+                    .flex()
+                    .items_center()
+                    .gap(px(chrome::COMPACT_GAP))
+                    .rounded(px(chrome::CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(if self.selector_selected == index {
+                        theme::focus()
+                    } else {
+                        gpui::rgba(0)
+                    })
+                    .cursor_pointer()
+                    .map(|row| {
+                        if self.selector_selected == index {
+                            row.bg(theme::selection())
+                        } else {
+                            row.hover(|style| style.bg(theme::panel_hover()))
+                        }
+                    })
+                    .tooltip(text_tooltip(project.path.to_string_lossy().into_owned()))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.select_project(index, window, cx)
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(project_name(&project.path)),
+                    )
+                    .when_some(branch, |row, branch| {
+                        row.child(
+                            div()
+                                .max_w(px(84.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .font_family(theme::mono())
+                                .text_size(px(chrome::DETAIL_TEXT_SIZE))
+                                .text_color(theme::ash())
+                                .child(branch),
+                        )
+                    })
+                    .children(project_signal_badges(
+                        changes,
+                        theme::focus(),
+                        attention,
+                        exited,
+                        failed,
+                    ))
+                    .child(
+                        div()
+                            .w(px(chrome::ICON_SIZE))
+                            .flex_shrink_0()
+                            .when(active, |mark| mark.child(check_mark())),
+                    )
+            })
+            .collect::<Vec<_>>();
         div()
             .id("project-selector-menu")
             .track_focus(&self.selector_focus)
@@ -2257,79 +2398,7 @@ impl TerminalManager {
                     cx.notify();
                 }),
             )
-            .children(entries.into_iter().enumerate().map(|(index, project)| {
-                let active = self
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|workspace| workspace.active == index);
-                let (branch, changes, (exited, failed), attention) =
-                    self.project_signals(index, cx);
-                div()
-                    .id(("choose-project", index))
-                    .h(px(chrome::MENU_ROW_HEIGHT))
-                    .px(px(chrome::COMPACT_GAP))
-                    .flex()
-                    .items_center()
-                    .gap(px(chrome::COMPACT_GAP))
-                    .rounded(px(chrome::CONTROL_RADIUS))
-                    .border_1()
-                    .border_color(if self.selector_selected == index {
-                        theme::focus()
-                    } else {
-                        gpui::rgba(0)
-                    })
-                    .cursor_pointer()
-                    .map(|row| {
-                        if self.selector_selected == index {
-                            row.bg(theme::selection())
-                        } else {
-                            row.hover(|style| style.bg(theme::panel_hover()))
-                        }
-                    })
-                    .tooltip(text_tooltip(project.path.to_string_lossy().into_owned()))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.select_project(index, window, cx)
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(project_name(&project.path)),
-                    )
-                    .when_some(branch, |row, branch| {
-                        row.child(
-                            div()
-                                .max_w(px(84.0))
-                                .flex_shrink_0()
-                                .truncate()
-                                .font_family(theme::mono())
-                                .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                                .text_color(theme::ash())
-                                .child(branch),
-                        )
-                    })
-                    .when_some(changes, |row, changes| {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(theme::mono())
-                                .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                                .text_color(theme::focus())
-                                .child(changes.to_string()),
-                        )
-                    })
-                    .when(attention > 0, |row| row.child(attention_mark()))
-                    .when(failed > 0 || exited > 0, |row| {
-                        row.child(stopped_shell_mark(failed > 0))
-                    })
-                    .child(
-                        div()
-                            .w(px(chrome::ICON_SIZE))
-                            .flex_shrink_0()
-                            .when(active, |mark| mark.child(check_mark())),
-                    )
-            }))
+            .children(rows)
             .child(
                 div()
                     .mt(px(4.0))
@@ -2383,7 +2452,7 @@ impl TerminalManager {
         }
         self.prompt_pending = true;
         let detail = if matches!(intent, PendingClose::Project(_)) {
-            "Removing this project also removes its saved checklist and stops its terminals. Save changed files, discard their edits, or cancel."
+            "Removing this project also removes its saved reminders and stops its terminals. Save changed files, discard their edits, or cancel."
         } else {
             "Closing also stops the affected terminals. Save all changed files, discard their edits, or cancel."
         };
@@ -2460,7 +2529,7 @@ impl TerminalManager {
         if self.update_scheduling || self.saving || self.revision != self.saved_revision {
             return;
         }
-        if self.appearance_saving {
+        if self.appearance_saving || self.preferences.saving || self.preferences.any_dirty() {
             return;
         }
         if !self.discard_on_close
@@ -2561,29 +2630,20 @@ impl TerminalManager {
                     self.begin_update_persistence(window, cx);
                     return;
                 }
-                self.prompt_pending = true;
-                let prompt = window.prompt(
-                    PromptLevel::Warning,
+                self.prompt_confirm(
                     "Restart Zeod to install the update?",
-                    Some("Running shells and commands will stop after the latest workspace layout is saved."),
-                    &["Cancel", "Restart to update"],
+                    "Running shells and commands will stop after the latest workspace layout is saved.",
+                    ["Cancel", "Restart to update"],
+                    window,
                     cx,
+                    |view, accepted, window, cx| {
+                        if accepted {
+                            view.begin_update_persistence(window, cx);
+                        } else {
+                            view.discard_on_close = false;
+                        }
+                    },
                 );
-                cx.spawn_in(window, async move |view, cx| {
-                    let accepted = prompt.await == Ok(1);
-                    let _ = cx.update(|window, cx| {
-                        let _ = view.update(cx, |view, cx| {
-                            view.prompt_pending = false;
-                            if accepted {
-                                view.begin_update_persistence(window, cx);
-                            } else {
-                                view.discard_on_close = false;
-                            }
-                            cx.notify();
-                        });
-                    });
-                })
-                .detach();
             }
         }
     }
@@ -2676,18 +2736,7 @@ impl TerminalManager {
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.select_project(index, window, cx)
                     }))
-                    .when(selected, |row| {
-                        row.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top(px(8.0))
-                                .bottom(px(8.0))
-                                .w(px(2.0))
-                                .rounded(px(1.0))
-                                .bg(theme::focus()),
-                        )
-                    })
+                    .when(selected, |row| row.child(focus_bar()))
                     .child(
                         svg()
                             .path("icons/folder.svg")
@@ -2730,20 +2779,13 @@ impl TerminalManager {
                                     .child(detail),
                             ),
                     )
-                    .when_some(changes, |row, changes| {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(theme::mono())
-                                .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                                .text_color(theme::focus())
-                                .child(changes.to_string()),
-                        )
-                    })
-                    .when(attention > 0, |row| row.child(attention_mark()))
-                    .when(failed > 0 || exited > 0, |row| {
-                        row.child(stopped_shell_mark(failed > 0))
-                    })
+                    .children(project_signal_badges(
+                        changes,
+                        theme::focus(),
+                        attention,
+                        exited,
+                        failed,
+                    ))
                     .child({
                         let owner = cx.weak_entity();
                         let path = project.path.clone();
@@ -2827,6 +2869,7 @@ impl TerminalManager {
             .child(
                 div()
                     .id("project-list")
+                    .track_scroll(&self.project_list_scroll)
                     .flex_1()
                     .min_h_0()
                     .py(px(chrome::SMALL_GAP))
@@ -2856,7 +2899,7 @@ impl TerminalManager {
                     .flex_col()
                     .gap(px(8.0))
                     .child(
-                        button(
+                        action_button(
                             "add-project",
                             if self.picker_pending {
                                 "Opening…"
@@ -2986,6 +3029,34 @@ fn stopped_shell_mark(failed: bool) -> impl IntoElement {
         })
 }
 
+fn project_signal_badges(
+    changes: Option<usize>,
+    change_color: gpui::Rgba,
+    attention: usize,
+    exited: usize,
+    failed: usize,
+) -> Vec<gpui::AnyElement> {
+    let mut badges = Vec::with_capacity(3);
+    if let Some(changes) = changes {
+        badges.push(
+            div()
+                .flex_shrink_0()
+                .font_family(theme::mono())
+                .text_size(px(chrome::DETAIL_TEXT_SIZE))
+                .text_color(change_color)
+                .child(changes.to_string())
+                .into_any_element(),
+        );
+    }
+    if attention > 0 {
+        badges.push(attention_mark().into_any_element());
+    }
+    if failed > 0 || exited > 0 {
+        badges.push(stopped_shell_mark(failed > 0).into_any_element());
+    }
+    badges
+}
+
 fn picker_chevron(open: bool, enabled: bool) -> impl IntoElement {
     svg()
         .path(if open {
@@ -3025,44 +3096,6 @@ fn status_segment(id: &'static str) -> gpui::Stateful<gpui::Div> {
         .cursor_pointer()
         .hover(|style| style.bg(theme::panel_hover()))
         .focus_visible(|style| style.bg(theme::selection()).text_color(theme::bone()))
-}
-
-pub(super) fn button(
-    id: &'static str,
-    label: &'static str,
-    enabled: bool,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .h(px(chrome::CONTROL_HEIGHT))
-        .px(px(chrome::CONTROL_INSET))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(chrome::SMALL_GAP))
-        .rounded(px(chrome::CONTROL_RADIUS))
-        .border_1()
-        .border_color(theme::edge())
-        .font_family(chrome::CHROME_FONT)
-        .font_weight(FontWeight::MEDIUM)
-        .text_size(px(chrome::CONTROL_TEXT_SIZE))
-        .line_height(px(chrome::CONTROL_LINE_HEIGHT))
-        .whitespace_nowrap()
-        .text_color(if enabled {
-            theme::bone_dim()
-        } else {
-            theme::smoke()
-        })
-        .when(enabled, |button| {
-            button
-                .tab_index(0)
-                .cursor_pointer()
-                .hover(|style| style.bg(theme::panel_hover()))
-                .active(|style| style.bg(theme::panel_lift()))
-                .focus_visible(|style| style.border_color(theme::focus()).bg(theme::panel_lift()))
-        })
-        .child(label)
 }
 
 fn sidebar_toggle(enabled: bool, cx: &mut Context<TerminalManager>) -> impl IntoElement {
@@ -3154,74 +3187,11 @@ fn window_control(
         )
 }
 
-/// GPUI 0.2.2 hard-codes a 500 ms tooltip delay. The view stays empty for
-/// `TOOLTIP_EXTRA_DELAY` longer so labels appear only on a deliberate hover;
-/// leaving the target drops the view and cancels the reveal.
-struct WorkbenchTooltip {
-    label: SharedString,
-    visible: bool,
-    _reveal: gpui::Task<()>,
-}
-
-impl Render for WorkbenchTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        if !self.visible {
-            return div();
-        }
-        div()
-            .max_w(px(chrome::TOOLTIP_MAX_WIDTH))
-            .px(px(chrome::INSET))
-            .py(px(chrome::COMPACT_GAP))
-            .rounded(px(chrome::CONTROL_RADIUS))
-            .font_weight(FontWeight::NORMAL)
-            .bg(theme::panel_lift())
-            .border_1()
-            .border_color(theme::edge_hard())
-            .font_family(chrome::CHROME_FONT)
-            .text_size(px(chrome::CHROME_TEXT_SIZE))
-            .line_height(px(chrome::CHROME_LINE_HEIGHT))
-            .text_color(theme::bone())
-            .whitespace_normal()
-            .child(self.label.clone())
-    }
-}
-
-pub(super) fn text_tooltip(
-    label: impl Into<SharedString>,
-) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
-    let label = label.into();
-    move |_, cx| {
-        cx.new(|cx: &mut Context<WorkbenchTooltip>| WorkbenchTooltip {
-            label: label.clone(),
-            visible: false,
-            _reveal: cx.spawn(async move |tooltip, cx| {
-                cx.background_executor()
-                    .timer(chrome::TOOLTIP_EXTRA_DELAY)
-                    .await;
-                let _ = tooltip.update(cx, |tooltip: &mut WorkbenchTooltip, cx| {
-                    tooltip.visible = true;
-                    cx.notify();
-                });
-            }),
-        })
-        .into()
-    }
-}
-
 fn overflow_icon() -> impl IntoElement {
     svg()
         .path("icons/overflow.svg")
         .size(px(chrome::ICON_SIZE))
         .text_color(theme::ash())
-}
-
-/// Selected-option mark shared by every select menu.
-pub(super) fn check_mark() -> impl IntoElement {
-    svg()
-        .path("icons/check.svg")
-        .size(px(14.0))
-        .flex_shrink_0()
-        .text_color(theme::focus())
 }
 
 impl Render for TerminalManager {
@@ -3281,6 +3251,28 @@ impl Render for TerminalManager {
                 })
             })
             .or_else(|| self.notice.clone());
+        let status_changes = changed.filter(|count| *count > 0).map(|count| {
+            status_segment("status-changes")
+                .debug_selector(|| "status-changes".into())
+                .flex_shrink_0()
+                .tooltip(text_tooltip(match line_stats {
+                    Some(stats) => format!(
+                        "+{} additions · −{} deletions · Open Git",
+                        stats.additions, stats.deletions
+                    ),
+                    None => "Open Git".to_owned(),
+                }))
+                .on_click(cx.listener(|view, _, window, cx| view.open_git_sidebar(window, cx)))
+                .child(hover_label(
+                    "status-changes",
+                    format!("{count} change{}", if count == 1 { "" } else { "s" }),
+                ))
+        });
+        let (sidebar_changes, main_changes) = if sidebar_visible {
+            (status_changes, None)
+        } else {
+            (None, status_changes)
+        };
         let update_footer = self.update_footer(cx);
         // Saved is the normal state, so only transitional or failed states are shown.
         let save_status = if self.workspace.is_none() {
@@ -3310,18 +3302,26 @@ impl Render for TerminalManager {
             .text_size(px(chrome::CHROME_TEXT_SIZE))
             .line_height(px(chrome::CHROME_LINE_HEIGHT))
             .child(watch_pointer())
-            .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
-                if view.resizing_sidebar {
-                    if let Some(workspace) = &mut view.workspace {
-                        workspace.sidebar_width = Some(
-                            f32::from(event.position.x)
-                                .clamp(chrome::SIDEBAR_MIN, chrome::SIDEBAR_MAX)
-                                as u16,
-                        );
+            .on_mouse_move(
+                cx.listener(|view, event: &gpui::MouseMoveEvent, window, cx| {
+                    if view.resizing_sidebar {
+                        if event.pressed_button != Some(gpui::MouseButton::Left) {
+                            view.resizing_sidebar = false;
+                            view.persist(window, cx);
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(workspace) = &mut view.workspace {
+                            workspace.sidebar_width = Some(
+                                f32::from(event.position.x)
+                                    .clamp(chrome::SIDEBAR_MIN, chrome::SIDEBAR_MAX)
+                                    as u16,
+                            );
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
-                }
-            }))
+                }),
+            )
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|view, _, window, cx| {
@@ -3339,6 +3339,7 @@ impl Render for TerminalManager {
                 }
                 if event.keystroke.key == "escape" && view.selector_open {
                     view.selector_open = false;
+                    window.focus(&view.selector_trigger_focus);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -3559,7 +3560,7 @@ impl Render for TerminalManager {
                         )
                         .when(self.restore_warning.is_some(), |banner| {
                             banner.child(
-                                button(
+                                action_button(
                                     "replace-layout",
                                     "Replace saved layout",
                                     available && !self.picker_pending,
@@ -3578,24 +3579,33 @@ impl Render for TerminalManager {
                             self.save_failed && self.restore_warning.is_none(),
                             |banner| {
                                 banner.child(
-                                    button("retry-save", "Retry save", available && !self.saving)
-                                        .when(available && !self.saving, |button| {
+                                    action_button(
+                                        "retry-save",
+                                        "Retry save",
+                                        available && !self.saving,
+                                    )
+                                    .when(
+                                        available && !self.saving,
+                                        |button| {
                                             button.on_click(cx.listener(|view, _, window, cx| {
                                                 view.persist(window, cx)
                                             }))
-                                        }),
+                                        },
+                                    ),
                                 )
                             },
                         )
                         .when(
                             self.restore_warning.is_none() && !self.save_failed,
                             |banner| {
-                                banner.child(button("dismiss-notice", "Dismiss", true).on_click(
-                                    cx.listener(|view, _, _, cx| {
-                                        view.notice = None;
-                                        cx.notify();
-                                    }),
-                                ))
+                                banner.child(
+                                    action_button("dismiss-notice", "Dismiss", true).on_click(
+                                        cx.listener(|view, _, _, cx| {
+                                            view.notice = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
                             },
                         ),
                 )
@@ -3669,33 +3679,7 @@ impl Render for TerminalManager {
                                     ),
                             )
                             .child(div().flex_1())
-                            .when_some(
-                                changed.filter(|count| sidebar_visible && *count > 0),
-                                |footer, count| {
-                                    footer.child(
-                                        status_segment("status-changes")
-                                            .debug_selector(|| "status-changes".into())
-                                            .flex_shrink_0()
-                                            .tooltip(text_tooltip(match line_stats {
-                                                Some(stats) => format!(
-                                                    "+{} additions · −{} deletions · Open Git",
-                                                    stats.additions, stats.deletions
-                                                ),
-                                                None => "Open Git".to_owned(),
-                                            }))
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.open_git_sidebar(window, cx)
-                                            }))
-                                            .child(hover_label(
-                                                "status-changes",
-                                                format!(
-                                                    "{count} change{}",
-                                                    if count == 1 { "" } else { "s" }
-                                                ),
-                                            )),
-                                    )
-                                },
-                            ),
+                            .when_some(sidebar_changes, |footer, badge| footer.child(badge)),
                     )
                     .child(
                         div()
@@ -3729,963 +3713,16 @@ impl Render for TerminalManager {
                                         ),
                                     )),
                             )
+                            .when_some(main_changes, |footer, badge| footer.child(badge))
                             .when_some(save_status, |footer, status| {
                                 footer.child(div().flex_shrink_0().child(status))
                             })
                             .child(div().flex_1())
-                            .when_some(update_footer, |footer, update| footer.child(update)),
+                            .child(update_footer),
                     ),
             )
             .when_some(self.settings.clone(), |root, settings| {
                 root.child(deferred(settings).with_priority(2))
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture(cx: &mut Context<TerminalManager>) -> TerminalManager {
-        super::super::file_editor::FileEditor::initialize(cx);
-        TerminalManager {
-            workspace: Some(TerminalWorkspace::new("synthetic-project-one".into())),
-            projects: Vec::new(),
-            storage_path: PathBuf::new(),
-            focus_handle: cx.focus_handle(),
-            sidebar_focus: cx.focus_handle(),
-            sidebar_width: chrome::SIDEBAR_WIDTH,
-            resizing_sidebar: false,
-            project_filter: None,
-            project_query: String::new(),
-            _project_filter_subscription: None,
-            notice: None,
-            restore_warning: None,
-            save_failed: false,
-            picker_pending: false,
-            prompt_pending: false,
-            saving: false,
-            revision: 1,
-            saved_revision: 0,
-            close_after_save: false,
-            selector_open: false,
-            selector_focus: cx.focus_handle(),
-            selector_trigger_focus: cx.focus_handle(),
-            selector_bounds: None,
-            selector_scroll: ScrollHandle::new(),
-            selector_selected: 0,
-            appearance_revision: 0,
-            appearance_saving: false,
-            settings: None,
-            _settings_subscription: None,
-            preferences: PreferenceSaves::default(),
-            discard_on_close: false,
-            pending_close: None,
-            update_state: UpdateState::Unavailable,
-            update_generation: 0,
-            update_restart_pending: false,
-            update_scheduling: false,
-            window_bounds: None,
-            _window_save_task: None,
-            _bounds_subscription: Subscription::new(|| {}),
-        }
-    }
-
-    #[gpui::test]
-    fn new_terminal_shortcuts_create_one_tab_each_and_respect_update_lock(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(super::super::file_editor::FileEditor::initialize);
-        let (root, cx) = cx.add_window_view(|window, cx| {
-            let manager = cx.new(|cx| {
-                let mut view = fixture(cx);
-                TerminalManager::bind_keys(cx);
-                view.saving = true;
-                view.push_terminal("synthetic-project-one".into(), 1, 0, window, cx);
-                window.focus(&view.focus_handle);
-                view
-            });
-            gpui_component::Root::new(manager, window, cx)
-        });
-        let manager = root.read_with(cx, |root, _| {
-            root.view()
-                .clone()
-                .downcast::<TerminalManager>()
-                .ok()
-                .unwrap()
-        });
-        let terminal = manager.read_with(cx, |view, _| view.active_terminal().unwrap());
-        cx.simulate_keystrokes("ctrl-`");
-        assert_eq!(
-            terminal.read_with(cx, |view, _| view.layout_snapshot()),
-            (2, 1)
-        );
-        // The new tab has focus: both shortcuts must also bubble from its PTY input handler.
-        cx.simulate_keystrokes("ctrl-`");
-        assert_eq!(
-            terminal.read_with(cx, |view, _| view.layout_snapshot()),
-            (3, 2)
-        );
-        cx.simulate_keystrokes("ctrl-shift-t");
-        assert_eq!(
-            terminal.read_with(cx, |view, _| view.layout_snapshot()),
-            (4, 3)
-        );
-        manager.update(cx, |view, cx| {
-            view.update_scheduling = true;
-            cx.notify();
-        });
-        cx.simulate_keystrokes("ctrl-`");
-        assert_eq!(
-            terminal.read_with(cx, |view, _| view.layout_snapshot()),
-            (4, 3)
-        );
-    }
-
-    #[gpui::test]
-    fn checklist_toggle_preserves_project_state_and_sidebar_preference(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let window = cx.add_window(|_, cx| fixture(cx));
-        window
-            .update(cx, |view, window, cx| {
-                view.saving = true;
-                let workspace = view.workspace.as_mut().unwrap();
-                workspace.projects[0].checklist.sections[0]
-                    .add("First project reminder".into(), None);
-                workspace.insert_project("synthetic-project-two".into());
-                workspace.projects[1].checklist.sections[0]
-                    .add("Second project reminder".into(), None);
-                view.push_terminal("synthetic-project-one".into(), 1, 0, window, cx);
-                view.push_terminal("synthetic-project-two".into(), 1, 0, window, cx);
-                view.toggle_checklist(window, cx);
-                assert!(view.workspace.as_ref().unwrap().inspector_visible);
-                let first = view.projects[0].checklist.clone();
-                let second = view.projects[1].checklist.clone();
-                assert_ne!(first.entity_id(), second.entity_id());
-                assert_eq!(
-                    first.read(cx).snapshot().sections[0].tasks[0].label,
-                    "First project reminder"
-                );
-                assert_eq!(
-                    second.read(cx).snapshot().sections[0].tasks[0].label,
-                    "Second project reminder"
-                );
-                view.toggle_checklist(window, cx);
-                assert!(!view.workspace.as_ref().unwrap().inspector_visible);
-                assert!(view.workspace.as_ref().unwrap().sidebar_visible);
-                assert_eq!(first.read(cx).snapshot().sections[0].tasks.len(), 1);
-                view.update_scheduling = true;
-                view.toggle_checklist(window, cx);
-                assert!(!view.workspace.as_ref().unwrap().inspector_visible);
-            })
-            .unwrap();
-    }
-
-    #[gpui::test]
-    fn checklist_renders_at_the_right_and_toggles_from_toolbar_and_keyboard(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(super::super::file_editor::FileEditor::initialize);
-        let (root, cx) = cx.add_window_view(|window, cx| {
-            let manager = cx.new(|cx| {
-                let mut view = fixture(cx);
-                // Match app startup: component initialization precedes app shortcuts.
-                TerminalManager::bind_keys(cx);
-                view.saving = true;
-                view.push_terminal("synthetic-project-one".into(), 1, 0, window, cx);
-                view
-            });
-            gpui_component::Root::new(manager, window, cx)
-        });
-        let manager = root.read_with(cx, |root, _| {
-            root.view()
-                .clone()
-                .downcast::<TerminalManager>()
-                .ok()
-                .unwrap()
-        });
-        cx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
-        assert!(cx.debug_bounds("project-checklist").is_none());
-        let toggle = cx.debug_bounds("toggle-checklist").unwrap();
-        cx.simulate_click(toggle.center(), gpui::Modifiers::none());
-        let inspector = cx.debug_bounds("project-checklist").unwrap();
-        assert_eq!(inspector.size.width, px(chrome::CHECKLIST_WIDTH));
-        assert!(inspector.left() >= px(1000.0));
-        cx.simulate_resize(gpui::size(px(800.0), px(600.0)));
-        let compact = cx.debug_bounds("project-checklist").unwrap();
-        assert_eq!(compact.size.width, px(320.0));
-        let terminal_width = cx.debug_bounds("terminal-content-slot").unwrap().size.width;
-        assert!(manager.read_with(cx, |v, _| v.workspace.as_ref().unwrap().sidebar_visible));
-        cx.simulate_keystrokes("ctrl-shift-l");
-        assert!(
-            !manager.read_with(cx, |v, _| v.workspace.as_ref().unwrap().inspector_visible),
-            "shortcut must change the saved preference"
-        );
-        // GPUI 0.2.2 retains removed selectors in debug_bounds. Measure the
-        // still-rendered terminal to verify that closing releases the space.
-        assert!(cx.debug_bounds("terminal-content-slot").unwrap().size.width > terminal_width);
-        cx.simulate_keystrokes("ctrl-shift-l");
-        assert_eq!(
-            cx.debug_bounds("terminal-content-slot").unwrap().size.width,
-            terminal_width
-        );
-        cx.simulate_resize(gpui::size(px(680.0), px(600.0)));
-        assert!(cx.debug_bounds("terminal-content-slot").unwrap().right() > px(675.0));
-        assert!(manager.read_with(cx, |v, _| v.workspace.as_ref().unwrap().inspector_visible));
-        cx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
-        assert_eq!(
-            cx.debug_bounds("project-checklist").unwrap().size.width,
-            px(chrome::CHECKLIST_WIDTH)
-        );
-    }
-
-    #[gpui::test]
-    fn titlebar_projects_and_selector_keep_geometry_across_themes_and_widths(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(|cx| {
-            crate::fonts::initialize(cx);
-            super::super::file_editor::FileEditor::initialize(cx);
-        });
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            let mut view = fixture(cx);
-            view.appearance_saving = true;
-            view.workspace.as_mut().unwrap().projects[0].path =
-                "a-project-with-a-name-that-must-truncate-in-the-titlebar".into();
-            view.push_terminal(
-                "a-project-with-a-name-that-must-truncate-in-the-titlebar".into(),
-                1,
-                0,
-                window,
-                cx,
-            );
-            view
-        });
-        let original = theme::appearance();
-        for width in [800.0, 960.0, 1280.0] {
-            cx.simulate_resize(gpui::size(px(width), px(540.0)));
-            for sidebar_visible in [true, false] {
-                view.update(cx, |view, cx| {
-                    view.workspace.as_mut().unwrap().sidebar_visible = sidebar_visible;
-                    cx.notify();
-                });
-                cx.refresh().unwrap();
-                cx.run_until_parked();
-                let tab = cx.debug_bounds("project-tab-0").unwrap();
-                let selector = cx.debug_bounds("project-selector").unwrap();
-                let checklist = cx.debug_bounds("toggle-checklist").unwrap();
-                let action = cx.debug_bounds("new-terminal").unwrap();
-                assert!(tab.size.width <= px(chrome::PROJECT_TAB_MAX_WIDTH + 0.5));
-                assert!(tab.right() <= selector.left());
-                assert!(selector.right() < checklist.left());
-                assert!(checklist.right() < px(width));
-                assert!(action.top() >= px(chrome::TITLEBAR_HEIGHT));
-                for appearance in theme::Appearance::ALL {
-                    cx.update(|window, cx| {
-                        view.update(cx, |view, cx| {
-                            view.choose_appearance(appearance, window, cx)
-                        });
-                    });
-                    cx.run_until_parked();
-                    assert_eq!(cx.debug_bounds("project-tab-0").unwrap(), tab);
-                    assert_eq!(cx.debug_bounds("project-selector").unwrap(), selector);
-                    assert_eq!(cx.debug_bounds("toggle-checklist").unwrap(), checklist);
-                    assert_eq!(cx.debug_bounds("new-terminal").unwrap(), action);
-                }
-            }
-        }
-        cx.update(|_, cx| {
-            theme::set_appearance(original);
-            super::super::file_editor::FileEditor::apply_appearance(cx);
-        });
-    }
-
-    #[gpui::test]
-    fn pressing_the_current_project_tab_keeps_its_size_and_returns_focus(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(super::super::file_editor::FileEditor::initialize);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let mut view = fixture(cx);
-            view.workspace.as_mut().unwrap().projects[0].path = "zeod".into();
-            view.push_terminal("zeod".into(), 1, 0, window, cx);
-            view
-        });
-        cx.simulate_resize(gpui::size(px(1000.0), px(600.0)));
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let resting = cx.debug_bounds("project-tab-0").unwrap();
-
-        // The press focuses the tab. Test text width follows font size, so a
-        // lost text style shows up as a wider tab.
-        cx.simulate_mouse_down(
-            resting.center(),
-            gpui::MouseButton::Left,
-            gpui::Modifiers::none(),
-        );
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        assert_eq!(cx.debug_bounds("project-tab-0").unwrap(), resting);
-        let pressed = cx.update(|window, cx| window.focused(cx));
-
-        cx.simulate_mouse_up(
-            resting.center(),
-            gpui::MouseButton::Left,
-            gpui::Modifiers::none(),
-        );
-        cx.run_until_parked();
-        assert!(cx.update(|window, cx| window.focused(cx)) != pressed);
-    }
-
-    #[gpui::test]
-    fn git_tab_keeps_the_shared_sidebar_width(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            crate::fonts::initialize(cx);
-            super::super::file_editor::FileEditor::initialize(cx);
-        });
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            let mut view = fixture(cx);
-            view.push_terminal("synthetic-project-one".into(), 1, 0, window, cx);
-            view
-        });
-        cx.simulate_resize(gpui::size(px(1280.0), px(720.0)));
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let files_width = view.read_with(cx, |view, _| view.sidebar_width);
-        view.update(cx, |view, cx| {
-            view.projects[0].sidebar_tab = SidebarTab::Git;
-            cx.notify();
-        });
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let git_width = view.read_with(cx, |view, _| view.sidebar_width);
-        assert_eq!(files_width, chrome::SIDEBAR_WIDTH);
-        assert_eq!(git_width, files_width);
-    }
-
-    #[gpui::test]
-    fn projects_and_files_share_filter_alignment_and_status_stays_quiet_when_clean(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(|cx| {
-            crate::fonts::initialize(cx);
-            super::super::file_editor::FileEditor::initialize(cx);
-        });
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            let mut view = fixture(cx);
-            view.project_filter =
-                Some(cx.new(|cx| InputState::new(window, cx).placeholder("Find project…")));
-            view.push_terminal("synthetic-project-one".into(), 1, 0, window, cx);
-            view
-        });
-        cx.simulate_resize(gpui::size(px(1280.0), px(720.0)));
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let files_filter = cx.debug_bounds("sidebar-filter").unwrap();
-        assert!(cx.debug_bounds("status-changes").is_none());
-        view.update(cx, |view, cx| {
-            view.projects[0].sidebar_tab = SidebarTab::Projects;
-            cx.notify();
-        });
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        assert_eq!(cx.debug_bounds("sidebar-filter").unwrap(), files_filter);
-        assert_eq!(
-            cx.debug_bounds("project-row-0").unwrap().size.height,
-            px(chrome::ROW_HEIGHT)
-        );
-    }
-
-    #[gpui::test]
-    fn selector_keyboard_navigation_dismissal_and_titlebar_project_switching(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(super::super::file_editor::FileEditor::initialize);
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            let mut view = fixture(cx);
-            view.saving = true;
-            view.workspace
-                .as_mut()
-                .unwrap()
-                .insert_project("synthetic-project-two".into());
-            view.push_terminal("synthetic-project-one".into(), 1, 0, window, cx);
-            view.push_terminal("synthetic-project-two".into(), 1, 0, window, cx);
-            view
-        });
-        cx.simulate_resize(gpui::size(px(1000.0), px(600.0)));
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        // Clicking the first project tab switches directly without opening the dropdown.
-        let first_tab = cx.debug_bounds("project-tab-0").unwrap();
-        cx.simulate_click(first_tab.center(), gpui::Modifiers::none());
-        assert_eq!(
-            view.read_with(cx, |view, _| view.workspace.as_ref().unwrap().active),
-            0
-        );
-        let selector = cx.debug_bounds("project-selector").unwrap();
-        cx.simulate_click(selector.center(), gpui::Modifiers::none());
-        assert!(view.read_with(cx, |view, _| view.selector_open));
-        let menu = cx.debug_bounds("project-selector-menu").unwrap();
-        assert!(menu.top() >= selector.bottom());
-        // Shift+Tab never moves the highlight; only Tab does.
-        cx.simulate_keystrokes("shift-tab");
-        assert_eq!(view.read_with(cx, |view, _| view.selector_selected), 0);
-        cx.simulate_keystrokes("tab");
-        assert_eq!(view.read_with(cx, |view, _| view.selector_selected), 1);
-        cx.simulate_keystrokes("escape");
-        cx.update(|window, cx| {
-            view.read_with(cx, |view, _| {
-                assert!(!view.selector_open);
-                assert!(view.selector_trigger_focus.is_focused(window));
-            });
-        });
-        // GPUI's keystroke helper sends only key-down; buttons activate on key-up.
-        cx.simulate_keystrokes("enter");
-        assert!(!view.read_with(cx, |view, _| view.selector_open));
-        cx.simulate_event(gpui::KeyUpEvent {
-            keystroke: gpui::Keystroke::parse("enter").unwrap(),
-        });
-        assert!(view.read_with(cx, |view, _| view.selector_open));
-        cx.simulate_click(gpui::point(px(400.0), px(450.0)), gpui::Modifiers::none());
-        assert!(!view.read_with(cx, |view, _| view.selector_open));
-    }
-
-    #[gpui::test]
-    fn repeated_appearance_choices_coalesce_while_a_preference_save_is_pending(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(super::super::file_editor::FileEditor::initialize);
-        let window = cx.add_window(|_, cx| fixture(cx));
-        window
-            .update(cx, |view, window, cx| {
-                let previous = theme::appearance();
-                view.appearance_saving = true;
-                view.choose_appearance(theme::Appearance::Graphite, window, cx);
-                view.choose_appearance(theme::Appearance::Black, window, cx);
-                assert_eq!(theme::appearance(), theme::Appearance::Black);
-                assert_eq!(view.appearance_revision, 2);
-                assert!(view.appearance_saving);
-                assert_eq!(view.workspace.as_ref().unwrap().projects.len(), 1);
-                theme::set_appearance(previous);
-                super::super::file_editor::FileEditor::apply_appearance(cx);
-            })
-            .unwrap();
-    }
-
-    #[gpui::test]
-    fn project_selection_retains_terminal_entities_and_live_layout(cx: &mut gpui::TestAppContext) {
-        let window = cx.add_window(|_, cx| fixture(cx));
-        window
-            .update(cx, |view, window, cx| {
-                view.workspace
-                    .as_mut()
-                    .unwrap()
-                    .insert_project("synthetic-project-two".into());
-                view.push_terminal("synthetic-project-one".into(), 3, 1, window, cx);
-                view.push_terminal("synthetic-project-two".into(), 2, 0, window, cx);
-                let first = view.projects[0].terminal.clone();
-                let second = view.projects[1].terminal.clone();
-                assert_eq!(
-                    view.active_terminal().unwrap().entity_id(),
-                    second.entity_id()
-                );
-                assert!(view.workspace.as_mut().unwrap().select_project(0));
-                assert_eq!(
-                    view.active_terminal().unwrap().entity_id(),
-                    first.entity_id()
-                );
-                assert_eq!(first.read(cx).layout_snapshot(), (3, 1));
-                assert!(view.workspace.as_mut().unwrap().select_project(1));
-                assert_eq!(
-                    view.active_terminal().unwrap().entity_id(),
-                    second.entity_id()
-                );
-                assert_eq!(second.read(cx).layout_snapshot(), (2, 0));
-                assert!(!first.read(cx).has_running_sessions(cx));
-                assert!(!second.read(cx).has_running_sessions(cx));
-            })
-            .unwrap();
-    }
-
-    #[gpui::test]
-    fn update_footer_keeps_routine_actions_in_the_status_menu(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| fixture(cx));
-        cx.simulate_resize(gpui::size(px(800.0), px(540.0)));
-        for state in [
-            UpdateState::Current,
-            UpdateState::Available("1.2.3".into()),
-            UpdateState::Prepared("1.2.3".into()),
-            UpdateState::Error("Try again.".into()),
-            UpdateState::Unavailable,
-        ] {
-            view.update(cx, |view, cx| {
-                view.update_state = state;
-                cx.notify();
-            });
-            cx.refresh().unwrap();
-            assert!(cx.debug_bounds("check-for-updates").is_none());
-            assert!(cx.debug_bounds("update-and-restart").is_none());
-            assert!(!view.read_with(cx, |view, _| view.update_scheduling));
-        }
-    }
-
-    #[gpui::test]
-    fn scheduling_failure_releases_close_state_and_keeps_prepared_retry(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let window = cx.add_window(|_, cx| fixture(cx));
-        window
-            .update(cx, |view, _, _| {
-                view.update_scheduling = true;
-                view.update_restart_pending = true;
-                view.close_after_save = true;
-                view.discard_on_close = true;
-                view.pending_close = Some(PendingClose::UpdateRestart);
-                view.release_update_schedule(
-                    UpdateState::Prepared("1.2.3".into()),
-                    Some("Scheduler did not start.".into()),
-                );
-                assert_eq!(view.update_state, UpdateState::Prepared("1.2.3".into()));
-                assert!(!view.update_scheduling);
-                assert!(!view.update_restart_pending);
-                assert!(!view.close_after_save);
-                assert!(!view.discard_on_close);
-                assert!(view.pending_close.is_none());
-                assert!(view.notice.is_some());
-            })
-            .unwrap();
-    }
-
-    #[gpui::test]
-    fn update_restart_close_panes_matches_window_scope(cx: &mut gpui::TestAppContext) {
-        let window = cx.add_window(|_, cx| fixture(cx));
-        window
-            .update(cx, |view, _, _cx| {
-                assert_eq!(
-                    view.close_panes(&PendingClose::UpdateRestart).len(),
-                    view.close_panes(&PendingClose::Window).len()
-                );
-            })
-            .unwrap();
-    }
-
-    #[gpui::test]
-    fn update_restart_requires_workspace_and_prepared_package(cx: &mut gpui::TestAppContext) {
-        let window = cx.add_window(|_, cx| fixture(cx));
-        window
-            .update(cx, |view, window, cx| {
-                view.workspace = None;
-                view.update_state = UpdateState::Prepared("1.2.3".into());
-                view.request_update_restart(window, cx);
-                assert!(!view.update_restart_pending);
-                assert!(!view.prompt_pending);
-            })
-            .unwrap();
-    }
-
-    #[gpui::test]
-    fn final_update_scheduling_blocks_native_close_and_workspace_mutation(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let window = cx.add_window(|_, cx| fixture(cx));
-        window
-            .update(cx, |view, window, cx| {
-                view.update_scheduling = true;
-                let before = view.workspace.as_ref().unwrap().sidebar_visible;
-                view.toggle_sidebar(window, cx);
-                assert_eq!(view.workspace.as_ref().unwrap().sidebar_visible, before);
-                assert!(!view.request_close(window, cx));
-            })
-            .unwrap();
-    }
-
-    #[gpui::test]
-    fn repeated_close_keeps_an_accepted_discard(cx: &mut gpui::TestAppContext) {
-        let window = cx.add_window(|_, cx| fixture(cx));
-        window
-            .update(cx, |view, window, cx| {
-                view.close_after_save = true;
-                view.discard_on_close = true;
-                assert!(!view.request_close(window, cx));
-                assert!(view.discard_on_close);
-            })
-            .unwrap();
-    }
-
-    #[gpui::test]
-    fn new_file_changes_cancel_the_final_close(cx: &mut gpui::TestAppContext) {
-        let window = cx.add_window(|_, cx| fixture(cx));
-        window
-            .update(cx, |view, window, cx| {
-                view.close_after_save = true;
-                view.discard_on_close = true;
-                view.on_content_changed(window, cx);
-                assert!(!view.close_after_save);
-                assert!(!view.discard_on_close);
-                assert!(view.notice.is_some());
-            })
-            .unwrap();
-    }
-
-    #[gpui::test]
-    fn restore_failure_blocks_save_even_after_layout_changes(cx: &mut gpui::TestAppContext) {
-        let window = cx.add_window(|_, cx| fixture(cx));
-        window
-            .update(cx, |view, window, cx| {
-                view.restore_warning = Some("Saved layout could not be restored.".into());
-                view.notice = Some("A different folder could not be opened.".into());
-                view.workspace
-                    .as_mut()
-                    .unwrap()
-                    .insert_project("synthetic-project-two".into());
-                view.persist(window, cx);
-                assert!(!view.saving);
-                assert!(!view.save_failed);
-                assert_ne!(view.revision, view.saved_revision);
-                assert!(view.restore_warning.is_some());
-                view.start_save(window, cx);
-                assert!(!view.saving);
-            })
-            .unwrap();
-    }
-
-    fn manager_with_one_terminal(
-        cx: &mut gpui::TestAppContext,
-    ) -> (
-        Entity<TerminalManager>,
-        Entity<TerminalView>,
-        &mut gpui::VisualTestContext,
-    ) {
-        cx.update(super::super::file_editor::FileEditor::initialize);
-        let (root, cx) = cx.add_window_view(|window, cx| {
-            let manager = cx.new(|cx| {
-                let mut view = fixture(cx);
-                TerminalManager::bind_keys(cx);
-                view.saving = true;
-                view.push_terminal("synthetic-project-one".into(), 1, 0, window, cx);
-                window.focus(&view.focus_handle);
-                view
-            });
-            gpui_component::Root::new(manager, window, cx)
-        });
-        let manager = root.read_with(cx, |root, _| {
-            root.view()
-                .clone()
-                .downcast::<TerminalManager>()
-                .ok()
-                .unwrap()
-        });
-        let terminal = manager.read_with(cx, |view, _| view.active_terminal().unwrap());
-        (manager, terminal, cx)
-    }
-
-    #[gpui::test]
-    fn shift_tab_keeps_terminal_focus_and_ctrl_shift_tab_still_switches_tabs(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (_manager, terminal, cx) = manager_with_one_terminal(cx);
-        cx.simulate_keystrokes("ctrl-`");
-        cx.update(|window, app| {
-            terminal.update(app, |terminal, cx| terminal.focus(window, cx));
-        });
-        let focused =
-            |cx: &mut gpui::VisualTestContext| cx.update(|window, app| window.focused(app));
-        let before = focused(cx);
-        assert!(before.is_some());
-        // GPUI Component would move focus backward here without the NoAction
-        // binding; the terminal's key listener sends back-tab to the program.
-        cx.simulate_keystrokes("shift-tab");
-        assert_eq!(focused(cx), before);
-        assert_eq!(
-            terminal.read_with(cx, |view, _| view.layout_snapshot()),
-            (2, 1)
-        );
-        cx.simulate_keystrokes("ctrl-shift-tab");
-        assert_eq!(
-            terminal.read_with(cx, |view, _| view.layout_snapshot()),
-            (2, 0)
-        );
-    }
-
-    #[gpui::test]
-    fn settings_dialog_owns_input_until_it_closes(cx: &mut gpui::TestAppContext) {
-        let (manager, terminal, cx) = manager_with_one_terminal(cx);
-        cx.simulate_keystrokes("ctrl-,");
-        assert!(manager.read_with(cx, |view, _| view.settings.is_some()));
-        // Workbench shortcuts must not act on the terminals behind the dialog.
-        cx.simulate_keystrokes("ctrl-` ctrl-shift-t");
-        assert_eq!(
-            terminal.read_with(cx, |view, _| view.layout_snapshot()),
-            (1, 0)
-        );
-        // Tab cycles through the dialog and wraps; focus never reaches the workbench behind it.
-        for _ in 0..14 {
-            cx.simulate_keystrokes("tab");
-            let inside = cx.update(|window, app| {
-                manager.read(app).settings.as_ref().is_some_and(|panel| {
-                    panel.read(app).focus_handle().contains_focused(window, app)
-                })
-            });
-            assert!(inside);
-        }
-        cx.simulate_keystrokes("escape");
-        assert!(manager.read_with(cx, |view, _| view.settings.is_none()));
-        cx.simulate_keystrokes("ctrl-`");
-        assert_eq!(
-            terminal.read_with(cx, |view, _| view.layout_snapshot()),
-            (2, 1)
-        );
-    }
-
-    #[gpui::test]
-    fn rebinding_moves_a_shortcut_and_frees_its_old_chords(cx: &mut gpui::TestAppContext) {
-        let (manager, terminal, cx) = manager_with_one_terminal(cx);
-        manager.update(cx, |view, cx| {
-            let mut keymap = Keymap::default();
-            keymap
-                .assign(
-                    Shortcut::NewTerminal,
-                    &gpui::Keystroke::parse("ctrl-alt-n").unwrap(),
-                )
-                .unwrap();
-            view.apply_keymap(keymap, cx);
-        });
-        cx.simulate_keystrokes("ctrl-` ctrl-shift-t");
-        assert_eq!(
-            terminal.read_with(cx, |view, _| view.layout_snapshot()),
-            (1, 0)
-        );
-        cx.simulate_keystrokes("ctrl-alt-n");
-        assert_eq!(
-            terminal.read_with(cx, |view, _| view.layout_snapshot()),
-            (2, 1)
-        );
-        // Restoring the defaults brings both original chords back.
-        manager.update(cx, |view, cx| view.apply_keymap(Keymap::default(), cx));
-        cx.simulate_keystrokes("ctrl-`");
-        assert_eq!(
-            terminal.read_with(cx, |view, _| view.layout_snapshot()),
-            (3, 2)
-        );
-        cx.simulate_keystrokes("ctrl-shift-t");
-        assert_eq!(
-            terminal.read_with(cx, |view, _| view.layout_snapshot()),
-            (4, 3)
-        );
-        cx.simulate_keystrokes("ctrl-alt-n");
-        assert_eq!(
-            terminal.read_with(cx, |view, _| view.layout_snapshot()),
-            (4, 3)
-        );
-    }
-
-    #[gpui::test]
-    fn swapping_two_shortcuts_in_one_change_binds_both(cx: &mut gpui::TestAppContext) {
-        let (manager, terminal, cx) = manager_with_one_terminal(cx);
-        manager.update(cx, |view, cx| {
-            let mut keymap = Keymap::default();
-            keymap
-                .assign(
-                    Shortcut::CloseTerminal,
-                    &gpui::Keystroke::parse("ctrl-alt-w").unwrap(),
-                )
-                .unwrap();
-            keymap
-                .assign(
-                    Shortcut::AddProject,
-                    &gpui::Keystroke::parse("ctrl-shift-w").unwrap(),
-                )
-                .unwrap();
-            view.apply_keymap(keymap, cx);
-        });
-        // Closing a live shell asks first, so check GPUI's effective bindings
-        // rather than the tab count. An unbound key forces a fresh frame.
-        cx.simulate_keystrokes("f9");
-        cx.update(|window, _| {
-            let chords = |action: &dyn gpui::Action| {
-                window
-                    .bindings_for_action(action)
-                    .iter()
-                    .map(|binding| {
-                        binding
-                            .keystrokes()
-                            .iter()
-                            .map(|keystroke| keystroke.unparse())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(chords(&CloseTerminal), ["ctrl-alt-w"]);
-            assert_eq!(chords(&AddProject), ["ctrl-shift-w"]);
-        });
-        assert_eq!(
-            terminal.read_with(cx, |view, _| view.layout_snapshot()),
-            (1, 0)
-        );
-    }
-
-    #[gpui::test]
-    fn font_changes_reach_the_global_and_a_missing_saved_font_falls_back(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (manager, _, cx) = manager_with_one_terminal(cx);
-        let larger = TerminalFont::default().stepped_size(1).unwrap();
-        manager.update(cx, |view, cx| view.apply_font(larger.clone(), cx));
-        cx.update(|_, app| assert_eq!(TerminalFont::global(app), &larger));
-        // The headless platform has no installed fonts, so a named family is "missing".
-        manager.update(cx, |view, cx| {
-            view.install_font(larger.with_family("Synthetic Mono".into()), cx);
-            assert!(
-                view.notice
-                    .as_deref()
-                    .is_some_and(|notice| notice.contains("Synthetic Mono"))
-            );
-        });
-        cx.update(|_, app| {
-            assert_eq!(
-                TerminalFont::global(app).family,
-                terminal_font::DEFAULT_FAMILY
-            );
-            assert_eq!(TerminalFont::global(app).size, larger.size);
-        });
-    }
-
-    #[gpui::test]
-    fn preference_notices_combine_and_clear_independently(cx: &mut gpui::TestAppContext) {
-        let window = cx.add_window(|_, cx| fixture(cx));
-        window
-            .update(cx, |view, _, _| {
-                view.add_notice(FONT_LOAD_ERROR);
-                view.add_notice(PREFERENCES_SAVE_ERROR);
-                view.add_notice(PREFERENCES_SAVE_ERROR);
-                assert_eq!(
-                    view.notice.as_deref(),
-                    Some(format!("{FONT_LOAD_ERROR} {PREFERENCES_SAVE_ERROR}").as_str())
-                );
-                view.remove_notice(PREFERENCES_SAVE_ERROR);
-                assert_eq!(view.notice.as_deref(), Some(FONT_LOAD_ERROR));
-                view.remove_notice(FONT_LOAD_ERROR);
-                assert_eq!(view.notice, None);
-            })
-            .unwrap();
-    }
-
-    #[gpui::test]
-    fn missing_saved_shell_falls_back_to_system_default_with_a_notice(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (manager, _, cx) = manager_with_one_terminal(cx);
-        let missing =
-            TerminalShell::with_program(Some(PathBuf::from("definitely-missing-pwsh.exe")));
-        manager.update(cx, |view, cx| {
-            view.install_shell(missing, cx);
-            assert!(
-                view.notice
-                    .as_deref()
-                    .is_some_and(|notice| notice.contains("no longer installed"))
-            );
-        });
-        cx.update(|_, app| assert!(TerminalShell::global(app).is_default()));
-    }
-
-    #[gpui::test]
-    fn settings_shell_picker_opens_and_applies_choice_inside_deferred_dialog(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (manager, _, cx) = manager_with_one_terminal(cx);
-        let temp_dir =
-            std::env::temp_dir().join(format!("zeod-settings-shell-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
-        manager.update(cx, |view, _| {
-            view.storage_path = temp_dir.join("workspace.json");
-        });
-        let custom = TerminalShell::with_program(Some(PathBuf::from(
-            r"C:\Program Files\PowerShell\7\pwsh.exe",
-        )));
-        cx.simulate_resize(gpui::size(px(1200.0), px(800.0)));
-        cx.simulate_keystrokes("ctrl-,");
-        cx.refresh().unwrap();
-        let panel = manager
-            .read_with(cx, |view, _| view.settings.clone())
-            .expect("settings dialog should open");
-        panel.update(cx, |panel, cx| {
-            panel.set_shells_for_test(
-                vec![
-                    terminal_shell::ShellChoice::system_default(),
-                    terminal_shell::ShellChoice {
-                        shell: custom.clone(),
-                        label: "PowerShell 7".into(),
-                        detail: "pwsh.exe".into(),
-                    },
-                ],
-                cx,
-            );
-        });
-        cx.refresh().unwrap();
-
-        let trigger = cx
-            .debug_bounds("settings-shell-trigger")
-            .expect("shell picker trigger should render");
-        cx.simulate_click(trigger.center(), gpui::Modifiers::none());
-        cx.refresh().unwrap();
-
-        let menu = cx
-            .debug_bounds("settings-shell-menu")
-            .expect("shell menu should render without nested deferred draw");
-        assert!(
-            (f32::from(menu.left()) - f32::from(trigger.left())).abs() <= 1.0,
-            "menu left {} should align with trigger left {}",
-            f32::from(menu.left()),
-            f32::from(trigger.left()),
-        );
-        assert!(
-            menu.top() >= trigger.bottom(),
-            "menu top {} should sit below trigger bottom {}",
-            f32::from(menu.top()),
-            f32::from(trigger.bottom()),
-        );
-        let focus_inside =
-            cx.update(|window, app| panel.read(app).focus_handle().contains_focused(window, app));
-        assert!(focus_inside);
-
-        let option = cx
-            .debug_bounds("settings-shell-option-1")
-            .expect("custom shell option should render");
-        cx.simulate_click(option.center(), gpui::Modifiers::none());
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-
-        assert!(manager.read_with(cx, |view, _| view.settings.is_some()));
-        assert!(!panel.read_with(cx, |panel, _| panel.shell_menu_open()));
-        cx.update(|_, app| assert_eq!(*TerminalShell::global(app), custom));
-
-        // Clicking the trigger toggles the menu open and closed without closing Settings.
-        cx.simulate_click(trigger.center(), gpui::Modifiers::none());
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        assert!(panel.read_with(cx, |panel, _| panel.shell_menu_open()));
-        cx.simulate_click(trigger.center(), gpui::Modifiers::none());
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        assert!(!panel.read_with(cx, |panel, _| panel.shell_menu_open()));
-        assert!(manager.read_with(cx, |view, _| view.settings.is_some()));
-
-        // Opening again and pressing Escape closes only the dropdown first, then the dialog.
-        cx.simulate_click(trigger.center(), gpui::Modifiers::none());
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        assert!(panel.read_with(cx, |panel, _| panel.shell_menu_open()));
-        cx.simulate_keystrokes("escape");
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        assert!(!panel.read_with(cx, |panel, _| panel.shell_menu_open()));
-        assert!(manager.read_with(cx, |view, _| view.settings.is_some()));
-        cx.simulate_keystrokes("escape");
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        assert!(manager.read_with(cx, |view, _| view.settings.is_none()));
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

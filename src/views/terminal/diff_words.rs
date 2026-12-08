@@ -57,6 +57,9 @@ fn tokens(text: &str) -> Vec<Range<usize>> {
 /// Ranges of `before` and `after` that differ, or `None` when the lines are
 /// identical or too dissimilar for word emphasis to help.
 pub(super) fn changes(before: &str, after: &str) -> Option<WordChanges> {
+    if before == after {
+        return None;
+    }
     let old = tokens(before);
     let new = tokens(after);
     let same = |i: usize, j: usize| before[old[i].clone()] == after[new[j].clone()];
@@ -73,7 +76,7 @@ pub(super) fn changes(before: &str, after: &str) -> Option<WordChanges> {
     new_kept[new.len() - suffix..].fill(true);
 
     let (rows, columns) = (old.len() - suffix - prefix, new.len() - suffix - prefix);
-    if rows * columns <= MAX_CELLS {
+    if rows > 0 && columns > 0 && rows * columns <= MAX_CELLS {
         let width = columns + 1;
         let mut table = vec![0u16; (rows + 1) * width];
         for i in (0..rows).rev() {
@@ -196,8 +199,8 @@ mod tests {
     #[test]
     fn indentation_changes_are_visible() {
         let changes = changes("    return x;", "  return x;").unwrap();
-        assert_eq!(changes.before, [0..4]);
-        assert_eq!(changes.after, [0..2]);
+        assert_eq!(changes.before, std::slice::from_ref(&(0..4)));
+        assert_eq!(changes.after, std::slice::from_ref(&(0..2)));
     }
 
     #[test]

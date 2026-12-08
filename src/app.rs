@@ -16,12 +16,10 @@ pub fn run() {
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             crate::services::accessibility::refresh_motion_preference();
-            let font_catalog = fonts::initialize(cx);
+            let settings_path = fonts::initialize(cx);
             crate::views::file_editor::FileEditor::initialize(cx);
             TerminalManager::bind_keys(cx);
-            let storage_path = font_catalog
-                .settings_path
-                .with_file_name("terminal-workspace.json");
+            let storage_path = settings_path.with_file_name("terminal-workspace.json");
             let window_state_path = storage_path.with_file_name("window-state.json");
             let saved_window = window_state::load(&window_state_path).ok().flatten();
             let displays: Vec<Rect> = cx

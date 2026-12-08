@@ -1,12 +1,13 @@
 //! Terminal font preference: family, size, and line height. Other text keeps its design faces.
 
-use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::LazyLock;
 
 use gpui::{App, Global, SharedString};
 use serde::{Deserialize, Serialize};
+
+use super::atomic_file::{invalid_data, load_json, save_json};
 
 pub(crate) const DEFAULT_FAMILY: &str = "IBM Plex Mono";
 pub(crate) const DEFAULT_SIZE: f32 = crate::theme::T_MONO;
@@ -90,34 +91,24 @@ struct StoredFont {
     line_height: f32,
 }
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
 pub(crate) fn load(path: &Path) -> io::Result<TerminalFont> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(TerminalFont::default());
-        }
-        Err(error) => return Err(error),
+    let Some(stored) = load_json::<StoredFont>(path)? else {
+        return Ok(TerminalFont::default());
     };
-    let stored: StoredFont = serde_json::from_slice(&bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if stored.version != 1 {
-        return Err(invalid("Unsupported terminal font version"));
+        return Err(invalid_data("Unsupported terminal font version"));
     }
     let family = stored.family.trim();
     if family.is_empty()
         || family.chars().count() > MAX_FAMILY_LEN
         || family.chars().any(char::is_control)
     {
-        return Err(invalid("Invalid terminal font family"));
+        return Err(invalid_data("Invalid terminal font family"));
     }
     if !(MIN_SIZE..=MAX_SIZE).contains(&stored.size)
         || !(MIN_LINE_HEIGHT..=MAX_LINE_HEIGHT).contains(&stored.line_height)
     {
-        return Err(invalid("Terminal font size is out of range"));
+        return Err(invalid_data("Terminal font size is out of range"));
     }
     Ok(TerminalFont {
         family: family.to_owned().into(),
@@ -127,130 +118,13 @@ pub(crate) fn load(path: &Path) -> io::Result<TerminalFont> {
 }
 
 pub(crate) fn save(path: &Path, font: &TerminalFont) -> io::Result<()> {
-    let stored = StoredFont {
-        version: 1,
-        family: font.family.to_string(),
-        size: font.size,
-        line_height: font.line_height,
-    };
-    let mut bytes = serde_json::to_vec_pretty(&stored)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    bytes.push(b'\n');
-    super::atomic_file::write(path, &bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
-
-    struct TestDirectory(PathBuf);
-
-    impl TestDirectory {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "zeod-terminal-font-{}-{}",
-                std::process::id(),
-                NEXT_TEST.fetch_add(1, Ordering::Relaxed),
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn default_keeps_the_original_eighteen_pixel_rows() {
-        let font = TerminalFont::default();
-        assert_eq!(font.family, DEFAULT_FAMILY);
-        assert_eq!(font.line_height_px(), 18.0);
-        assert!(font.is_default());
-    }
-
-    #[test]
-    fn steps_stop_at_their_limits_without_float_drift() {
-        let mut font = TerminalFont::default();
-        for _ in 0..30 {
-            if let Some(next) = font.stepped_size(1) {
-                font = next;
-            }
-        }
-        assert_eq!(font.size, MAX_SIZE);
-        assert!(font.stepped_size(1).is_none());
-        for _ in 0..30 {
-            if let Some(next) = font.stepped_size(-1) {
-                font = next;
-            }
-        }
-        assert_eq!(font.size, MIN_SIZE);
-        assert!(font.stepped_size(-1).is_none());
-
-        let mut font = TerminalFont::default();
-        for _ in 0..4 {
-            font = font.stepped_line_height(1).unwrap();
-        }
-        assert_eq!(font.line_height, MAX_LINE_HEIGHT);
-        assert!(font.stepped_line_height(1).is_none());
-        for _ in 0..8 {
-            font = font.stepped_line_height(-1).unwrap();
-        }
-        assert_eq!(font.line_height, MIN_LINE_HEIGHT);
-        assert!(font.stepped_line_height(-1).is_none());
-    }
-
-    #[test]
-    fn row_height_is_whole_pixels_and_never_collapses() {
-        let larger = TerminalFont {
-            size: 14.0,
-            ..TerminalFont::default()
-        };
-        assert_eq!(larger.line_height_px(), 20.0);
-        let tight = TerminalFont {
-            size: MIN_SIZE,
-            line_height: MIN_LINE_HEIGHT,
-            ..TerminalFont::default()
-        };
-        assert_eq!(tight.line_height_px(), 9.0);
-    }
-
-    #[test]
-    fn preferences_roundtrip_and_missing_file_means_defaults() {
-        let root = TestDirectory::new();
-        let path = root.0.join("terminal-font.json");
-        assert_eq!(load(&path).unwrap(), TerminalFont::default());
-        let font = TerminalFont {
-            family: "Cascadia Mono".into(),
-            size: 15.0,
-            line_height: 1.2,
-        };
-        save(&path, &font).unwrap();
-        assert_eq!(load(&path).unwrap(), font);
-        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn corrupt_out_of_range_and_future_preferences_are_preserved() {
-        let root = TestDirectory::new();
-        let path = root.0.join("terminal-font.json");
-        for bytes in [
-            b"invalid json".as_slice(),
-            br#"{"version":2,"family":"Consolas","size":13,"line_height":1.4}"#.as_slice(),
-            br#"{"version":1,"family":"","size":13,"line_height":1.4}"#.as_slice(),
-            br#"{"version":1,"family":"Consolas","size":4,"line_height":1.4}"#.as_slice(),
-            br#"{"version":1,"family":"Consolas","size":13,"line_height":9}"#.as_slice(),
-            br#"{"version":1,"family":"Con\u0007solas","size":13,"line_height":1.4}"#.as_slice(),
-        ] {
-            fs::write(&path, bytes).unwrap();
-            assert_eq!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
-            assert_eq!(fs::read(&path).unwrap(), bytes);
-        }
-    }
+    save_json(
+        path,
+        &StoredFont {
+            version: 1,
+            family: font.family.to_string(),
+            size: font.size,
+            line_height: font.line_height,
+        },
+    )
 }

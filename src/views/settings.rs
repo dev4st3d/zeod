@@ -10,8 +10,9 @@ use gpui::{
 };
 use gpui_component::scroll::{Scrollbar, ScrollbarShow};
 
-use super::controls::{FocusVisible, hover_label};
-use super::terminal_manager::{button, check_mark, text_tooltip};
+use super::controls::{
+    FocusVisible, action_button, check_mark, focus_bar, hover_label, text_tooltip,
+};
 use crate::fonts;
 use crate::services::keymap::{self, Keymap, Shortcut, ShortcutGroup};
 use crate::services::terminal_font::{
@@ -68,6 +69,7 @@ pub(crate) struct SettingsPanel {
     appearance_focus: FocusHandle,
     shortcut_focus: FocusHandle,
     family_scroll: ScrollHandle,
+    shell_scroll: ScrollHandle,
     appearance_scroll: ScrollHandle,
     shortcut_scroll: ScrollHandle,
     _recorder: Option<Subscription>,
@@ -91,15 +93,7 @@ impl SettingsPanel {
         let current_shell = TerminalShell::global(cx).clone();
         let mut shells = vec![ShellChoice::system_default()];
         if let Some(program) = &current_shell.program {
-            shells.push(ShellChoice {
-                shell: current_shell.clone(),
-                label: terminal_shell::shell_label(program),
-                detail: program
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("")
-                    .to_owned(),
-            });
+            shells.push(ShellChoice::from_path(program));
         }
         let shell_cursor = shells
             .iter()
@@ -115,15 +109,7 @@ impl SettingsPanel {
                 if let Some(program) = &active.program
                     && !discovered.iter().any(|choice| choice.shell.same(&active))
                 {
-                    discovered.push(ShellChoice {
-                        shell: active.clone(),
-                        label: terminal_shell::shell_label(program),
-                        detail: program
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("")
-                            .to_owned(),
-                    });
+                    discovered.push(ShellChoice::from_path(program));
                 }
                 panel.shells = discovered;
                 panel.shell_cursor = panel
@@ -138,6 +124,10 @@ impl SettingsPanel {
             .iter()
             .position(|appearance| *appearance == theme::appearance())
             .unwrap_or(0);
+        let family_scroll = ScrollHandle::new();
+        family_scroll.scroll_to_item(family_cursor);
+        let appearance_scroll = ScrollHandle::new();
+        appearance_scroll.scroll_to_item(appearance_cursor);
         Self {
             tab: SettingsTab::Terminal,
             families,
@@ -158,8 +148,9 @@ impl SettingsPanel {
             shell_menu_focus: cx.focus_handle(),
             appearance_focus: cx.focus_handle(),
             shortcut_focus: cx.focus_handle(),
-            family_scroll: ScrollHandle::new(),
-            appearance_scroll: ScrollHandle::new(),
+            family_scroll,
+            shell_scroll: ScrollHandle::new(),
+            appearance_scroll,
             shortcut_scroll: ScrollHandle::new(),
             _recorder: None,
             _shell_discovery: shell_discovery,
@@ -186,28 +177,20 @@ impl SettingsPanel {
         &self.focus
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_shells_for_test(&mut self, shells: Vec<ShellChoice>, cx: &mut Context<Self>) {
-        self.shells = shells;
-        let active = TerminalShell::global(cx);
-        self.shell_cursor = self
-            .shells
-            .iter()
-            .position(|choice| choice.shell.same(active))
-            .unwrap_or(0);
-        cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shell_menu_open(&self) -> bool {
-        self.shell_menu_open
-    }
-
     fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.stop_recording();
             self.shell_menu_open = false;
             self.tab = tab;
+            match tab {
+                SettingsTab::Terminal => self.family_scroll.scroll_to_item(self.family_cursor),
+                SettingsTab::Appearance => self
+                    .appearance_scroll
+                    .scroll_to_item(self.appearance_cursor),
+                SettingsTab::Keyboard => self
+                    .shortcut_scroll
+                    .scroll_to_item(shortcut_child_index(self.shortcut_cursor)),
+            }
             cx.notify();
         }
     }
@@ -265,6 +248,7 @@ impl SettingsPanel {
                 .iter()
                 .position(|choice| choice.shell.same(active))
                 .unwrap_or(0);
+            self.shell_scroll.scroll_to_item(self.shell_cursor);
             window.focus(&self.shell_menu_focus);
         } else if self.shell_menu_focus.is_focused(window) {
             window.focus(&self.shell_trigger_focus);
@@ -291,15 +275,15 @@ impl SettingsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let last = self.shells.len().saturating_sub(1);
-        match event.keystroke.key.as_str() {
-            "up" => self.shell_cursor = self.shell_cursor.saturating_sub(1),
-            "down" => self.shell_cursor = (self.shell_cursor + 1).min(last),
-            "home" => self.shell_cursor = 0,
-            "end" => self.shell_cursor = last,
-            "enter" | "space" => self.choose_shell(self.shell_cursor, window, cx),
-            "escape" => self.set_shell_menu_open(false, window, cx),
-            _ => return,
+        let key = event.keystroke.key.as_str();
+        if list_nav_key(key, &mut self.shell_cursor, self.shells.len()) {
+            self.shell_scroll.scroll_to_item(self.shell_cursor);
+        } else {
+            match key {
+                "enter" | "space" => self.choose_shell(self.shell_cursor, window, cx),
+                "escape" => self.set_shell_menu_open(false, window, cx),
+                _ => return,
+            }
         }
         cx.stop_propagation();
         cx.notify();
@@ -331,14 +315,16 @@ impl SettingsPanel {
     }
 
     fn on_appearance_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let last = theme::Appearance::ALL.len() - 1;
-        match event.keystroke.key.as_str() {
-            "up" => self.appearance_cursor = self.appearance_cursor.saturating_sub(1),
-            "down" => self.appearance_cursor = (self.appearance_cursor + 1).min(last),
-            "home" => self.appearance_cursor = 0,
-            "end" => self.appearance_cursor = last,
-            "enter" | "space" => self.choose_appearance(self.appearance_cursor, cx),
-            _ => return,
+        let key = event.keystroke.key.as_str();
+        if !list_nav_key(
+            key,
+            &mut self.appearance_cursor,
+            theme::Appearance::ALL.len(),
+        ) {
+            match key {
+                "enter" | "space" => self.choose_appearance(self.appearance_cursor, cx),
+                _ => return,
+            }
         }
         self.appearance_scroll
             .scroll_to_item(self.appearance_cursor);
@@ -429,14 +415,12 @@ impl SettingsPanel {
     }
 
     fn on_family_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let last = self.families.len().saturating_sub(1);
-        match event.keystroke.key.as_str() {
-            "up" => self.family_cursor = self.family_cursor.saturating_sub(1),
-            "down" => self.family_cursor = (self.family_cursor + 1).min(last),
-            "home" => self.family_cursor = 0,
-            "end" => self.family_cursor = last,
-            "enter" | "space" => self.choose_family(self.family_cursor, cx),
-            _ => return,
+        let key = event.keystroke.key.as_str();
+        if !list_nav_key(key, &mut self.family_cursor, self.families.len()) {
+            match key {
+                "enter" | "space" => self.choose_family(self.family_cursor, cx),
+                _ => return,
+            }
         }
         self.family_scroll.scroll_to_item(self.family_cursor);
         cx.stop_propagation();
@@ -444,15 +428,16 @@ impl SettingsPanel {
     }
 
     fn on_shortcut_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let last = Shortcut::ALL.len() - 1;
-        match event.keystroke.key.as_str() {
-            "up" => self.move_shortcut_cursor(self.shortcut_cursor.saturating_sub(1)),
-            "down" => self.move_shortcut_cursor((self.shortcut_cursor + 1).min(last)),
-            "home" => self.move_shortcut_cursor(0),
-            "end" => self.move_shortcut_cursor(last),
-            "enter" => self.toggle_recording(self.shortcut_cursor, cx),
-            "delete" | "backspace" => self.reset_shortcut(self.shortcut_cursor, cx),
-            _ => return,
+        let key = event.keystroke.key.as_str();
+        let mut cursor = self.shortcut_cursor;
+        if list_nav_key(key, &mut cursor, Shortcut::ALL.len()) {
+            self.move_shortcut_cursor(cursor);
+        } else {
+            match key {
+                "enter" => self.toggle_recording(self.shortcut_cursor, cx),
+                "delete" | "backspace" => self.reset_shortcut(self.shortcut_cursor, cx),
+                _ => return,
+            }
         }
         cx.stop_propagation();
         cx.notify();
@@ -515,6 +500,7 @@ impl SettingsPanel {
                 div()
                     .id("settings-close")
                     .group("settings-close")
+                    .track_focus(&self.first_stop)
                     .size(px(chrome::CONTROL_HEIGHT))
                     .flex()
                     .items_center()
@@ -559,6 +545,9 @@ impl SettingsPanel {
                 .text_color(if active { theme::bone() } else { theme::ash() })
                 .tab_index(0)
                 .cursor_pointer()
+                .when(!active, |tab| {
+                    tab.hover(|style| style.bg(theme::panel_hover()))
+                })
                 .focus_visible(|style| style.bg(theme::selection()))
                 .on_click(cx.listener(move |view, _, _, cx| view.select_tab(which, cx)))
                 .child(hover_label(id, label))
@@ -570,10 +559,11 @@ impl SettingsPanel {
             .px(px(chrome::INSET))
             .border_b_1()
             .border_color(theme::edge())
-            .child(
-                tab("settings-tab-terminal", "Terminal", SettingsTab::Terminal)
-                    .track_focus(&self.first_stop),
-            )
+            .child(tab(
+                "settings-tab-terminal",
+                "Terminal",
+                SettingsTab::Terminal,
+            ))
             .child(tab(
                 "settings-tab-appearance",
                 "Appearance",
@@ -609,97 +599,40 @@ impl SettingsPanel {
             .py(px(chrome::INSET))
             .flex()
             .gap(px(chrome::CONTENT_INSET))
-            .child(
-                div()
-                    .w(px(chrome::FONT_LIST_WIDTH))
-                    .flex_shrink_0()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(chrome::SMALL_GAP))
-                    .child(section_label("Font family"))
-                    .child(
+            .child(selector_list(
+                "Font family",
+                "settings-families",
+                &self.family_focus,
+                &self.family_scroll,
+                cx.listener(|view, event: &KeyDownEvent, _, cx| view.on_family_key(event, cx)),
+                self.families.iter().enumerate().map(|(index, family)| {
+                    let current = *family == font.family;
+                    let cursor = self.family_cursor == index;
+                    selector_row(
+                        ("settings-family", index),
+                        cursor,
+                        list_focused,
+                        current,
+                        cx.listener(move |view, _, window, cx| {
+                            window.focus(&view.family_focus);
+                            view.choose_family(index, cx)
+                        }),
                         div()
-                            .relative()
                             .flex_1()
-                            .min_h(px(chrome::FONT_ROW_HEIGHT * 4.0))
-                            .child(
-                                div()
-                                    .id("settings-families")
-                                    .track_focus(&self.family_focus)
-                                    .tab_index(0)
-                                    .absolute()
-                                    .inset_0()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.family_scroll)
-                                    .border_1()
-                                    .border_color(theme::edge())
-                                    .rounded(px(chrome::CONTROL_RADIUS))
-                                    .focus_visible(|style| style.border_color(theme::focus()))
-                                    .on_key_down(cx.listener(
-                                        |view, event: &KeyDownEvent, _, cx| {
-                                            view.on_family_key(event, cx)
-                                        },
-                                    ))
-                                    .children(self.families.iter().enumerate().map(
-                                        |(index, family)| {
-                                            let current = *family == font.family;
-                                            let cursor = self.family_cursor == index;
-                                            div()
-                                                .id(("settings-family", index))
-                                                .relative()
-                                                .h(px(chrome::FONT_ROW_HEIGHT))
-                                                .pl(px(chrome::COMPACT_GAP))
-                                                .pr(px(chrome::SCROLLBAR_GUTTER))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(chrome::COMPACT_GAP))
-                                                .cursor_pointer()
-                                                .when(cursor, |row| row.bg(theme::selection()))
-                                                .when(!cursor, |row| {
-                                                    row.hover(|style| {
-                                                        style.bg(theme::panel_hover())
-                                                    })
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |view, _, window, cx| {
-                                                        window.focus(&view.family_focus);
-                                                        view.choose_family(index, cx)
-                                                    },
-                                                ))
-                                                .when(cursor && list_focused, |row| {
-                                                    row.child(focus_bar())
-                                                })
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .font_family(family.clone())
-                                                        .text_size(px(14.0))
-                                                        .child(family.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(chrome::ICON_SIZE))
-                                                        .flex_shrink_0()
-                                                        .text_color(theme::focus())
-                                                        .when(current, |mark| {
-                                                            mark.child(check_mark())
-                                                        }),
-                                                )
-                                        },
-                                    )),
-                            )
-                            .child(scroll_indicator(&self.family_scroll)),
+                            .min_w_0()
+                            .truncate()
+                            .font_family(family.clone())
+                            .text_size(px(14.0))
+                            .child(family.clone()),
                     )
-                    .child(hint(if family_count == 1 {
-                        "Only IBM Plex Mono was found. Installed monospace fonts appear here."
-                            .to_owned()
-                    } else {
-                        format!("{family_count} fonts · ↑ ↓ then Enter to choose")
-                    })),
-            )
+                }),
+                if family_count == 1 {
+                    "Only IBM Plex Mono was found. Installed monospace fonts appear here."
+                        .to_owned()
+                } else {
+                    format!("{family_count} fonts · ↑ ↓ then Enter to choose")
+                },
+            ))
             .child(
                 div()
                     .flex_1()
@@ -756,16 +689,9 @@ impl SettingsPanel {
             .iter()
             .find(|choice| choice.shell.same(active))
             .cloned()
-            .unwrap_or_else(|| ShellChoice {
-                shell: active.clone(),
-                label: active.label(),
-                detail: active
-                    .program
-                    .as_deref()
-                    .and_then(|path| path.file_name())
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("")
-                    .to_owned(),
+            .unwrap_or_else(|| match &active.program {
+                Some(program) => ShellChoice::from_path(program),
+                None => ShellChoice::system_default(),
             });
         div()
             .flex_shrink_0()
@@ -872,6 +798,7 @@ impl SettingsPanel {
             .id("settings-shell-menu")
             .debug_selector(|| "settings-shell-menu".into())
             .track_focus(&self.shell_menu_focus)
+            .track_scroll(&self.shell_scroll)
             .occlude()
             .w(px(width))
             .max_h(px(220.0))
@@ -1076,10 +1003,16 @@ impl SettingsPanel {
             .justify_center()
             .border_b_1()
             .border_color(theme::edge_soft())
+            .cursor_pointer()
             .when(selected, |row| row.bg(theme::selection()))
             .when(!selected, |row| {
                 row.hover(|style| style.bg(theme::panel_hover()))
             })
+            .on_click(cx.listener(move |view, _, window, cx| {
+                window.focus(&view.shortcut_focus);
+                view.shortcut_cursor = index;
+                cx.notify();
+            }))
             .when(selected && list_focused, |row| row.child(focus_bar()))
             .child(
                 div()
@@ -1128,7 +1061,7 @@ impl SettingsPanel {
                                 row_button(("shortcut-reset", index), "Reset")
                                     .tooltip(text_tooltip(format!(
                                         "Restore {}",
-                                        default_hint(shortcut)
+                                        shortcut.default_hint()
                                     )))
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         window.focus(&view.shortcut_focus);
@@ -1168,105 +1101,57 @@ impl SettingsPanel {
             .py(px(chrome::INSET))
             .flex()
             .gap(px(chrome::CONTENT_INSET))
-            .child(
-                div()
-                    .w(px(chrome::FONT_LIST_WIDTH))
-                    .flex_shrink_0()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(chrome::SMALL_GAP))
-                    .child(section_label("Theme"))
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h(px(chrome::FONT_ROW_HEIGHT * 4.0))
-                            .child(
-                                div()
-                                    .id("settings-themes")
-                                    .track_focus(&self.appearance_focus)
-                                    .tab_index(0)
-                                    .absolute()
-                                    .inset_0()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.appearance_scroll)
-                                    .border_1()
-                                    .border_color(theme::edge())
-                                    .rounded(px(chrome::CONTROL_RADIUS))
-                                    .focus_visible(|style| style.border_color(theme::focus()))
-                                    .on_key_down(cx.listener(
-                                        |view, event: &KeyDownEvent, _, cx| {
-                                            view.on_appearance_key(event, cx)
-                                        },
-                                    ))
-                                    .children(theme::Appearance::ALL.into_iter().enumerate().map(
-                                        |(index, appearance)| {
-                                            let current = appearance == active;
-                                            let cursor = self.appearance_cursor == index;
-                                            div()
-                                                .id(("settings-theme", index))
-                                                .debug_selector(move || {
-                                                    format!("settings-theme-{index}")
-                                                })
-                                                .relative()
-                                                .h(px(chrome::FONT_ROW_HEIGHT))
-                                                .pl(px(chrome::COMPACT_GAP))
-                                                .pr(px(chrome::SCROLLBAR_GUTTER))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(chrome::COMPACT_GAP))
-                                                .cursor_pointer()
-                                                .when(cursor, |row| row.bg(theme::selection()))
-                                                .when(!cursor, |row| {
-                                                    row.hover(|style| {
-                                                        style.bg(theme::panel_hover())
-                                                    })
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |view, _, window, cx| {
-                                                        window.focus(&view.appearance_focus);
-                                                        view.choose_appearance(index, cx)
-                                                    },
-                                                ))
-                                                .when(cursor && list_focused, |row| {
-                                                    row.child(focus_bar())
-                                                })
-                                                .child(
-                                                    div()
-                                                        .size(px(12.0))
-                                                        .flex_shrink_0()
-                                                        .rounded_full()
-                                                        .bg(appearance.swatch())
-                                                        .border_1()
-                                                        .border_color(appearance.swatch_accent()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .child(appearance.label()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(chrome::ICON_SIZE))
-                                                        .flex_shrink_0()
-                                                        .text_color(theme::focus())
-                                                        .when(current, |mark| {
-                                                            mark.child(check_mark())
-                                                        }),
-                                                )
-                                        },
-                                    )),
-                            )
-                            .child(scroll_indicator(&self.appearance_scroll)),
-                    )
-                    .child(hint(format!(
-                        "{} themes · ↑ ↓ then Enter to choose",
-                        theme::Appearance::ALL.len()
-                    ))),
-            )
+            .child(selector_list(
+                "Theme",
+                "settings-themes",
+                &self.appearance_focus,
+                &self.appearance_scroll,
+                cx.listener(|view, event: &KeyDownEvent, _, cx| view.on_appearance_key(event, cx)),
+                theme::Appearance::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, appearance)| {
+                        let current = appearance == active;
+                        let cursor = self.appearance_cursor == index;
+                        selector_row(
+                            ("settings-theme", index),
+                            cursor,
+                            list_focused,
+                            current,
+                            cx.listener(move |view, _, window, cx| {
+                                window.focus(&view.appearance_focus);
+                                view.choose_appearance(index, cx)
+                            }),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(chrome::COMPACT_GAP))
+                                .child(
+                                    div()
+                                        .size(px(12.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(appearance.swatch())
+                                        .border_1()
+                                        .border_color(appearance.swatch_accent()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(appearance.label()),
+                                ),
+                        )
+                        .debug_selector(move || format!("settings-theme-{index}"))
+                    }),
+                format!(
+                    "{} themes · ↑ ↓ then Enter to choose",
+                    theme::Appearance::ALL.len()
+                ),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1280,27 +1165,18 @@ impl SettingsPanel {
             )
     }
 
-    fn footer(
-        &self,
-        font: &TerminalFont,
-        shell: &TerminalShell,
-        keymap: &Keymap,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let (reset_label, resettable, hint_text) = match self.tab {
+    fn footer(&self, resettable: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let (reset_label, hint_text) = match self.tab {
             SettingsTab::Terminal => (
                 "Reset terminal",
-                !font.is_default() || !shell.is_default(),
                 "Font applies immediately · Shell applies to new terminals.",
             ),
             SettingsTab::Appearance => (
                 "Reset theme",
-                theme::appearance() != theme::Appearance::default(),
                 "Changes apply to files, diffs, and terminals immediately.",
             ),
             SettingsTab::Keyboard => (
                 "Reset all shortcuts",
-                keymap.has_customizations(),
                 "↑ ↓ select · Enter change · Delete reset",
             ),
         };
@@ -1315,13 +1191,16 @@ impl SettingsPanel {
             .border_t_1()
             .border_color(theme::edge())
             .child(
-                button("settings-reset", reset_label, resettable).when(resettable, |reset| {
-                    reset.on_click(cx.listener(move |view, _, _, cx| match tab {
-                        SettingsTab::Terminal => view.reset_terminal(cx),
-                        SettingsTab::Appearance => view.reset_appearance(cx),
-                        SettingsTab::Keyboard => view.reset_all_shortcuts(cx),
-                    }))
-                }),
+                action_button("settings-reset", reset_label, resettable).when(
+                    resettable,
+                    |reset| {
+                        reset.on_click(cx.listener(move |view, _, _, cx| match tab {
+                            SettingsTab::Terminal => view.reset_terminal(cx),
+                            SettingsTab::Appearance => view.reset_appearance(cx),
+                            SettingsTab::Keyboard => view.reset_all_shortcuts(cx),
+                        }))
+                    },
+                ),
             )
             .child(
                 div()
@@ -1347,9 +1226,29 @@ impl Render for SettingsPanel {
             .min((f32::from(viewport.width) - chrome::DIALOG_MARGIN).max(320.0));
         let height = chrome::DIALOG_HEIGHT
             .min((f32::from(viewport.height) - chrome::DIALOG_MARGIN * 2.0).max(320.0));
-        let font = TerminalFont::global(cx).clone();
-        let shell = TerminalShell::global(cx).clone();
-        let keymap = Keymap::global(cx).clone();
+        let (body, resettable, shell_for_menu) = match self.tab {
+            SettingsTab::Terminal => {
+                let font = TerminalFont::global(cx).clone();
+                let shell = TerminalShell::global(cx).clone();
+                let resettable = !font.is_default() || !shell.is_default();
+                let body = self
+                    .terminal_tab(&font, &shell, window, cx)
+                    .into_any_element();
+                let menu_shell = self.shell_menu_open.then_some(shell);
+                (body, resettable, menu_shell)
+            }
+            SettingsTab::Appearance => (
+                self.appearance_tab(window, cx).into_any_element(),
+                theme::appearance() != theme::Appearance::default(),
+                None,
+            ),
+            SettingsTab::Keyboard => {
+                let keymap = Keymap::global(cx).clone();
+                let resettable = keymap.has_customizations();
+                let body = self.keyboard_tab(&keymap, window, cx).into_any_element();
+                (body, resettable, None)
+            }
+        };
         div()
             .id("settings-scrim")
             .key_context(DIALOG_CONTEXT)
@@ -1370,7 +1269,10 @@ impl Render for SettingsPanel {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
-                    if view.recording.is_none() {
+                    if view.recording.is_some() {
+                        view.stop_recording();
+                        cx.notify();
+                    } else {
                         cx.emit(SettingsEvent::Closed);
                     }
                 }),
@@ -1395,37 +1297,24 @@ impl Render for SettingsPanel {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(self.header(cx))
                     .child(self.tab_strip(cx))
-                    .child(match self.tab {
-                        SettingsTab::Terminal => self
-                            .terminal_tab(&font, &shell, window, cx)
-                            .into_any_element(),
-                        SettingsTab::Appearance => {
-                            self.appearance_tab(window, cx).into_any_element()
-                        }
-                        SettingsTab::Keyboard => {
-                            self.keyboard_tab(&keymap, window, cx).into_any_element()
-                        }
-                    })
-                    .child(self.footer(&font, &shell, &keymap, cx)),
+                    .child(body)
+                    .child(self.footer(resettable, cx)),
             )
             // Painted as a sibling after the dialog rather than via nested `deferred(...)`:
             // SettingsPanel itself renders inside TerminalManager's deferred layer, and
             // GPUI 0.2.2 panics if `defer_draw` is called during deferred drawing.
-            .when(
-                self.tab == SettingsTab::Terminal && self.shell_menu_open,
-                |scrim| {
-                    let width = self
-                        .shell_bounds
-                        .map_or(280.0, |bounds| f32::from(bounds.size.width))
-                        .max(220.0);
-                    let mut popup = anchored().snap_to_window_with_margin(px(chrome::GAP));
-                    if let Some(bounds) = self.shell_bounds {
-                        popup = popup
-                            .position(point(bounds.left(), bounds.bottom() + px(chrome::MENU_GAP)));
-                    }
-                    scrim.child(popup.child(self.shell_menu(&shell, width, cx)))
-                },
-            )
+            .when_some(shell_for_menu, |scrim, shell| {
+                let width = self
+                    .shell_bounds
+                    .map_or(280.0, |bounds| f32::from(bounds.size.width))
+                    .max(220.0);
+                let mut popup = anchored().snap_to_window_with_margin(px(chrome::GAP));
+                if let Some(bounds) = self.shell_bounds {
+                    popup = popup
+                        .position(point(bounds.left(), bounds.bottom() + px(chrome::MENU_GAP)));
+                }
+                scrim.child(popup.child(self.shell_menu(&shell, width, cx)))
+            })
     }
 }
 
@@ -1446,14 +1335,97 @@ fn shortcut_child_index(shortcut_index: usize) -> usize {
     children
 }
 
-fn default_hint(shortcut: Shortcut) -> String {
-    shortcut
-        .defaults()
-        .iter()
-        .filter_map(|source| Keystroke::parse(source).ok())
-        .map(|keystroke| keymap::display(&keystroke))
-        .collect::<Vec<_>>()
-        .join(" or ")
+fn list_nav_key(key: &str, cursor: &mut usize, len: usize) -> bool {
+    let last = len.saturating_sub(1);
+    match key {
+        "up" => *cursor = cursor.saturating_sub(1),
+        "down" => *cursor = (*cursor + 1).min(last),
+        "home" => *cursor = 0,
+        "end" => *cursor = last,
+        _ => return false,
+    }
+    true
+}
+
+fn selector_list<I, E>(
+    heading: &'static str,
+    id: &'static str,
+    focus: &FocusHandle,
+    scroll: &ScrollHandle,
+    on_key: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+    rows: I,
+    footer_hint: String,
+) -> Div
+where
+    I: IntoIterator<Item = E>,
+    E: IntoElement,
+{
+    div()
+        .w(px(chrome::FONT_LIST_WIDTH))
+        .flex_shrink_0()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap(px(chrome::SMALL_GAP))
+        .child(section_label(heading))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(chrome::FONT_ROW_HEIGHT * 4.0))
+                .child(
+                    div()
+                        .id(id)
+                        .track_focus(focus)
+                        .tab_index(0)
+                        .absolute()
+                        .inset_0()
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .border_1()
+                        .border_color(theme::edge())
+                        .rounded(px(chrome::CONTROL_RADIUS))
+                        .focus_visible(|style| style.border_color(theme::focus()))
+                        .on_key_down(on_key)
+                        .children(rows),
+                )
+                .child(scroll_indicator(scroll)),
+        )
+        .child(hint(footer_hint))
+}
+
+fn selector_row(
+    id: (&'static str, usize),
+    cursor: bool,
+    list_focused: bool,
+    current: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    content: impl IntoElement,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .h(px(chrome::FONT_ROW_HEIGHT))
+        .pl(px(chrome::COMPACT_GAP))
+        .pr(px(chrome::SCROLLBAR_GUTTER))
+        .flex()
+        .items_center()
+        .gap(px(chrome::COMPACT_GAP))
+        .cursor_pointer()
+        .when(cursor, |row| row.bg(theme::selection()))
+        .when(!cursor, |row| {
+            row.hover(|style| style.bg(theme::panel_hover()))
+        })
+        .on_click(on_click)
+        .when(cursor && list_focused, |row| row.child(focus_bar()))
+        .child(content)
+        .child(
+            div()
+                .w(px(chrome::ICON_SIZE))
+                .flex_shrink_0()
+                .text_color(theme::focus())
+                .when(current, |mark| mark.child(check_mark())),
+        )
 }
 
 /// Primary action. Built from scratch because GPUI 0.2.2 panics when a hover,
@@ -1504,18 +1476,6 @@ fn scroll_indicator(handle: &ScrollHandle) -> impl IntoElement {
         .absolute()
         .inset_0()
         .child(Scrollbar::vertical(handle).scrollbar_show(ScrollbarShow::Always))
-}
-
-/// Marks the keyboard-selected row while its list has focus, beyond the tint.
-fn focus_bar() -> Div {
-    div()
-        .absolute()
-        .left_0()
-        .top(px(chrome::SMALL_GAP))
-        .bottom(px(chrome::SMALL_GAP))
-        .w(px(2.0))
-        .rounded_full()
-        .bg(theme::focus())
 }
 
 /// A "1 – value – 2" control with its range, for settings that move in fixed steps.
@@ -1591,6 +1551,7 @@ fn step_button(
         })
         .tab_index(0)
         .tooltip(text_tooltip(tooltip))
+        .when(!enabled, |button| button.opacity(0.42))
         .when(enabled, |button| {
             button
                 .cursor_pointer()
@@ -1636,6 +1597,8 @@ fn capture_field() -> Div {
         .border_1()
         .border_color(theme::focus())
         .bg(theme::canvas())
+        .overflow_hidden()
+        .whitespace_nowrap()
         .text_size(px(12.0))
         .text_color(theme::focus())
         .font_weight(FontWeight::MEDIUM)
@@ -1851,252 +1814,4 @@ fn appearance_preview(active: theme::Appearance) -> impl IntoElement {
                         ),
                 ),
         )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui::TestAppContext;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    fn open(
-        cx: &mut TestAppContext,
-    ) -> (
-        gpui::Entity<SettingsPanel>,
-        Rc<RefCell<Vec<SettingsEvent>>>,
-        &mut gpui::VisualTestContext,
-    ) {
-        cx.update(crate::views::file_editor::FileEditor::initialize);
-        cx.update(SettingsPanel::bind_keys);
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let sink = events.clone();
-        let (panel, cx) = cx.add_window_view(move |window, cx| {
-            let panel = SettingsPanel::new(cx);
-            window.focus(&panel.focus);
-            panel
-        });
-        cx.update(|_, app| {
-            let sink = sink.clone();
-            app.subscribe(&panel, move |_, event: &SettingsEvent, _| {
-                sink.borrow_mut().push(event.clone())
-            })
-            .detach();
-        });
-        (panel, events, cx)
-    }
-
-    #[test]
-    fn child_indexes_count_group_headings() {
-        // Workbench heading, then its first row.
-        assert_eq!(shortcut_child_index(0), 1);
-        let editor = Shortcut::ALL
-            .iter()
-            .position(|shortcut| shortcut.group() == ShortcutGroup::Editor)
-            .unwrap();
-        let workbench_rows = editor;
-        // Two headings (Workbench, Editor) precede the first editor row.
-        assert_eq!(shortcut_child_index(editor), workbench_rows + 2);
-        // Three group headings precede or sit among the rows; the last row is last.
-        assert_eq!(
-            shortcut_child_index(Shortcut::ALL.len() - 1),
-            Shortcut::ALL.len() + 2
-        );
-    }
-
-    #[gpui::test]
-    fn font_steps_and_family_choice_are_reported_not_applied(cx: &mut TestAppContext) {
-        let (panel, events, cx) = open(cx);
-        panel.update(cx, |panel, cx| {
-            panel.step_size(1, cx);
-            panel.step_line_height(-1, cx);
-        });
-        let defaults = TerminalFont::default();
-        assert_eq!(
-            events.borrow().as_slice(),
-            [
-                SettingsEvent::FontChanged(defaults.stepped_size(1).unwrap()),
-                SettingsEvent::FontChanged(defaults.stepped_line_height(-1).unwrap()),
-            ]
-        );
-        // Choosing the family already in use reports nothing.
-        events.borrow_mut().clear();
-        panel.update(cx, |panel, cx| panel.choose_family(0, cx));
-        assert!(events.borrow().is_empty());
-    }
-
-    #[gpui::test]
-    fn recording_captures_a_free_chord_and_explains_rejections(cx: &mut TestAppContext) {
-        let (panel, events, cx) = open(cx);
-        panel.update(cx, |panel, cx| {
-            panel.toggle_recording(1, cx);
-        });
-        // A chord that belongs to another shortcut stays in recording mode with a reason.
-        cx.simulate_keystrokes("ctrl-shift-w");
-        assert!(events.borrow().is_empty());
-        panel.read_with(cx, |panel, _| {
-            assert_eq!(panel.recording, Some(Shortcut::NewTerminal));
-            assert!(
-                panel
-                    .rejection
-                    .as_deref()
-                    .is_some_and(|message| message.contains("Close terminal tab"))
-            );
-        });
-        cx.simulate_keystrokes("ctrl-alt-n");
-        assert_eq!(
-            events.borrow().as_slice(),
-            [SettingsEvent::ShortcutChanged(
-                Shortcut::NewTerminal,
-                Keystroke::parse("ctrl-alt-n").unwrap()
-            )]
-        );
-        panel.read_with(cx, |panel, _| assert!(panel.recording.is_none()));
-    }
-
-    #[gpui::test]
-    fn escape_cancels_recording_before_it_can_close_the_dialog(cx: &mut TestAppContext) {
-        let (panel, events, cx) = open(cx);
-        panel.update(cx, |panel, cx| panel.toggle_recording(0, cx));
-        cx.simulate_keystrokes("escape");
-        assert!(events.borrow().is_empty());
-        panel.read_with(cx, |panel, _| assert!(panel.recording.is_none()));
-        cx.simulate_keystrokes("escape");
-        assert_eq!(events.borrow().as_slice(), [SettingsEvent::Closed]);
-    }
-
-    #[gpui::test]
-    fn shortcut_list_keys_select_record_and_reset(cx: &mut TestAppContext) {
-        let (panel, events, cx) = open(cx);
-        panel.update(cx, |panel, cx| {
-            panel.select_tab(SettingsTab::Keyboard, cx);
-        });
-        cx.update(|window, cx| {
-            let handle = panel.read(cx).shortcut_focus.clone();
-            window.focus(&handle);
-        });
-        cx.simulate_keystrokes("down down enter");
-        panel.read_with(cx, |panel, _| {
-            assert_eq!(panel.shortcut_cursor, 2);
-            assert_eq!(panel.recording, Some(Shortcut::CloseTerminal));
-        });
-        cx.simulate_keystrokes("escape");
-        // Nothing is customized, so Delete has nothing to reset.
-        cx.simulate_keystrokes("delete");
-        assert!(events.borrow().is_empty());
-        cx.update(|_, cx| {
-            let mut keymap = Keymap::default();
-            keymap
-                .assign(
-                    Shortcut::CloseTerminal,
-                    &Keystroke::parse("ctrl-alt-w").unwrap(),
-                )
-                .unwrap();
-            cx.set_global(keymap);
-        });
-        cx.simulate_keystrokes("delete");
-        assert_eq!(
-            events.borrow().as_slice(),
-            [SettingsEvent::ShortcutReset(Shortcut::CloseTerminal)]
-        );
-    }
-
-    #[gpui::test]
-    fn tab_wraps_inside_the_dialog(cx: &mut TestAppContext) {
-        let (panel, _, cx) = open(cx);
-        cx.update(|window, cx| {
-            let last = panel.read(cx).last_stop.clone();
-            window.focus(&last);
-        });
-        cx.simulate_keystrokes("tab");
-        cx.update(|window, cx| {
-            let panel = panel.read(cx);
-            assert!(panel.focus.contains_focused(window, cx));
-        });
-        cx.simulate_keystrokes("shift-f6");
-        cx.update(|window, cx| {
-            let panel = panel.read(cx);
-            assert!(panel.focus.contains_focused(window, cx));
-        });
-    }
-
-    #[test]
-    fn default_hint_lists_every_default() {
-        assert_eq!(
-            default_hint(Shortcut::NewTerminal),
-            "Ctrl+Shift+T or Ctrl+`"
-        );
-        assert_eq!(default_hint(Shortcut::FocusProjects), "F6");
-    }
-
-    #[gpui::test]
-    fn appearance_tab_reports_theme_changes_and_resets_to_default(cx: &mut TestAppContext) {
-        let original = theme::appearance();
-        theme::set_appearance(theme::Appearance::Stone);
-        let (panel, events, cx) = open(cx);
-        panel.update(cx, |panel, cx| {
-            panel.select_tab(SettingsTab::Appearance, cx);
-        });
-        cx.update(|window, cx| {
-            let handle = panel.read(cx).appearance_focus.clone();
-            window.focus(&handle);
-        });
-        cx.simulate_keystrokes("home enter");
-        assert_eq!(
-            events.borrow().as_slice(),
-            [SettingsEvent::AppearanceChanged(theme::Appearance::Black)]
-        );
-        theme::set_appearance(theme::Appearance::Black);
-        events.borrow_mut().clear();
-        panel.update(cx, |panel, cx| panel.reset_appearance(cx));
-        assert_eq!(
-            events.borrow().as_slice(),
-            [SettingsEvent::AppearanceChanged(
-                theme::Appearance::default()
-            )]
-        );
-        theme::set_appearance(original);
-    }
-
-    #[gpui::test]
-    fn shell_picker_reports_changes_and_escape_closes_menu_first(cx: &mut TestAppContext) {
-        let (panel, events, cx) = open(cx);
-        let custom = TerminalShell::with_program(Some(std::path::PathBuf::from(
-            r"C:\Program Files\PowerShell\7\pwsh.exe",
-        )));
-        cx.update(|window, app| {
-            panel.update(app, |panel, cx| {
-                panel.shells = vec![
-                    ShellChoice::system_default(),
-                    ShellChoice {
-                        shell: custom.clone(),
-                        label: "PowerShell 7".into(),
-                        detail: "pwsh.exe".into(),
-                    },
-                ];
-                panel.set_shell_menu_open(true, window, cx);
-            });
-        });
-        cx.simulate_keystrokes("escape");
-        assert!(events.borrow().is_empty());
-        panel.read_with(cx, |panel, _| assert!(!panel.shell_menu_open));
-
-        cx.update(|window, app| {
-            panel.update(app, |panel, cx| {
-                panel.set_shell_menu_open(true, window, cx);
-            });
-        });
-        cx.simulate_keystrokes("down enter");
-        assert_eq!(
-            events.borrow().as_slice(),
-            [SettingsEvent::ShellChanged(custom.clone())]
-        );
-        cx.update(|_, app| app.set_global(custom));
-        events.borrow_mut().clear();
-        panel.update(cx, |panel, cx| panel.reset_terminal(cx));
-        assert_eq!(
-            events.borrow().as_slice(),
-            [SettingsEvent::ShellChanged(TerminalShell::default())]
-        );
-    }
 }

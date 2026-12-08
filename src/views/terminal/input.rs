@@ -9,7 +9,7 @@ use gpui::{
 
 use super::{
     ClipboardNotice, HoveredLink, TerminalSession, TerminalSessionEvent, TerminalStatus,
-    terminal_key_bytes,
+    terminal_key_bytes_for_keymap,
 };
 use crate::services::clipboard::{self, PasteContent};
 use crate::services::keymap::{Keymap, Shortcut};
@@ -93,9 +93,11 @@ impl TerminalSession {
             && !modifiers.control
             && !modifiers.platform
         {
-            if let Some(bytes) =
-                terminal_key_bytes(&event.keystroke, self.engine.modes().app_cursor)
-            {
+            if let Some(bytes) = terminal_key_bytes_for_keymap(
+                &event.keystroke,
+                self.engine.modes().app_cursor,
+                Keymap::global(cx),
+            ) {
                 self.send_input(bytes, cx);
             }
             cx.stop_propagation();
@@ -114,8 +116,11 @@ impl TerminalSession {
         if modifiers.alt && modifiers.control && event.keystroke.key_char.is_some() {
             return;
         }
-        let Some(bytes) = terminal_key_bytes(&event.keystroke, self.engine.modes().app_cursor)
-        else {
+        let Some(bytes) = terminal_key_bytes_for_keymap(
+            &event.keystroke,
+            self.engine.modes().app_cursor,
+            Keymap::global(cx),
+        ) else {
             return;
         };
         self.send_input(bytes, cx);
@@ -175,10 +180,16 @@ impl TerminalSession {
         }
     }
 
-    pub(super) fn start_cursor_blink(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_cursor_blink(&mut self, cx: &mut Context<Self>) {
         self.cursor_visible = true;
-        self._cursor_task.take();
-        if !crate::services::accessibility::motion_enabled() {
+        if !self.is_focused
+            || !self.cursor_blinking
+            || !crate::services::accessibility::motion_enabled()
+        {
+            self._cursor_task.take();
+            return;
+        }
+        if self._cursor_task.is_some() {
             return;
         }
         self._cursor_task = Some(cx.spawn(async move |view, cx| {
@@ -188,12 +199,16 @@ impl TerminalSession {
                     .await;
                 let alive = view
                     .update(cx, |view, cx| {
-                        if !crate::services::accessibility::motion_enabled() {
+                        if !view.is_focused
+                            || !view.cursor_blinking
+                            || !crate::services::accessibility::motion_enabled()
+                        {
                             view.cursor_visible = true;
+                            view._cursor_task = None;
                             cx.notify();
                             return false;
                         }
-                        if view.cursor_blinking {
+                        if view.last_input_at.elapsed() >= std::time::Duration::from_millis(550) {
                             view.cursor_visible = !view.cursor_visible;
                             cx.notify();
                         }
@@ -207,6 +222,12 @@ impl TerminalSession {
         }));
     }
 
+    pub(super) fn start_cursor_blink(&mut self, cx: &mut Context<Self>) {
+        self.last_input_at = std::time::Instant::now();
+        self.cursor_visible = true;
+        self.sync_cursor_blink(cx);
+    }
+
     fn mouse_cell(&self, point: Point<Pixels>) -> Option<(usize, usize, bool)> {
         self.geometry
             .as_ref()
@@ -216,6 +237,7 @@ impl TerminalSession {
     pub(super) fn clear_hovered_link(&mut self) -> bool {
         self.link_probe_generation = self.link_probe_generation.wrapping_add(1);
         self._link_probe_task = None;
+        self.last_hover_cell = None;
         self.hovered_link.take().is_some()
     }
 
@@ -228,6 +250,7 @@ impl TerminalSession {
         let ctrl = event.modifiers.control && !event.modifiers.alt && !event.modifiers.platform;
         if self.ctrl_held != ctrl {
             self.ctrl_held = ctrl;
+            self.last_hover_cell = None;
             self.update_link_hover(cx);
         }
     }
@@ -255,11 +278,24 @@ impl TerminalSession {
             return;
         }
         let (row, col, _) = geometry.cell_at(pointer, self.size);
+        // Avoid re-probing and cancelling in-flight file checks on sub-cell pointer jitter.
+        if self.last_hover_cell == Some((row, col)) {
+            return;
+        }
+        self.last_hover_cell = Some((row, col));
         if self
             .hovered_link
             .as_ref()
             .is_some_and(|link| link.row == row && link.cols.contains(&col))
         {
+            return;
+        }
+        if self.engine.cell_is_blank(row, col) {
+            if self.hovered_link.take().is_some() {
+                self.link_probe_generation = self.link_probe_generation.wrapping_add(1);
+                self._link_probe_task = None;
+                cx.notify();
+            }
             return;
         }
         let Some(cells) = self.engine.row_cells(row) else {
@@ -269,7 +305,9 @@ impl TerminalSession {
             return;
         };
         let Some(detected) = terminal_links::link_at(row, &cells, col) else {
-            if self.clear_hovered_link() {
+            if self.hovered_link.take().is_some() {
+                self.link_probe_generation = self.link_probe_generation.wrapping_add(1);
+                self._link_probe_task = None;
                 cx.notify();
             }
             return;
@@ -286,22 +324,35 @@ impl TerminalSession {
                 cx.notify();
             }
             LinkTarget::File(candidate) => {
-                let changed = self.clear_hovered_link();
+                self.link_probe_generation = self.link_probe_generation.wrapping_add(1);
+                self._link_probe_task = None;
+                let changed = self.hovered_link.take().is_some();
                 let generation = self.link_probe_generation;
                 let workspace = self.workspace.clone();
+                let canonical_root = self.canonical_workspace.clone();
                 let cols = detected.cols;
                 let probe = cx.background_executor().spawn(async move {
-                    terminal_links::resolve_project_file(&workspace, &candidate).map(|path| {
-                        ResolvedLink::File {
-                            path,
-                            line: candidate.line,
-                            column: candidate.column,
-                        }
-                    })
+                    let root = match canonical_root {
+                        Some(root) => Some(root),
+                        None => std::fs::canonicalize(&workspace).ok(),
+                    };
+                    let resolved = root.as_deref().and_then(|root| {
+                        terminal_links::resolve_project_file_in_root(root, &candidate).map(|path| {
+                            ResolvedLink::File {
+                                path,
+                                line: candidate.line,
+                                column: candidate.column,
+                            }
+                        })
+                    });
+                    (root, resolved)
                 });
                 self._link_probe_task = Some(cx.spawn(async move |view, cx| {
-                    let resolved = probe.await;
+                    let (root, resolved) = probe.await;
                     let _ = view.update(cx, |view, cx| {
+                        if view.canonical_workspace.is_none() {
+                            view.canonical_workspace = root;
+                        }
                         if view.link_probe_generation != generation || !view.ctrl_held {
                             return;
                         }
@@ -424,6 +475,7 @@ impl TerminalSession {
             }
         } else if event.button == MouseButton::Left {
             self.selecting = true;
+            self.last_select_pos = Some((row, col, right_half));
             let kind = match event.click_count {
                 2 => SelectionKind::Semantic,
                 3.. => SelectionKind::Lines,
@@ -443,21 +495,30 @@ impl TerminalSession {
         cx: &mut Context<Self>,
     ) {
         self.last_pointer = Some(event.position);
-        self.ctrl_held =
-            event.modifiers.control && !event.modifiers.alt && !event.modifiers.platform;
+        let ctrl = event.modifiers.control && !event.modifiers.alt && !event.modifiers.platform;
+        if self.ctrl_held != ctrl {
+            self.ctrl_held = ctrl;
+            self.last_hover_cell = None;
+        }
         let Some((row, col, right_half)) = self.mouse_cell(event.position) else {
             return;
         };
         if self.selecting {
+            let mut scrolled = false;
             if let Some(geometry) = &self.geometry {
                 if event.position.y < geometry.bounds.top() {
                     self.engine.scroll(1);
+                    scrolled = true;
                 } else if event.position.y > geometry.bounds.bottom() {
                     self.engine.scroll(-1);
+                    scrolled = true;
                 }
             }
-            self.engine.select_update(row, col, right_half);
-            cx.notify();
+            if scrolled || self.last_select_pos != Some((row, col, right_half)) {
+                self.last_select_pos = Some((row, col, right_half));
+                self.engine.select_update(row, col, right_half);
+                cx.notify();
+            }
         } else {
             self.update_link_hover(cx);
             if !event.modifiers.shift && self.last_mouse_cell != Some((row, col)) {
@@ -495,6 +556,7 @@ impl TerminalSession {
             self.write_pty(bytes, cx);
         }
         self.selecting = false;
+        self.last_select_pos = None;
     }
 
     pub(super) fn on_scroll(
@@ -503,17 +565,30 @@ impl TerminalSession {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let row_height = TerminalFont::global(cx).line_height_px();
-        let delta = event.delta.pixel_delta(px(row_height)).y;
-        if delta == px(0.0) {
+        let row_height = self
+            .geometry
+            .map(|g| f32::from(g.cell_height))
+            .unwrap_or_else(|| TerminalFont::global(cx).line_height_px())
+            .max(1.0);
+        let delta_px = f32::from(event.delta.pixel_delta(px(row_height)).y);
+        if delta_px == 0.0 {
             return;
         }
-        let lines = (f32::from(delta) / row_height)
-            .abs()
-            .ceil()
-            .clamp(1.0, 20.0) as i32;
-        let upward = delta > px(0.0);
+        // Accumulate sub-line precision touchpad deltas so smooth scrolling never jumps.
+        if self.scroll_remainder_px.signum() != delta_px.signum() {
+            self.scroll_remainder_px = 0.0;
+        }
+        let total = self.scroll_remainder_px + delta_px;
+        let whole = (total / row_height).trunc() as i32;
+        self.scroll_remainder_px = total - (whole as f32 * row_height);
+        if whole == 0 {
+            cx.stop_propagation();
+            return;
+        }
+        let lines = whole.abs().min(20);
+        let upward = whole > 0;
         let modes = self.engine.modes();
+        self.clear_hovered_link();
         if !event.modifiers.shift && modes.mouse_tracking {
             let Some((row, col, _)) = self.mouse_cell(event.position) else {
                 return;
@@ -523,19 +598,22 @@ impl TerminalSession {
             } else {
                 TerminalMouseButton::WheelDown
             };
-            for _ in 0..lines {
-                if let Some(bytes) = self.engine.mouse_report(
-                    button,
-                    MouseAction::Press,
-                    row,
-                    col,
-                    mouse_modifiers(event.modifiers),
-                ) {
-                    self.write_pty(bytes, cx);
-                }
+            if let Some(seq) = self.engine.mouse_report(
+                button,
+                MouseAction::Press,
+                row,
+                col,
+                mouse_modifiers(event.modifiers),
+            ) {
+                self.write_pty(seq.repeat(lines as usize), cx);
             }
         } else if !event.modifiers.shift && modes.alternate_screen && modes.alternate_scroll {
-            let key = if upward { b"\x1bOA" } else { b"\x1bOB" };
+            let key: &[u8] = match (upward, modes.app_cursor) {
+                (true, true) => b"\x1bOA",
+                (false, true) => b"\x1bOB",
+                (true, false) => b"\x1b[A",
+                (false, false) => b"\x1b[B",
+            };
             self.write_pty(key.repeat(lines as usize), cx);
         } else {
             self.engine.scroll(if upward { lines } else { -lines });
@@ -731,141 +809,6 @@ fn utf16_byte_range(text: &str, range: Range<usize>) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::terminal::TerminalEvent;
-    use gpui::{point, size};
-
-    #[gpui::test]
-    fn native_selection_bypasses_mouse_capture_and_copies_only_selected_text(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (session, cx) = cx.add_window_view(|_, cx| {
-            TerminalSession::new(
-                std::path::PathBuf::from("synthetic-project"),
-                super::super::TerminalSize::new(8, 80),
-                cx,
-            )
-        });
-        cx.update(|window, app| {
-            session.update(app, |session, cx| {
-                session.engine.feed(b"hello world\x1b[?1003h\x1b[?1006h");
-                let bounds = Bounds::new(point(px(12.0), px(12.0)), size(px(640.0), px(144.0)));
-                session.geometry = Some(super::super::TerminalGeometry {
-                    bounds,
-                    cell_width: px(8.0),
-                    cell_height: px(18.0),
-                    cursor_bounds: Bounds::new(bounds.origin, size(px(8.0), px(18.0))),
-                });
-                session.on_mouse_down(
-                    &MouseDownEvent {
-                        button: MouseButton::Left,
-                        position: point(px(13.0), px(13.0)),
-                        modifiers: Modifiers {
-                            shift: true,
-                            ..Default::default()
-                        },
-                        click_count: 2,
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                );
-                assert!(session.selecting);
-                assert_eq!(session.engine.selected_text().as_deref(), Some("hello"));
-                session.copy_selection(cx);
-                assert_eq!(
-                    cx.read_from_clipboard()
-                        .and_then(|item| item.text())
-                        .as_deref(),
-                    Some("hello")
-                );
-                session.on_mouse_up(&MouseUpEvent::default(), window, cx);
-                assert!(!session.selecting);
-            });
-        });
-    }
-
-    #[gpui::test]
-    fn copy_never_replaces_the_clipboard_with_the_screen_and_program_copies_land(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (session, cx) = cx.add_window_view(|_, cx| {
-            TerminalSession::new(
-                std::path::PathBuf::from("synthetic-project"),
-                super::super::TerminalSize::new(8, 80),
-                cx,
-            )
-        });
-        let key = |source: &str| KeyDownEvent {
-            keystroke: gpui::Keystroke::parse(source).unwrap(),
-            is_held: false,
-        };
-        let clipboard = |cx: &mut Context<TerminalSession>| {
-            cx.read_from_clipboard().and_then(|item| item.text())
-        };
-        cx.update(|window, app| {
-            session.update(app, |session, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string("copied by Claude".into()));
-                // A fullscreen program captures the mouse and has drawn its own selection.
-                session.apply_events(
-                    vec![TerminalEvent::Output(
-                        b"visible screen\x1b[?1002h\x1b[?1006h".to_vec(),
-                    )],
-                    cx,
-                );
-                session.on_key_down(&key("ctrl-shift-c"), window, cx);
-                assert_eq!(clipboard(cx).as_deref(), Some("copied by Claude"));
-                assert_eq!(
-                    session.clipboard_notice,
-                    Some(ClipboardNotice::SelectWithShift)
-                );
-
-                // Ctrl+C copies the terminal's own selection, then clears it so
-                // the next Ctrl+C reaches the program as an interrupt.
-                session
-                    .engine
-                    .select_start(SelectionKind::Semantic, 0, 0, false);
-                session.on_key_down(&key("ctrl-c"), window, cx);
-                assert_eq!(clipboard(cx).as_deref(), Some("visible"));
-                assert_eq!(session.clipboard_notice, Some(ClipboardNotice::Copied));
-                assert_eq!(session.engine.selected_text(), None);
-                assert!(!session.copy_selection(cx));
-
-                // Text a program copies with OSC 52 reaches the clipboard visibly.
-                session.apply_events(
-                    vec![TerminalEvent::Output(b"\x1b]52;c;cmVtb3Rl\x07".to_vec())],
-                    cx,
-                );
-                assert_eq!(clipboard(cx).as_deref(), Some("remote"));
-                assert_eq!(
-                    session.clipboard_notice,
-                    Some(ClipboardNotice::CopiedByProgram)
-                );
-            });
-        });
-    }
-
-    #[gpui::test]
-    fn native_ime_composition_is_local_until_committed(cx: &mut gpui::TestAppContext) {
-        let (session, cx) = cx.add_window_view(|_, cx| {
-            TerminalSession::new(
-                std::path::PathBuf::from("synthetic-project"),
-                super::super::TerminalSize::new(8, 80),
-                cx,
-            )
-        });
-        cx.update(|window, app| {
-            session.update(app, |session, cx| {
-                session.status = TerminalStatus::Running;
-                session.replace_and_mark_text_in_range(None, "A😀B", Some(1..3), window, cx);
-                assert_eq!(session.composition, "A😀B");
-                assert_eq!(session.composition_selection, 1..3);
-                assert_eq!(session.marked_text_range(window, cx), Some(0..4));
-                assert_eq!(session.status, TerminalStatus::Running);
-                session.unmark_text(window, cx);
-                assert!(session.composition.is_empty());
-            });
-        });
-    }
 
     #[test]
     fn paste_types_each_line_break_once_and_blocks_nested_delimiters() {

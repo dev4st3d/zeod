@@ -1,7 +1,7 @@
 //! Bounded Git inspection and explicit, non-forced local branch switching.
 
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -394,6 +394,15 @@ fn run_git(root: &Path, args: &[OsString]) -> Result<CommandOutput, GitError> {
     run_git_with_input(root, args, None, COMMAND_TIMEOUT)
 }
 
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn run_git_with_input(
     root: &Path,
     args: &[OsString],
@@ -432,41 +441,23 @@ fn run_git_with_input(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW keeps background reads unobtrusive.
     }
-    let mut child = command.spawn().map_err(|error| {
+    let mut child = ChildGuard(command.spawn().map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             GitError::Unavailable
         } else {
             GitError::ReadFailed
         }
-    })?;
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(GitError::ReadFailed);
-    };
-    let Some(stderr) = child.stderr.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(GitError::ReadFailed);
-    };
+    })?);
+    let stdout = child.0.stdout.take().ok_or(GitError::ReadFailed)?;
+    let stderr = child.0.stderr.take().ok_or(GitError::ReadFailed)?;
     let input_writer = match input {
         Some(bytes) => {
-            let Some(mut stdin) = child.stdin.take() else {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(GitError::ReadFailed);
-            };
-            match thread::Builder::new()
+            let mut stdin = child.0.stdin.take().ok_or(GitError::ReadFailed)?;
+            let writer = thread::Builder::new()
                 .name("zeod-git-input".into())
                 .spawn(move || stdin.write_all(&bytes))
-            {
-                Ok(writer) => Some(writer),
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(GitError::ReadFailed);
-                }
-            }
+                .map_err(|_| GitError::ReadFailed)?;
+            Some(writer)
         }
         None => None,
     };
@@ -477,30 +468,19 @@ fn run_git_with_input(
         .spawn({
             let exceeded = Arc::clone(&output_exceeded);
             move || read_pipe(stdout, MAX_OUTPUT_BYTES, &exceeded)
-        });
-    let output_reader = match output_reader {
-        Ok(reader) => reader,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(GitError::ReadFailed);
-        }
-    };
-    let error_reader = thread::Builder::new().name("zeod-git-error".into()).spawn({
-        let exceeded = Arc::clone(&error_exceeded);
-        move || read_pipe(stderr, 16 * 1024, &exceeded)
-    });
-    let error_reader = match error_reader {
-        Ok(reader) => reader,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(GitError::ReadFailed);
-        }
-    };
+        })
+        .map_err(|_| GitError::ReadFailed)?;
+    let error_reader = thread::Builder::new()
+        .name("zeod-git-error".into())
+        .spawn({
+            let exceeded = Arc::clone(&error_exceeded);
+            move || read_pipe(stderr, 16 * 1024, &exceeded)
+        })
+        .map_err(|_| GitError::ReadFailed)?;
     let started = Instant::now();
+    let mut poll_ms = 1u64;
     let completion = loop {
-        match child.try_wait() {
+        match child.0.try_wait() {
             Ok(Some(status)) => break Ok(status.success()),
             Ok(None) => {}
             Err(_) => break Err(GitError::ReadFailed),
@@ -514,13 +494,14 @@ fn run_git_with_input(
         if started.elapsed() >= timeout {
             break Err(GitError::TimedOut);
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(10);
     };
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     let success = completion?;
     // A descendant inheriting a pipe must not extend the command deadline.
     // Dropping unfinished handles detaches their readers instead of blocking the UI worker.
+    let mut drain_ms = 1u64;
     while !output_reader.is_finished()
         || !error_reader.is_finished()
         || input_writer
@@ -530,7 +511,8 @@ fn run_git_with_input(
         if started.elapsed() >= timeout {
             return Err(GitError::TimedOut);
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(drain_ms));
+        drain_ms = (drain_ms * 2).min(10);
     }
     let bytes = output_reader
         .join()
@@ -555,6 +537,12 @@ fn run_git_with_input(
         success,
         truncated: output_exceeded.load(Ordering::Acquire),
     })
+}
+
+fn literal(path: &Path) -> OsString {
+    let mut value = OsString::from(":(literal)");
+    value.push(path);
+    value
 }
 
 fn args(values: &[&str]) -> Vec<OsString> {
@@ -671,10 +659,35 @@ fn parse_status(root: &Path, bytes: &[u8], mut truncated: bool) -> Result<GitSta
     })
 }
 
-pub(crate) fn read_status(root: &Path) -> Result<GitStatus, GitError> {
-    let project_root = fs_root(root)?;
+fn count_text_lines(path: &Path) -> Option<usize> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file()
+        || metadata.len() > super::project_files::MAX_TEXT_BYTES as u64
+    {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(super::project_files::MAX_TEXT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > super::project_files::MAX_TEXT_BYTES {
+        return None;
+    }
+    let content = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let text = std::str::from_utf8(content).ok()?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t' | '\u{c}'))
+    {
+        return None;
+    }
+    Some(text.lines().count())
+}
+
+fn repository_toplevel(project_root: &Path) -> Result<PathBuf, GitError> {
     let repository = checked_output(run_git(
-        &project_root,
+        project_root,
         &args(&["rev-parse", "--show-toplevel"]),
     )?)?;
     let repository_path = path_from_bytes(
@@ -683,39 +696,89 @@ pub(crate) fn read_status(root: &Path) -> Result<GitStatus, GitError> {
             .strip_suffix(b"\n")
             .unwrap_or(&repository.bytes),
     )?;
-    let repository_root = fs_root(&repository_path)?;
-    let output = checked_output(run_git(
-        &project_root,
-        &args(&[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--branch",
-            "--untracked-files=all",
-            "--",
-            ".",
-        ]),
-    )?)?;
-    let mut status = parse_status(&repository_root, &output.bytes, output.truncated)?;
+    fs_root(&repository_path)
+}
+
+fn read_status_in(
+    project_root: &Path,
+    repository_root: &Path,
+    include_ignored: bool,
+) -> Result<GitStatus, GitError> {
+    let (output, preloaded_ignored) = if include_ignored {
+        thread::scope(|scope| {
+            let status_task = scope.spawn(|| {
+                checked_output(run_git(
+                    project_root,
+                    &args(&[
+                        "status",
+                        "--porcelain=v1",
+                        "-z",
+                        "--branch",
+                        "--untracked-files=all",
+                        "--",
+                        ".",
+                    ]),
+                )?)
+            });
+            let ignored_task = scope.spawn(|| read_ignored(project_root).unwrap_or_default());
+            let output = status_task.join().map_err(|_| GitError::ReadFailed)??;
+            let ignored = ignored_task.join().unwrap_or_default();
+            Ok::<_, GitError>((output, ignored))
+        })?
+    } else {
+        let output = checked_output(run_git(
+            project_root,
+            &args(&[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--branch",
+                "--untracked-files=all",
+                "--",
+                ".",
+            ]),
+        )?)?;
+        (output, Vec::new())
+    };
+    let mut status = parse_status(repository_root, &output.bytes, output.truncated)?;
     status
         .entries
-        .retain(|entry| entry.path.starts_with(&project_root));
+        .retain(|entry| entry.path.starts_with(project_root));
     for entry in &mut status.entries {
         entry.relative_path = entry
             .path
-            .strip_prefix(&project_root)
+            .strip_prefix(project_root)
             .map_err(|_| GitError::InvalidPath)?
             .to_path_buf();
     }
-    // Two bounded reads cover the entire project, including staged-only changes.
-    // Statistics are optional so binary files or unavailable counts stay honest.
-    let working_stats = read_numstat(&project_root, false);
-    let staged_stats = read_numstat(&project_root, true);
+    let has_unstaged = status
+        .entries
+        .iter()
+        .any(|entry| !entry.untracked && !entry.conflicted && entry.unstaged());
+    let has_staged = status
+        .entries
+        .iter()
+        .any(|entry| !entry.untracked && !entry.conflicted && entry.staged());
+    // Skip numstat spawns completely when there are no tracked unstaged/staged changes,
+    // and run both sides concurrently when both exist.
+    let (working_stats, staged_stats) = match (has_unstaged, has_staged) {
+        (false, false) => (Ok(HashMap::new()), Ok(HashMap::new())),
+        (true, false) => (read_numstat(project_root, false), Ok(HashMap::new())),
+        (false, true) => (Ok(HashMap::new()), read_numstat(project_root, true)),
+        (true, true) => thread::scope(|scope| {
+            let working = scope.spawn(|| read_numstat(project_root, false));
+            let staged = scope.spawn(|| read_numstat(project_root, true));
+            (
+                working.join().unwrap_or(Err(GitError::ReadFailed)),
+                staged.join().unwrap_or(Err(GitError::ReadFailed)),
+            )
+        }),
+    };
     for entry in &mut status.entries {
         if entry.untracked {
-            if let Ok(snapshot) = super::project_files::load_text_file(&project_root, &entry.path) {
+            if let Some(additions) = count_text_lines(&entry.path) {
                 let stats = GitLineStats {
-                    additions: snapshot.text.lines().count(),
+                    additions,
                     deletions: 0,
                 };
                 entry.working_stats = Some(stats);
@@ -760,9 +823,51 @@ pub(crate) fn read_status(root: &Path) -> Result<GitStatus, GitError> {
         }
         entry.line_stats = complete.then_some(total);
     }
-    // Ignore decoration is cosmetic, so an unreadable list leaves rows undimmed.
-    status.ignored = read_ignored(&project_root).unwrap_or_default();
+    status.ignored = preloaded_ignored;
     Ok(status)
+}
+
+pub(crate) fn read_status(root: &Path) -> Result<GitStatus, GitError> {
+    let project_root = fs_root(root)?;
+    let repository_root = repository_toplevel(&project_root)?;
+    read_status_in(&project_root, &repository_root, true)
+}
+
+/// Reads status, local branches, and repository metadata concurrently while sharing
+/// a single repository-root check and branch/upstream ref query.
+pub(crate) fn read_panel_snapshot(
+    root: &Path,
+) -> Result<(GitStatus, Vec<String>, workflow::Repository), (bool, String)> {
+    let project_root = fs_root(root).map_err(|error| (false, error.to_string()))?;
+    let repository_root = repository_toplevel(&project_root)
+        .map_err(|error| (error == GitError::NotRepository, error.to_string()))?;
+    let (status, ignored, branch_info, repo_parts) = thread::scope(|scope| {
+        let status = scope.spawn(|| read_status_in(&project_root, &repository_root, false));
+        let ignored = scope.spawn(|| read_ignored(&project_root).unwrap_or_default());
+        let branch_info = scope.spawn(|| workflow::branches_and_upstreams(&repository_root));
+        let repo_parts = scope.spawn(|| workflow::read_repository_parts(&repository_root));
+        (
+            status.join().unwrap_or(Err(GitError::ReadFailed)),
+            ignored.join().unwrap_or_default(),
+            branch_info
+                .join()
+                .unwrap_or_else(|_| Err(GitError::ReadFailed.to_string())),
+            repo_parts
+                .join()
+                .unwrap_or_else(|_| Err(GitError::ReadFailed.to_string())),
+        )
+    });
+    let mut status =
+        status.map_err(|error| (error == GitError::NotRepository, error.to_string()))?;
+    status.ignored = ignored;
+    let (branches, mut upstreams) = branch_info.map_err(|error| (false, error))?;
+    let repository = workflow::finish_repository(
+        repository_root,
+        repo_parts.map_err(|e| (false, e))?,
+        &mut upstreams,
+    )
+    .map_err(|error| (false, error))?;
+    Ok((status, branches, repository))
 }
 
 fn read_ignored(root: &Path) -> Result<Vec<PathBuf>, GitError> {
@@ -899,12 +1004,9 @@ pub(crate) fn file_diff(root: &Path, path: &Path, kind: DiffKind) -> Result<GitD
         arguments.push("--cached".into());
     }
     arguments.push("--".into());
-    arguments.push(OsStr::new(":(literal)").to_os_string());
     // Literal pathspecs prevent filenames containing '*' or ':' from selecting
     // unrelated files. Prefix and path must be one argument.
-    if let Some(argument) = arguments.last_mut() {
-        argument.push(path);
-    }
+    arguments.push(literal(path));
     let output = checked_output(run_git(&root, &arguments)?)?;
     Ok(GitDiff {
         text: String::from_utf8_lossy(&output.bytes).into_owned(),
@@ -1060,7 +1162,7 @@ mod tests {
     #[test]
     fn numstat_preserves_special_paths_and_distinguishes_binary_files() {
         let stats = parse_numstat(
-            b"12\t4\tsrc/a\tfile.rs\0-\t-\timage.png\00\t0\t\0old.rs\0new\nname.rs\0",
+            b"12\t4\tsrc/a\tfile.rs\0-\t-\timage.png\x000\t0\t\0old.rs\0new\nname.rs\0",
         )
         .unwrap();
         assert_eq!(

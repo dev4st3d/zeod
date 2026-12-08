@@ -7,12 +7,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::atomic_file::{invalid_data, load_json, save_json};
+use crate::theme::terminal_manager::TITLEBAR_HEIGHT;
+
 pub(crate) const MIN_WINDOW_WIDTH: f32 = 800.0;
 pub(crate) const MIN_WINDOW_HEIGHT: f32 = 540.0;
 pub(crate) const DEFAULT_WINDOW_WIDTH: f32 = 1440.0;
 pub(crate) const DEFAULT_WINDOW_HEIGHT: f32 = 900.0;
 
-const TITLEBAR_BAND_HEIGHT: f32 = 40.0;
 const MIN_VISIBLE_TITLEBAR_WIDTH: f32 = 120.0;
 const MIN_VISIBLE_TITLEBAR_HEIGHT: f32 = 24.0;
 const WINDOW_STATE_VERSION: u32 = 1;
@@ -85,7 +87,7 @@ pub(crate) fn resolve_window_bounds(
     primary: Rect,
 ) -> (Rect, WindowMode) {
     if let Some(saved) = saved.filter(|saved| saved.is_valid()) {
-        let titlebar = Rect::new(saved.x, saved.y, saved.width, TITLEBAR_BAND_HEIGHT);
+        let titlebar = Rect::new(saved.x, saved.y, saved.width, TITLEBAR_HEIGHT);
         let visible = displays.iter().any(|display| {
             let (w, h) = titlebar.overlap_area(*display);
             w >= MIN_VISIBLE_TITLEBAR_WIDTH && h >= MIN_VISIBLE_TITLEBAR_HEIGHT
@@ -136,134 +138,28 @@ struct StoredWindowState {
     window: SavedWindow,
 }
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
 pub(crate) fn load(path: &Path) -> io::Result<Option<SavedWindow>> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(stored) = load_json::<StoredWindowState>(path)? else {
+        return Ok(None);
     };
-    let stored: StoredWindowState = serde_json::from_slice(&bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if stored.version != WINDOW_STATE_VERSION {
-        return Err(invalid("Unsupported window state version"));
+        return Err(invalid_data("Unsupported window state version"));
     }
     if !stored.window.is_valid() {
-        return Err(invalid("Window bounds are out of range"));
+        return Err(invalid_data("Window bounds are out of range"));
     }
     Ok(Some(stored.window))
 }
 
 pub(crate) fn save(path: &Path, window: SavedWindow) -> io::Result<()> {
     if !window.is_valid() {
-        return Err(invalid("Window bounds are out of range"));
+        return Err(invalid_data("Window bounds are out of range"));
     }
-    let stored = StoredWindowState {
-        version: WINDOW_STATE_VERSION,
-        window,
-    };
-    let mut bytes = serde_json::to_vec_pretty(&stored)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    bytes.push(b'\n');
-    super::atomic_file::write(path, &bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
-
-    struct TestDirectory(PathBuf);
-
-    impl TestDirectory {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "zeod-window-state-{}-{}",
-                std::process::id(),
-                NEXT_TEST.fetch_add(1, Ordering::Relaxed),
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(fs::canonicalize(path).unwrap())
-        }
-    }
-
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn window_state_roundtrips_and_preserves_corrupt_files() {
-        let root = TestDirectory::new();
-        let path = root.0.join("window-state.json");
-        assert_eq!(load(&path).unwrap(), None);
-
-        let state = SavedWindow {
-            x: 120.0,
-            y: 80.0,
-            width: 1280.0,
-            height: 760.0,
-            mode: WindowMode::Maximized,
-        };
-        save(&path, state).unwrap();
-        assert_eq!(load(&path).unwrap(), Some(state));
-
-        for bytes in [
-            b"not json".as_slice(),
-            br#"{"version":2,"x":0,"y":0,"width":1000,"height":700,"mode":"windowed"}"#.as_slice(),
-            br#"{"version":1,"x":0,"y":0,"width":200,"height":200,"mode":"windowed"}"#.as_slice(),
-        ] {
-            fs::write(&path, bytes).unwrap();
-            assert_eq!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
-            assert_eq!(fs::read(&path).unwrap(), bytes);
-        }
-    }
-
-    #[test]
-    fn offscreen_saved_bounds_fall_back_to_primary_display() {
-        let primary = Rect::new(0.0, 0.0, 1920.0, 1080.0);
-        let secondary = Rect::new(1920.0, 0.0, 1920.0, 1080.0);
-        let saved = SavedWindow {
-            x: 2040.0,
-            y: 100.0,
-            width: 1200.0,
-            height: 720.0,
-            mode: WindowMode::Windowed,
-        };
-        // Both monitors attached -> restore exact saved bounds.
-        assert_eq!(
-            resolve_window_bounds(Some(saved), &[primary, secondary], primary),
-            (saved.rect(), WindowMode::Windowed)
-        );
-        // Secondary unplugged -> fall back to centered on primary.
-        let (fallback, mode) = resolve_window_bounds(Some(saved), &[primary], primary);
-        assert_eq!(mode, WindowMode::Windowed);
-        assert_eq!(fallback, Rect::new(240.0, 90.0, 1440.0, 900.0));
-    }
-
-    #[test]
-    fn launch_directory_skips_flags_and_resolves_valid_folders() {
-        let root = TestDirectory::new();
-        let sub = root.0.join("project-a");
-        fs::create_dir(&sub).unwrap();
-        let clean_sub = crate::services::paths::without_windows_verbatim_prefix(&sub);
-
-        let (initial, requested) = resolve_launch_directory(
-            [OsString::from("--flag"), OsString::from("project-a")],
-            &root.0,
-        );
-        assert_eq!(initial, clean_sub);
-        assert_eq!(requested, Some(clean_sub));
-
-        let (initial, requested) =
-            resolve_launch_directory([OsString::from("nonexistent")], &root.0);
-        assert_eq!(initial, root.0);
-        assert_eq!(requested, None);
-    }
+    save_json(
+        path,
+        &StoredWindowState {
+            version: WINDOW_STATE_VERSION,
+            window,
+        },
+    )
 }

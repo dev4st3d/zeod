@@ -17,3 +17,36 @@ pub(crate) mod terminal_links;
 pub(crate) mod terminal_shell;
 pub(crate) mod terminal_workspace;
 pub(crate) mod window_state;
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
+
+    pub(crate) struct TestDir(pub(crate) PathBuf);
+
+    impl TestDir {
+        pub(crate) fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "zeod-{prefix}-{}-{}",
+                std::process::id(),
+                NEXT_TEST.fetch_add(1, Ordering::Relaxed),
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(fs::canonicalize(&path).unwrap_or(path))
+        }
+
+        pub(crate) fn join(&self, path: impl AsRef<Path>) -> PathBuf {
+            self.0.join(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}

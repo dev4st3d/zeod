@@ -55,7 +55,7 @@ fn unbinding(shortcut: Shortcut, chord: &str) -> Option<KeyBinding> {
 fn has_chord(chords: &[Keystroke], chord: &Keystroke) -> bool {
     chords
         .iter()
-        .any(|other| other.modifiers == chord.modifiers && other.key == chord.key)
+        .any(|other| crate::services::keymap::same_chord(other, chord))
 }
 
 /// Bind the active chords of one shortcut. Used once at startup.
@@ -98,13 +98,13 @@ pub(crate) fn rebind(cx: &mut App, previous: &Keymap, current: &Keymap) {
         vacated.extend(
             before
                 .iter()
-                .filter(|chord| !has_chord(&after, chord))
+                .filter(|chord| !has_chord(after, chord))
                 .filter_map(|chord| unbinding(shortcut, &chord.unparse())),
         );
         added.extend(
             after
                 .iter()
-                .filter(|chord| !has_chord(&before, chord))
+                .filter(|chord| !has_chord(before, chord))
                 .filter_map(|chord| binding(shortcut, &chord.unparse())),
         );
     }

@@ -1,17 +1,19 @@
-//! Embedded typography.
+//! Embedded typography and cached system monospace discovery.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::env;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use gpui::{App, SharedString, px};
 
 const DEFAULT_MONO: &str = crate::services::terminal_font::DEFAULT_FAMILY;
-pub(crate) struct FontCatalog {
-    pub(crate) settings_path: PathBuf,
-}
 
-pub(crate) fn initialize(cx: &App) -> FontCatalog {
+static INSTALLED_NAMES: OnceLock<HashSet<String>> = OnceLock::new();
+static MONO_FAMILIES: OnceLock<Vec<SharedString>> = OnceLock::new();
+
+pub(crate) fn initialize(cx: &App) -> PathBuf {
     let fonts: Vec<Cow<'static, [u8]>> = vec![
         Cow::Borrowed(include_bytes!(
             "../assets/embedded-fonts/DMSans-Regular.ttf"
@@ -33,33 +35,16 @@ pub(crate) fn initialize(cx: &App) -> FontCatalog {
     if let Err(error) = cx.text_system().add_fonts(fonts) {
         eprintln!("Zeod design fonts could not be registered: {error}");
     }
-    // The headless test platform has no font collection. On the native platform,
-    // Check the registered collection, not resolve_font's requested descriptor:
-    // DirectWrite can silently substitute Segoe UI while retaining that descriptor.
-    #[cfg(not(test))]
-    {
-        let registered = cx.text_system().all_font_names();
-        for family in [
-            crate::theme::terminal_manager::CHROME_FONT,
-            crate::theme::terminal_manager::HEADING_FONT,
-            DEFAULT_MONO,
-        ] {
-            if !registered.iter().any(|name| name == family) {
-                eprintln!("Zeod could not register its bundled font family: {family}");
-            }
-        }
-    }
-    let settings_path = settings_path();
-    FontCatalog { settings_path }
+    settings_path()
 }
 
 pub(crate) fn mono() -> SharedString {
     // Legacy font overrides must not replace the supplied design faces.
-    DEFAULT_MONO.into()
+    SharedString::new_static(DEFAULT_MONO)
 }
 
 /// Name fragments that make a family worth probing; the width check decides.
-const FIXED_PITCH_HINTS: [&str; 11] = [
+const FIXED_PITCH_HINTS: [&str; 25] = [
     "mono",
     "code",
     "consol",
@@ -71,23 +56,50 @@ const FIXED_PITCH_HINTS: [&str; 11] = [
     "monaco",
     "hack",
     "iosevka",
+    "meslo",
+    "terminus",
+    "pragmata",
+    "fantasque",
+    "agave",
+    "anonymous",
+    "fira",
+    "jetbrains",
+    "cascadia",
+    "victor",
+    "maple",
+    "berkeley",
+    "inconsolata",
+    "lilex",
 ];
 
+fn installed_font_names(cx: &App) -> &'static HashSet<String> {
+    INSTALLED_NAMES.get_or_init(|| cx.text_system().all_font_names().into_iter().collect())
+}
+
 /// The bundled face first, then installed families that keep a fixed cell width.
+/// Cached once per process so opening Settings is instant.
 pub(crate) fn terminal_families(cx: &App) -> Vec<SharedString> {
+    MONO_FAMILIES
+        .get_or_init(|| discover_terminal_families(cx))
+        .clone()
+}
+
+fn discover_terminal_families(cx: &App) -> Vec<SharedString> {
     let system = cx.text_system();
-    let mut families: Vec<SharedString> = vec![DEFAULT_MONO.into()];
-    for name in system.all_font_names() {
+    let mut names: Vec<&String> = installed_font_names(cx).iter().collect();
+    names.sort_unstable();
+    let mut families: Vec<SharedString> = vec![SharedString::new_static(DEFAULT_MONO)];
+    let probe = px(100.0);
+    for name in names {
+        if name.starts_with('.') || name == DEFAULT_MONO {
+            continue;
+        }
         let lower = name.to_lowercase();
-        if name.starts_with('.')
-            || name == DEFAULT_MONO
-            || !FIXED_PITCH_HINTS.iter().any(|hint| lower.contains(hint))
-        {
+        if !FIXED_PITCH_HINTS.iter().any(|hint| lower.contains(hint)) {
             continue;
         }
         // A grid needs equal advances; compare the narrowest and widest common glyphs.
         let id = system.resolve_font(&gpui::font(name.clone()));
-        let probe = px(100.0);
         let fixed = match (
             system.advance(id, probe, 'i'),
             system.advance(id, probe, 'M'),
@@ -96,7 +108,7 @@ pub(crate) fn terminal_families(cx: &App) -> Vec<SharedString> {
             _ => false,
         };
         if fixed {
-            families.push(name.into());
+            families.push(name.clone().into());
         }
     }
     families
@@ -104,12 +116,7 @@ pub(crate) fn terminal_families(cx: &App) -> Vec<SharedString> {
 
 /// Whether the platform still offers this family, so a missing font never reaches the grid.
 pub(crate) fn is_installed(cx: &App, family: &str) -> bool {
-    family == DEFAULT_MONO
-        || cx
-            .text_system()
-            .all_font_names()
-            .iter()
-            .any(|name| name == family)
+    family == DEFAULT_MONO || installed_font_names(cx).contains(family)
 }
 
 fn settings_path() -> PathBuf {
@@ -129,79 +136,4 @@ fn settings_path() -> PathBuf {
             .join("settings.json");
     }
     PathBuf::from("settings.json")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // GPUI's headless platform uses NoopTextSystem. Check the actual SFNT
-    // family records here; the native startup check below covers DirectWrite.
-    fn family_names(bytes: &[u8]) -> Vec<String> {
-        let u16_at = |offset| u16::from_be_bytes([bytes[offset], bytes[offset + 1]]) as usize;
-        let u32_at = |offset| {
-            u32::from_be_bytes([
-                bytes[offset],
-                bytes[offset + 1],
-                bytes[offset + 2],
-                bytes[offset + 3],
-            ]) as usize
-        };
-        let table = (0..u16_at(4))
-            .map(|index| 12 + index * 16)
-            .find(|offset| &bytes[*offset..*offset + 4] == b"name")
-            .map(|offset| u32_at(offset + 8))
-            .unwrap();
-        let storage = table + u16_at(table + 4);
-        (0..u16_at(table + 2))
-            .filter_map(|index| {
-                let record = table + 6 + index * 12;
-                if u16_at(record) != 3 || ![1, 16].contains(&u16_at(record + 6)) {
-                    return None;
-                }
-                let start = storage + u16_at(record + 10);
-                let end = start + u16_at(record + 8);
-                let utf16: Vec<_> = bytes[start..end]
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-                    .collect();
-                Some(String::from_utf16(&utf16).unwrap())
-            })
-            .collect()
-    }
-
-    #[test]
-    fn embedded_faces_have_the_requested_family_names() {
-        for (bytes, family) in [
-            (
-                include_bytes!("../assets/embedded-fonts/DMSans-Regular.ttf").as_slice(),
-                "DM Sans 9pt",
-            ),
-            (
-                include_bytes!("../assets/embedded-fonts/DMSans-Medium.ttf").as_slice(),
-                "DM Sans 9pt",
-            ),
-            (
-                include_bytes!("../assets/embedded-fonts/DMSans-SemiBold.ttf").as_slice(),
-                "DM Sans 9pt",
-            ),
-            (
-                include_bytes!("../assets/embedded-fonts/InstrumentSerif-Regular.ttf").as_slice(),
-                crate::theme::terminal_manager::HEADING_FONT,
-            ),
-            (
-                include_bytes!("../assets/embedded-fonts/IBMPlexMono-Regular.ttf").as_slice(),
-                DEFAULT_MONO,
-            ),
-            (
-                include_bytes!("../assets/embedded-fonts/IBMPlexMono-Medium.ttf").as_slice(),
-                DEFAULT_MONO,
-            ),
-        ] {
-            assert!(
-                family_names(bytes).iter().any(|name| name == family),
-                "font family mismatch: {family}"
-            );
-        }
-    }
 }

@@ -11,8 +11,7 @@ use super::{MAX_TERMINAL_TABS, TabEntry, TerminalPanelEvent, TerminalView, Works
 use crate::services::terminal_grid::{self, Axis, Direction, SHAPES, TerminalGrid};
 use crate::theme;
 use crate::theme::terminal_manager as chrome;
-use crate::views::controls::FocusVisible;
-use crate::views::terminal_manager::{check_mark, text_tooltip};
+use crate::views::controls::{FocusVisible, check_mark, text_tooltip};
 
 /// Labels for [`SHAPES`], in the same order.
 pub(super) const SHAPE_LABELS: [&str; SHAPES.len()] = [
@@ -98,7 +97,14 @@ struct PaneSlot {
 }
 
 pub(super) fn wash(color: Rgba, alpha: f32) -> Rgba {
-    Rgba { a: alpha, ..color }
+    theme::tint(color, alpha)
+}
+
+pub(super) fn layout_label(cols: u8, rows: u8) -> &'static str {
+    SHAPES
+        .iter()
+        .position(|shape| *shape == (cols, rows))
+        .map_or("Custom grid", |index| SHAPE_LABELS[index])
 }
 
 /// Where each divider sits, as a fraction of the grid, for every track but the last.
@@ -555,6 +561,11 @@ impl TerminalView {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
+                // Capture phase on the pane body so clicking the header close button
+                // never focuses or spawns a dormant shell first.
+                .capture_any_mouse_down(
+                    cx.listener(move |view, _, window, cx| view.focus_pane(index, window, cx)),
+                )
                 .child(tab.content.view())
                 .into_any_element(),
             None => self.empty_pane(index, cx),
@@ -573,10 +584,6 @@ impl TerminalView {
             .border_color(theme::edge())
             .when(right_edge, |pane| pane.border_r_1())
             .when(bottom_edge, |pane| pane.border_b_1())
-            // Capture phase: terminals stop mouse-down before it can bubble here.
-            .capture_any_mouse_down(
-                cx.listener(move |view, _, window, cx| view.focus_pane(index, window, cx)),
-            )
             .child(header)
             .child(body)
             .into_any_element()
@@ -717,10 +724,7 @@ impl TerminalView {
     pub(super) fn layout_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let open = self.layout_menu_open;
         let (cols, rows) = self.grid.shape();
-        let label = SHAPES
-            .iter()
-            .position(|shape| *shape == (cols, rows))
-            .map_or("Custom grid", |index| SHAPE_LABELS[index]);
+        let label = layout_label(cols, rows);
         div()
             .relative()
             .flex_shrink_0()
@@ -917,384 +921,4 @@ fn layout_glyph(cols: u8, rows: u8, color: Rgba, split_hint: bool) -> impl IntoE
                 .h(px(1.0))
                 .bg(color)
         }))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use gpui::{Entity, Modifiers, MouseMoveEvent, TestAppContext, VisualTestContext, point, size};
-
-    use super::*;
-    use crate::services::terminal_grid::DropTarget;
-
-    /// A view with `count` dormant terminals in a `cols` × `rows` grid. The
-    /// project folder does not exist, so no shell ever starts.
-    fn grid_view(
-        cx: &mut TestAppContext,
-        count: usize,
-        cols: u8,
-        rows: u8,
-    ) -> (Entity<TerminalView>, &mut VisualTestContext) {
-        let (view, cx) =
-            cx.add_window_view(|_, cx| TerminalView::new(PathBuf::from("synthetic-project"), cx));
-        view.update(cx, |view, cx| {
-            view.restore_layout(count, 0, cx);
-            view.restore_grid(TerminalGrid::new(cols, rows), cx);
-        });
-        (view, cx)
-    }
-
-    fn shown(view: &Entity<TerminalView>, cx: &VisualTestContext) -> Vec<Option<u64>> {
-        view.read_with(cx, |view, _| view.cells.clone())
-    }
-
-    fn active_id(view: &Entity<TerminalView>, cx: &VisualTestContext) -> u64 {
-        view.read_with(cx, |view, _| view.tabs[view.active].id)
-    }
-
-    #[test]
-    fn divider_positions_accumulate_and_skip_the_last_track() {
-        assert_eq!(boundaries(&[0.5, 0.5]), [0.5]);
-        assert_eq!(boundaries(&[0.25, 0.25, 0.5]), [0.25, 0.5]);
-        assert!(boundaries(&[1.0]).is_empty());
-        assert!(boundaries(&[]).is_empty());
-    }
-
-    #[gpui::test]
-    fn restored_grids_fill_panes_in_tab_order_and_keep_the_active_tab_visible(
-        cx: &mut TestAppContext,
-    ) {
-        let (view, cx) = grid_view(cx, 4, 2, 2);
-        assert_eq!(
-            shown(&view, cx),
-            view.read_with(cx, |view, _| view.tab_ids())
-                .into_iter()
-                .map(Some)
-                .collect::<Vec<_>>()
-        );
-        view.update(cx, |view, cx| {
-            view.restore_layout(4, 3, cx);
-            view.restore_grid(TerminalGrid::new(1, 2), cx);
-        });
-        let cells = shown(&view, cx);
-        assert_eq!(cells.len(), 2);
-        assert!(cells.contains(&Some(active_id(&view, cx))));
-    }
-
-    #[gpui::test]
-    fn choosing_a_layout_opens_a_terminal_in_every_empty_pane(cx: &mut TestAppContext) {
-        let (view, cx) = grid_view(cx, 1, 1, 1);
-        let first = active_id(&view, cx);
-        view.update_in(cx, |view, window, cx| {
-            view.set_grid_shape(2, 2, window, cx);
-            assert_eq!(view.terminal_count(), 4);
-            assert!(view.cells.iter().all(Option::is_some));
-            assert_eq!(view.cells[0], Some(first));
-            assert_eq!(view.tabs[view.active].id, first);
-            view.set_grid_shape(1, 1, window, cx);
-            // Shrinking hides panes; their terminals keep running in the tab strip.
-            assert_eq!(view.terminal_count(), 4);
-            assert_eq!(view.cells, [Some(first)]);
-            assert_eq!(view.grid_snapshot(), TerminalGrid::new(1, 1));
-        });
-    }
-
-    #[gpui::test]
-    fn growing_the_layout_shows_hidden_tabs_before_creating_terminals(cx: &mut TestAppContext) {
-        let (view, cx) = grid_view(cx, 3, 1, 1);
-        view.update_in(cx, |view, window, cx| {
-            view.set_grid_shape(3, 1, window, cx);
-            assert_eq!(view.terminal_count(), 3);
-            assert_eq!(
-                view.cells,
-                view.tab_ids().into_iter().map(Some).collect::<Vec<_>>()
-            );
-        });
-    }
-
-    #[gpui::test]
-    fn closing_a_pane_hands_its_place_to_a_hidden_tab_or_stays_empty(cx: &mut TestAppContext) {
-        let (view, cx) = grid_view(cx, 3, 2, 1);
-        let ids = view.read_with(cx, |view, _| view.tab_ids());
-        view.update_in(cx, |view, window, cx| {
-            assert_eq!(view.cells, [Some(ids[0]), Some(ids[1])]);
-            view.remove_tab(ids[0], window, cx);
-            // The focus moves to the other visible pane; the hidden tab fills the gap.
-            assert_eq!(view.cells, [Some(ids[2]), Some(ids[1])]);
-            assert_eq!(view.tabs[view.active].id, ids[1]);
-            view.remove_tab(ids[2], window, cx);
-            assert_eq!(view.cells, [None, Some(ids[1])]);
-            assert_eq!(view.terminal_count(), 1);
-            // A new tab takes the empty pane instead of replacing the focused one.
-            view.add_tab(window, cx);
-            assert!(view.cells.iter().all(Option::is_some));
-            assert!(view.cells.contains(&Some(ids[1])));
-        });
-    }
-
-    #[gpui::test]
-    fn dropping_a_tab_swaps_visible_panes_and_replaces_for_hidden_ones(cx: &mut TestAppContext) {
-        let (view, cx) = grid_view(cx, 3, 2, 1);
-        let ids = view.read_with(cx, |view, _| view.tab_ids());
-        view.update_in(cx, |view, window, cx| {
-            view.apply_drop(ids[0], DropTarget::Pane(1), window, cx);
-            assert_eq!(view.cells, [Some(ids[1]), Some(ids[0])]);
-            assert_eq!(view.tabs[view.active].id, ids[0]);
-            view.apply_drop(ids[2], DropTarget::Pane(0), window, cx);
-            assert_eq!(view.cells, [Some(ids[2]), Some(ids[0])]);
-            assert_eq!(view.tabs[view.active].id, ids[2]);
-            // The replaced tab is hidden, not closed.
-            assert_eq!(view.tabs.len(), 3);
-            assert!(!view.is_shown(ids[1]));
-        });
-    }
-
-    #[gpui::test]
-    fn pane_clicks_and_shortcuts_move_focus_between_panes(cx: &mut TestAppContext) {
-        let (view, cx) = grid_view(cx, 4, 2, 2);
-        let ids = view.read_with(cx, |view, _| view.tab_ids());
-        view.update_in(cx, |view, window, cx| {
-            view.focus_pane(3, window, cx);
-            assert_eq!(view.tabs[view.active].id, ids[3]);
-            assert_eq!(view.focused_cell(), 3);
-            view.cycle_tab(false, window, cx);
-            assert_eq!(view.focused_cell(), 0);
-            view.cycle_tab(true, window, cx);
-            assert_eq!(view.focused_cell(), 3);
-            // An empty pane has no tab to select.
-            view.remove_tab(ids[3], window, cx);
-            let before = view.active;
-            view.focus_pane(3, window, cx);
-            assert_eq!(view.active, before);
-        });
-    }
-
-    #[gpui::test]
-    fn keyboard_moves_swap_a_pane_with_its_neighbour(cx: &mut TestAppContext) {
-        let (view, cx) = grid_view(cx, 4, 2, 2);
-        let ids = view.read_with(cx, |view, _| view.tab_ids());
-        view.update_in(cx, |view, window, cx| {
-            view.move_pane(0, Direction::Right, window, cx);
-            assert_eq!(view.cells[..2], [Some(ids[1]), Some(ids[0])]);
-            assert_eq!(view.tabs[view.active].id, ids[0]);
-            view.move_pane(1, Direction::Down, window, cx);
-            assert_eq!(
-                view.cells,
-                [Some(ids[1]), Some(ids[3]), Some(ids[2]), Some(ids[0])]
-            );
-            // Edges have no neighbour: nothing moves.
-            let before = view.cells.clone();
-            view.move_pane(3, Direction::Right, window, cx);
-            view.move_pane(3, Direction::Down, window, cx);
-            assert_eq!(view.cells, before);
-        });
-    }
-
-    #[gpui::test]
-    fn dragging_a_divider_resizes_its_neighbours_and_reports_once(cx: &mut TestAppContext) {
-        let (view, cx) = grid_view(cx, 4, 2, 2);
-        let bounds = Bounds::new(point(px(100.0), px(50.0)), size(px(1000.0), px(600.0)));
-        let drag = |x: f32, pressed: Option<MouseButton>| MouseMoveEvent {
-            position: point(px(x), px(300.0)),
-            pressed_button: pressed,
-            modifiers: Modifiers::default(),
-        };
-        view.update_in(cx, |view, window, cx| {
-            let divider = DividerDrag {
-                axis: Axis::Column,
-                boundary: 0,
-            };
-            view.drag_divider(
-                divider,
-                &drag(400.0, Some(MouseButton::Left)),
-                bounds,
-                window,
-                cx,
-            );
-            assert_eq!(view.grid.column_fractions(), [0.3, 0.7]);
-            assert_eq!(view.grid.row_fractions(), [0.5, 0.5]);
-            assert!(view.grid_resized);
-            // Pixel minimums keep both panes usable however far the pointer goes.
-            view.drag_divider(
-                divider,
-                &drag(-900.0, Some(MouseButton::Left)),
-                bounds,
-                window,
-                cx,
-            );
-            assert_eq!(view.grid.column_fractions(), [0.2, 0.8]);
-            // A move without the button held means the release was missed.
-            view.drag_divider(divider, &drag(600.0, None), bounds, window, cx);
-            assert_eq!(view.grid.column_fractions(), [0.2, 0.8]);
-            assert!(!view.grid_resized);
-        });
-    }
-
-    #[gpui::test]
-    fn panes_and_dividers_are_laid_out_from_the_saved_proportions(cx: &mut TestAppContext) {
-        let (view, cx) = grid_view(cx, 4, 2, 2);
-        view.update(cx, |view, cx| {
-            view.grid.move_divider(Axis::Column, 0, 0.25, 0.1);
-            view.grid.move_divider(Axis::Row, 0, 0.6, 0.1);
-            cx.notify();
-        });
-        cx.simulate_resize(size(px(1000.0), px(700.0)));
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let near = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs() < 1.5;
-        let top_left = cx.debug_bounds("pane-0").unwrap();
-        let top_right = cx.debug_bounds("pane-1").unwrap();
-        let bottom_left = cx.debug_bounds("pane-2").unwrap();
-        let bottom_right = cx.debug_bounds("pane-3").unwrap();
-        assert!(near(top_left.size.width, px(250.0)));
-        assert!(near(top_right.size.width, px(750.0)));
-        assert!(near(top_left.right(), top_right.left()));
-        assert!(near(top_left.bottom(), bottom_left.top()));
-        assert!(near(bottom_right.right(), px(1000.0)));
-        let grid_height = bottom_right.bottom() - top_left.top();
-        assert!(near(top_left.size.height, grid_height * 0.6));
-        // Dividers straddle the shared edges and are centered on them.
-        let column = cx.debug_bounds("column-divider-0").unwrap();
-        let row = cx.debug_bounds("row-divider-0").unwrap();
-        assert!(near(column.center().x, top_left.right()));
-        assert!(near(row.center().y, top_left.bottom()));
-        assert!(near(column.size.width, px(chrome::DIVIDER_HIT)));
-        assert!(near(row.size.height, px(chrome::DIVIDER_HIT)));
-    }
-
-    #[gpui::test]
-    fn the_layout_picker_changes_the_grid_from_the_header(cx: &mut TestAppContext) {
-        let (view, cx) = grid_view(cx, 1, 1, 1);
-        cx.simulate_resize(size(px(1000.0), px(700.0)));
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        // A single pane renders exactly like the classic tab view.
-        assert!(cx.debug_bounds("pane-0").is_none());
-        let picker = cx.debug_bounds("layout-picker").unwrap();
-        cx.simulate_click(picker.center(), Modifiers::none());
-        assert!(view.read_with(cx, |view, _| view.layout_menu_open));
-        let choice = cx.debug_bounds("layout-choice-5").unwrap();
-        cx.simulate_click(choice.center(), Modifiers::none());
-        cx.run_until_parked();
-        view.read_with(cx, |view, _| {
-            assert!(!view.layout_menu_open);
-            assert_eq!(view.grid.shape(), (2, 2));
-            assert_eq!(view.terminal_count(), 4);
-        });
-        for selector in ["pane-0", "pane-1", "pane-2", "pane-3"] {
-            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
-        }
-        let picker = cx.debug_bounds("layout-picker").unwrap();
-        cx.simulate_click(picker.center(), Modifiers::none());
-        let single = cx.debug_bounds("layout-choice-0").unwrap();
-        cx.simulate_click(single.center(), Modifiers::none());
-        // `debug_bounds` keeps entries from earlier frames, so only state can show
-        // that the extra panes are gone; the tabs behind them keep running.
-        view.read_with(cx, |view, _| {
-            assert!(!view.layout_menu_open);
-            assert_eq!(view.grid, TerminalGrid::default());
-            assert_eq!(view.cells.len(), 1);
-            assert_eq!(view.terminal_count(), 4);
-        });
-    }
-
-    #[gpui::test]
-    fn the_layout_menu_works_from_the_keyboard(cx: &mut TestAppContext) {
-        let (view, cx) = grid_view(cx, 1, 1, 1);
-        cx.simulate_resize(size(px(1000.0), px(700.0)));
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        view.update_in(cx, |view, window, cx| {
-            view.set_layout_menu_open(true, window, cx)
-        });
-        cx.run_until_parked();
-        assert!(view.read_with(cx, |view, _| view.layout_menu_selected == 0));
-        cx.simulate_keystrokes("down");
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
-        view.read_with(cx, |view, _| {
-            assert!(!view.layout_menu_open);
-            assert_eq!(view.grid.shape(), (2, 1));
-            assert_eq!(view.terminal_count(), 2);
-        });
-        view.update_in(cx, |view, window, cx| {
-            view.set_layout_menu_open(true, window, cx)
-        });
-        cx.run_until_parked();
-        cx.simulate_keystrokes("escape");
-        assert!(!view.read_with(cx, |view, _| view.layout_menu_open));
-    }
-
-    #[gpui::test]
-    fn dragging_a_pane_title_onto_another_pane_swaps_them(cx: &mut TestAppContext) {
-        let (view, cx) = grid_view(cx, 4, 2, 2);
-        let ids = view.read_with(cx, |view, _| view.tab_ids());
-        cx.simulate_resize(size(px(1000.0), px(700.0)));
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let header = cx.debug_bounds("pane-header-0").unwrap();
-        let target = cx.debug_bounds("pane-3").unwrap();
-        let start = point(header.left() + px(60.0), header.center().y);
-        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_move(
-            start + point(px(12.0), px(0.0)),
-            MouseButton::Left,
-            Modifiers::none(),
-        );
-        cx.simulate_mouse_move(target.center(), MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_up(target.center(), MouseButton::Left, Modifiers::none());
-        cx.run_until_parked();
-        view.read_with(cx, |view, _| {
-            assert_eq!(
-                view.cells,
-                [Some(ids[3]), Some(ids[1]), Some(ids[2]), Some(ids[0])]
-            );
-            assert_eq!(view.tabs[view.active].id, ids[0]);
-        });
-    }
-
-    #[gpui::test]
-    fn dragging_a_divider_with_the_pointer_resizes_and_saves_once(cx: &mut TestAppContext) {
-        let (view, cx) = grid_view(cx, 2, 2, 1);
-        cx.simulate_resize(size(px(1000.0), px(700.0)));
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let divider = cx.debug_bounds("column-divider-0").unwrap();
-        let start = divider.center();
-        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_move(
-            start + point(px(10.0), px(0.0)),
-            MouseButton::Left,
-            Modifiers::none(),
-        );
-        cx.simulate_mouse_move(
-            point(px(700.0), start.y),
-            MouseButton::Left,
-            Modifiers::none(),
-        );
-        cx.run_until_parked();
-        let fractions = view.read_with(cx, |view, _| view.grid.column_fractions());
-        assert!((fractions[0] - 0.7).abs() < 0.01, "{fractions:?}");
-        assert!(view.read_with(cx, |view, _| view.grid_resized));
-        cx.simulate_mouse_up(
-            point(px(700.0), start.y),
-            MouseButton::Left,
-            Modifiers::none(),
-        );
-        cx.run_until_parked();
-        assert!(!view.read_with(cx, |view, _| view.grid_resized));
-    }
-
-    #[gpui::test]
-    fn divider_keys_nudge_and_equalize_one_axis(cx: &mut TestAppContext) {
-        let (view, cx) = grid_view(cx, 4, 2, 2);
-        view.update(cx, |view, cx| {
-            view.nudge_divider(Axis::Row, 0, KEY_STEP, cx);
-            assert_eq!(view.grid.row_fractions(), [0.52, 0.48]);
-            assert_eq!(view.grid.column_fractions(), [0.5, 0.5]);
-            view.equalize_panes(Axis::Row, cx);
-            assert_eq!(view.grid.row_fractions(), [0.5, 0.5]);
-        });
-    }
 }

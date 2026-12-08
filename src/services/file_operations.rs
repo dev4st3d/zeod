@@ -93,12 +93,17 @@ fn confined(root: &Path, path: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn destination(root: &Path, path: &Path) -> Result<(), String> {
+fn destination_parent(root: &Path, path: &Path) -> Result<(), String> {
     let parent = path.parent().ok_or("Choose a destination folder.")?;
     let parent = fs::canonicalize(parent).map_err(|_| "The destination folder is unavailable.")?;
     if !parent.starts_with(root) {
         return Err("Choose a destination inside this project.".into());
     }
+    Ok(())
+}
+
+fn destination(root: &Path, path: &Path) -> Result<(), String> {
+    destination_parent(root, path)?;
     if fs::symlink_metadata(path).is_ok() {
         return Err(
             "An item with that name already exists. Rename it or choose another folder.".into(),
@@ -154,24 +159,28 @@ fn copy(source: &Path, target: &Path, cancel: &AtomicBool) -> Result<(), String>
     Ok(())
 }
 
-fn recycle(path: &Path) -> Result<(), String> {
+fn recycle_all(paths: &[PathBuf]) -> Result<(), String> {
     const ERROR: &str =
-        "Could not move this item to the Recycle Bin. Check permissions and open applications.";
+        "Could not move these items to the Recycle Bin. Check permissions and open applications.";
+    if paths.is_empty() {
+        return Ok(());
+    }
     // GPUI uses Windows Runtime MTA workers, but trash initializes STA COM.
-    // A fresh thread avoids RPC_E_CHANGED_MODE; joining contains library panics.
+    // Batching through one fresh STA thread avoids per-file COM init overhead
+    // and keeps the batch as a single Recycle Bin operation.
     #[cfg(windows)]
     {
-        let path = path.to_path_buf();
+        let batch = paths.to_vec();
         std::thread::Builder::new()
             .name("zeod-recycle".into())
-            .spawn(move || trash::delete(path))
+            .spawn(move || trash::delete_all(&batch))
             .map_err(|_| ERROR.to_owned())?
             .join()
             .map_err(|_| ERROR.to_owned())?
             .map_err(|_| ERROR.to_owned())
     }
     #[cfg(not(windows))]
-    trash::delete(path).map_err(|_| ERROR.to_owned())
+    trash::delete_all(paths).map_err(|_| ERROR.to_owned())
 }
 
 pub(crate) fn run(root: &Path, operation: Operation, cancel: &AtomicBool) -> Outcome {
@@ -197,7 +206,13 @@ pub(crate) fn run(root: &Path, operation: Operation, cancel: &AtomicBool) -> Out
             }
             Operation::Rename { from, to } => {
                 confined(&root, &from)?;
-                destination(&root, &to)?;
+                // Allow case-only renames (e.g. `readme.md` -> `README.md`) on
+                // case-insensitive filesystems where `to` resolves to `from`.
+                if super::paths::same_path(&from, &to) && from != to {
+                    destination_parent(&root, &to)?;
+                } else {
+                    destination(&root, &to)?;
+                }
                 fs::rename(&from, &to).map_err(
                     |_| "Could not rename this item. Check permissions and open applications.",
                 )?;
@@ -290,13 +305,11 @@ pub(crate) fn run(root: &Path, operation: Operation, cancel: &AtomicBool) -> Out
                 for path in &paths {
                     confined(&root, path)?;
                 }
-                for path in paths {
-                    if cancel.load(Ordering::Acquire) {
-                        return Err("Operation cancelled. Completed items are kept.".into());
-                    }
-                    recycle(&path)?;
-                    outcome.removed.push(path);
+                if cancel.load(Ordering::Acquire) {
+                    return Err("Operation cancelled.".into());
                 }
+                recycle_all(&paths)?;
+                outcome.removed = paths;
             }
         }
         Ok(())
@@ -426,6 +439,19 @@ mod tests {
             .is_none()
         );
         assert!(!root.join("src/a.txt").exists());
+        // Case-only rename works even on case-insensitive filesystems.
+        assert!(
+            run(
+                &root,
+                Operation::Rename {
+                    from: root.join("src/b.txt"),
+                    to: root.join("src/B.txt")
+                },
+                &cancel
+            )
+            .error
+            .is_none()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

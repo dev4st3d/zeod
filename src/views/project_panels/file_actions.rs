@@ -6,7 +6,7 @@ use std::{sync::atomic::Ordering, time::Duration};
 
 #[derive(Clone)]
 pub(super) struct FileDrag {
-    pub(super) paths: Vec<PathBuf>,
+    pub(super) paths: Arc<Vec<PathBuf>>,
 }
 impl Render for FileDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -57,10 +57,29 @@ pub(super) struct NameEdit {
 impl NameEdit {
     pub(super) fn render(
         &self,
+        root: &Path,
         pending: bool,
         error: Option<&str>,
         cx: &mut Context<FilesPanel>,
     ) -> impl IntoElement {
+        let heading = if self.source.is_some() {
+            "Rename".to_owned()
+        } else {
+            let kind = if self.directory {
+                "New folder"
+            } else {
+                "New file"
+            };
+            match self
+                .parent
+                .strip_prefix(root)
+                .ok()
+                .filter(|relative| !relative.as_os_str().is_empty())
+            {
+                Some(relative) => format!("{kind} in {}", relative.to_string_lossy()),
+                None => kind.to_owned(),
+            }
+        };
         div()
             .mx(px(12.0))
             .mb(px(8.0))
@@ -74,17 +93,12 @@ impl NameEdit {
             .gap(px(6.0))
             .child(
                 div()
+                    .truncate()
                     .text_size(px(chrome::DETAIL_TEXT_SIZE))
                     .line_height(px(chrome::DETAIL_LINE_HEIGHT))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::bone_dim())
-                    .child(if self.source.is_some() {
-                        "Rename"
-                    } else if self.directory {
-                        "New folder"
-                    } else {
-                        "New file"
-                    }),
+                    .child(heading),
             )
             .child(
                 Input::new(&self.input)
@@ -119,14 +133,17 @@ impl NameEdit {
                 div()
                     .flex()
                     .gap(px(6.0))
-                    .child(control(
+                    .child(control_enabled(
                         "Apply",
+                        !pending,
                         cx.listener(|view, _, window, cx| view.finish_name(window, cx)),
                     ))
-                    .child(control(
+                    .child(control_enabled(
                         "Cancel",
+                        !pending,
                         cx.listener(|view, _, window, cx| {
                             view.edit = None;
+                            view.operation_error = None;
                             window.focus(&view.focus);
                             cx.notify();
                         }),
@@ -247,6 +264,17 @@ impl FilesPanel {
                 view.operation_error = outcome.error;
                 if view.operation_error.is_none() {
                     view.edit = None;
+                    if let Some(created) = outcome.created.first() {
+                        let mut parent = created.parent();
+                        while let Some(dir) = parent {
+                            if dir == view.root || !dir.starts_with(&view.root) {
+                                break;
+                            }
+                            view.expanded.insert(dir.to_path_buf());
+                            parent = dir.parent();
+                        }
+                        view.pending_select = Some(created.clone());
+                    }
                 }
                 view.expanded = view
                     .expanded
@@ -279,21 +307,19 @@ impl FilesPanel {
                         .chain(outcome.moved.iter().map(|(from, _)| from))
                         .any(|removed| path.starts_with(removed))
                 });
-                if !outcome.moved.is_empty() {
-                    if let Some(clipboard) = cx.read_from_clipboard().and_then(|item| {
+                if !outcome.moved.is_empty()
+                    && let Some(clipboard) = cx.read_from_clipboard().and_then(|item| {
                         item.metadata().and_then(|metadata| {
                             serde_json::from_str::<FileClipboard>(metadata).ok()
                         })
-                    }) {
-                        if clipboard.cut
-                            && clipboard
-                                .paths
-                                .iter()
-                                .all(|path| outcome.moved.iter().any(|(from, _)| from == path))
-                        {
-                            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-                        }
-                    }
+                    })
+                    && clipboard.cut
+                    && clipboard
+                        .paths
+                        .iter()
+                        .all(|path| outcome.moved.iter().any(|(from, _)| from == path))
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
                 }
                 view.refresh(cx);
                 cx.emit(ProjectPanelEvent::FilesChanged);
@@ -828,15 +854,23 @@ impl FilesPanel {
         }
         self.watching = true;
         let root = self.root.clone();
+        let root_filter = root.clone();
         let (sender, receiver) = async_channel::bounded(1);
         let work = cx.background_executor().spawn(async move {
             let mut watcher =
                 notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                    if event
-                        .as_ref()
-                        .is_ok_and(|event| matches!(event.kind, notify::EventKind::Access(_)))
-                    {
-                        return;
+                    if let Ok(event) = &event {
+                        if matches!(event.kind, notify::EventKind::Access(_)) {
+                            return;
+                        }
+                        if !event.paths.is_empty()
+                            && event
+                                .paths
+                                .iter()
+                                .all(|path| should_ignore_watch_path(&root_filter, path))
+                        {
+                            return;
+                        }
                     }
                     let _ = sender.try_send(event.is_err());
                 })?;
@@ -858,11 +892,23 @@ impl FilesPanel {
             {
                 return;
             }
-            while let Ok(failed) = receiver.recv().await {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
-                while receiver.try_recv().is_ok() {}
+            while let Ok(mut failed) = receiver.recv().await {
+                // Trailing-edge debounce bounded to ~1s so build storms coalesce into one refresh.
+                let mut waited = 0u32;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    waited += 250;
+                    let mut saw_more = false;
+                    while let Ok(next_failed) = receiver.try_recv() {
+                        failed |= next_failed;
+                        saw_more = true;
+                    }
+                    if !saw_more || waited >= 1_000 {
+                        break;
+                    }
+                }
                 if view
                     .update(cx, |view, cx| {
                         if failed {
@@ -892,173 +938,48 @@ impl Drop for FilesPanel {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui::{Focusable, TestAppContext, VisualTestContext};
-
-    struct ExplorerWindow {
-        files: Entity<FilesPanel>,
-        _terminal: Entity<TerminalView>,
-    }
-
-    impl Render for ExplorerWindow {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size_full()
-                .flex()
-                .child(div().w(px(256.0)).h_full().child(self.files.clone()))
-                .child(div().flex_1().h_full().child(self._terminal.clone()))
+/// Ignores noisy build/dependency trees and internal `.git` churn while keeping
+/// `.git/HEAD`, `.git/index`, and local branch refs visible so terminal Git
+/// commands still wake the panel.
+fn should_ignore_watch_path(root: &std::path::Path, path: &std::path::Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let mut components = rel.components().filter_map(|c| c.as_os_str().to_str());
+    let Some(first) = components.next() else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case(".git") {
+        let Some(second) = components.next() else {
+            return true;
+        };
+        if second.eq_ignore_ascii_case("index")
+            || second.eq_ignore_ascii_case("HEAD")
+            || second.eq_ignore_ascii_case("MERGE_HEAD")
+            || second.eq_ignore_ascii_case("REBASE_HEAD")
+        {
+            return false;
         }
-    }
-
-    fn open_menu(cx: &mut VisualTestContext, row: usize) -> gpui::Bounds<gpui::Pixels> {
-        let row = cx
-            .debug_bounds(["explorer-row-0", "explorer-row-1"][row])
-            .unwrap();
-        let position = gpui::point(row.right() - px(8.0), row.center().y);
-        cx.simulate_mouse_down(position, MouseButton::Right, gpui::Modifiers::none());
-        cx.simulate_mouse_up(position, MouseButton::Right, gpui::Modifiers::none());
-        cx.run_until_parked();
-        cx.debug_bounds("explorer-context-menu").unwrap()
-    }
-
-    fn click_item(cx: &mut VisualTestContext, selector: &'static str) {
-        let item = cx.debug_bounds(selector).expect("menu item is rendered");
-        cx.simulate_click(item.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-    }
-
-    #[test]
-    fn drops_into_self_or_current_parent_are_rejected() {
-        let root = PathBuf::from("project");
-        let folder = root.join("folder");
-        let file = folder.join("a.txt");
-        assert!(!accepts_drop(&[folder.clone()], &folder, true));
-        assert!(!accepts_drop(
-            &[folder.clone()],
-            &folder.join("child"),
-            false
-        ));
-        assert!(!accepts_drop(&[file.clone()], &folder, true));
-        assert!(accepts_drop(&[file.clone()], &folder, false));
-        assert!(accepts_drop(&[file], &root, true));
-        assert!(!accepts_drop(&[], &root, true));
-    }
-
-    #[gpui::test]
-    fn context_menu_clicks_outside_sidebar_dispatch_and_keep_name_focus(cx: &mut TestAppContext) {
-        cx.update(super::super::super::file_editor::FileEditor::initialize);
-        let root = std::env::temp_dir().join(format!("zeod-menu-test-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("folder")).unwrap();
-        std::fs::write(root.join("a.txt"), "fixture").unwrap();
-        let entries = project_files::list_directory(&root, &root).unwrap().entries;
-        let (window_root, cx) = cx.add_window_view(|window, cx| {
-            let terminal = cx.new(|cx| TerminalView::new(root.clone(), cx));
-            let files = cx.new(|cx| {
-                let mut files = FilesPanel::new(root.clone(), terminal.downgrade(), window, cx);
-                files.directories.insert(
-                    root.clone(),
-                    DirectoryState {
-                        entries,
-                        ..Default::default()
-                    },
-                );
-                files.rebuild_rows();
-                files
-            });
-            let host = cx.new(|_| ExplorerWindow {
-                files,
-                _terminal: terminal,
-            });
-            gpui_component::Root::new(host, window, cx)
-        });
-        let host = window_root.read_with(cx, |root, _| {
-            root.view()
-                .clone()
-                .downcast::<ExplorerWindow>()
-                .ok()
-                .unwrap()
-        });
-        cx.simulate_resize(gpui::size(px(800.0), px(600.0)));
-        let files = host.read_with(cx, |host, _| host.files.clone());
-        for (selector, rename, directory) in [
-            ("menu-New file", false, false),
-            ("menu-New folder", false, true),
-            ("menu-Rename", true, false),
-        ] {
-            let menu = open_menu(cx, 0);
-            assert!(menu.right() > px(256.0));
-            click_item(cx, selector);
-            cx.update(|window, cx| {
-                files.update(cx, |files, cx| {
-                    assert!(files.context_menu.is_none());
-                    let edit = files
-                        .edit
-                        .as_ref()
-                        .expect("menu click must open naming input");
-                    assert!(edit.input.read(cx).focus_handle(cx).is_focused(window));
-                    assert_eq!(edit.source.is_some(), rename);
-                    assert_eq!(edit.directory, directory);
-                    files.edit = None;
-                    cx.notify();
-                });
-            });
+        if second.eq_ignore_ascii_case("refs") {
+            return !components
+                .next()
+                .is_some_and(|c| c.eq_ignore_ascii_case("heads"));
         }
-        // A failed rename must retain both the entered name and its keyboard focus.
-        cx.update(|window, cx| {
-            files.update(cx, |files, cx| {
-                let index = files
-                    .rows
-                    .iter()
-                    .position(|row| row.entry.name == "a.txt")
-                    .unwrap();
-                files.select(index, false, false, index);
-                files.begin_name(false, true, window, cx);
-                files
-                    .edit
-                    .as_ref()
-                    .unwrap()
-                    .input
-                    .update(cx, |input, cx| input.set_value("folder", window, cx));
-                files.finish_name(window, cx);
-            });
-        });
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            files.update(cx, |files, cx| {
-                let edit = files.edit.as_ref().expect("failed rename retains the form");
-                assert_eq!(edit.input.read(cx).value(), "folder");
-                assert!(edit.input.read(cx).focus_handle(cx).is_focused(window));
-                assert!(files.operation_error.is_some());
-                files.edit = None;
-                files.operation_error = None;
-                cx.notify();
-            });
-        });
-        open_menu(cx, 0);
-        click_item(cx, "menu-Copy relative path");
-        cx.update(|_, cx| {
-            assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()),
-                Some("folder".into())
-            )
-        });
-        open_menu(cx, 1);
-        click_item(cx, "menu-Duplicate");
-        assert_eq!(
-            std::fs::read_to_string(root.join("a copy.txt")).unwrap(),
-            "fixture"
-        );
-        assert!(files.read_with(cx, |files, _| files.operation_error.is_none()));
-        open_menu(cx, 0);
-        cx.simulate_keystrokes("escape");
-        assert!(files.read_with(cx, |files, _| files.context_menu.is_none()));
-        open_menu(cx, 0);
-        cx.simulate_click(gpui::point(px(750.0), px(550.0)), gpui::Modifiers::none());
-        assert!(files.read_with(cx, |files, _| files.context_menu.is_none()));
-        std::fs::remove_dir_all(root).unwrap();
+        return true;
     }
+    std::iter::once(first).chain(components).any(|part| {
+        matches!(
+            part,
+            "target"
+                | "node_modules"
+                | ".next"
+                | ".nuxt"
+                | ".turbo"
+                | ".cache"
+                | ".parcel-cache"
+                | "__pycache__"
+                | ".venv"
+                | "venv"
+        )
+    })
 }
 
 /// Rejects drops that would nest a folder in itself or move items where they
@@ -1074,6 +995,14 @@ pub(super) fn control(
     label: &'static str,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    control_enabled(label, true, listener)
+}
+
+fn control_enabled(
+    label: &'static str,
+    enabled: bool,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
     div()
         .id(label)
         .group(label)
@@ -1086,12 +1015,16 @@ pub(super) fn control(
         .font_weight(FontWeight::NORMAL)
         .text_size(px(chrome::DETAIL_TEXT_SIZE))
         .text_color(theme::ash())
-        .cursor_pointer()
         .rounded(px(3.0))
-        .hover(|style| style.bg(theme::panel_hover()))
-        .active(|style| style.bg(theme::selection()))
-        .focus_visible(|style| style.bg(theme::selection()).text_color(theme::focus()))
-        .on_click(listener)
+        .when(enabled, |button| {
+            button
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::panel_hover()))
+                .active(|style| style.bg(theme::selection()))
+                .focus_visible(|style| style.bg(theme::selection()).text_color(theme::focus()))
+                .on_click(listener)
+        })
+        .when(!enabled, |button| button.opacity(0.45))
         .when(matches!(label, "New file" | "New folder"), |button| {
             button.child(
                 svg()

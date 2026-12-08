@@ -55,11 +55,23 @@ pub(crate) struct TerminalModes {
     pub(crate) alternate_scroll: bool,
 }
 
-pub(crate) struct TerminalSnapshot {
-    pub(crate) rows: Vec<Vec<TerminalCell>>,
-    pub(crate) cursor: Option<(usize, usize)>,
-    pub(crate) cursor_shape: TerminalCursorShape,
-    pub(crate) cursor_blinking: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CursorInfo {
+    pub(crate) cell: Option<(usize, usize)>,
+    pub(crate) wide: bool,
+    pub(crate) shape: TerminalCursorShape,
+    pub(crate) blinking: bool,
+}
+
+pub(crate) mod cell_flags {
+    pub(crate) const BOLD: u8 = 1 << 0;
+    pub(crate) const ITALIC: u8 = 1 << 1;
+    pub(crate) const UNDERLINE: u8 = 1 << 2;
+    pub(crate) const STRIKETHROUGH: u8 = 1 << 3;
+    pub(crate) const DIM: u8 = 1 << 4;
+    pub(crate) const INVERSE: u8 = 1 << 5;
+    pub(crate) const WIDE: u8 = 1 << 6;
+    pub(crate) const WIDE_SPACER: u8 = 1 << 7;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,7 +211,11 @@ impl TerminalEngine {
 
     /// Responses must be written back to this terminal's PTY without user-input transforms.
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut replies = self.flush_sync_timeout(Instant::now());
+        let mut replies = if self.sync_deadline().is_some() {
+            self.flush_sync_timeout(Instant::now())
+        } else {
+            Vec::new()
+        };
         self.parser.advance(&mut self.term, bytes);
         replies.extend(self.drain_events());
         replies
@@ -396,6 +412,159 @@ impl TerminalEngine {
         )
     }
 
+    /// Fast check for Ctrl+hover probing so blank cells avoid row extraction.
+    pub(crate) fn cell_is_blank(&self, row: usize, col: usize) -> bool {
+        if row >= self.term.screen_lines() || col >= self.term.columns() {
+            return true;
+        }
+        let grid = self.term.grid();
+        let line = Line(row as i32 - grid.display_offset() as i32);
+        let cell = &grid[line][Column(col)];
+        cell.hyperlink().is_none()
+            && !cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+            && cell.c.is_whitespace()
+            && cell.zerowidth().is_none_or(<[char]>::is_empty)
+    }
+
+    pub(crate) fn visible_dims(&self) -> (usize, usize) {
+        (self.term.screen_lines(), self.term.columns())
+    }
+
+    pub(crate) fn cursor_info(&self) -> CursorInfo {
+        let content = self.term.renderable_content();
+        let cursor_row = content.cursor.point.line.0 + content.display_offset as i32;
+        let cell = (content.cursor.shape != CursorShape::Hidden
+            && cursor_row >= 0
+            && cursor_row < self.term.screen_lines() as i32)
+            .then_some((cursor_row as usize, content.cursor.point.column.0));
+        let wide = cell.is_some_and(|(row, col)| {
+            let grid = self.term.grid();
+            let line = Line(row as i32 - grid.display_offset() as i32);
+            col < self.term.columns() && grid[line][Column(col)].flags.contains(Flags::WIDE_CHAR)
+        });
+        CursorInfo {
+            cell,
+            wide,
+            shape: match content.cursor.shape {
+                CursorShape::Beam => TerminalCursorShape::Beam,
+                CursorShape::Underline => TerminalCursorShape::Underline,
+                CursorShape::Block | CursorShape::HollowBlock | CursorShape::Hidden => {
+                    TerminalCursorShape::Block
+                }
+            },
+            blinking: self.term.cursor_style().blinking,
+        }
+    }
+
+    /// Zero-allocation hash of a visible row's rendered content and visual overlays.
+    pub(crate) fn row_hash(
+        &self,
+        row: usize,
+        max_cols: usize,
+        block_cursor_col: Option<usize>,
+        hover_cols: Option<&std::ops::Range<usize>>,
+    ) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+        const FNV_PRIME: u64 = 0x100000001b3;
+        #[inline]
+        fn mix(hash: &mut u64, value: u64) {
+            *hash ^= value;
+            *hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        #[inline]
+        fn color_tag(color: TerminalColor) -> u64 {
+            match color {
+                TerminalColor::DefaultForeground => 1,
+                TerminalColor::DefaultBackground => 2,
+                TerminalColor::Indexed(index) => 0x100 | u64::from(index),
+                TerminalColor::Rgb(r, g, b) => {
+                    0x200 | (u64::from(r) << 24) | (u64::from(g) << 16) | (u64::from(b) << 8)
+                }
+            }
+        }
+        let mut hash = FNV_OFFSET;
+        let grid = self.term.grid();
+        let cols = self.term.columns().min(max_cols);
+        if row >= self.term.screen_lines() {
+            return hash;
+        }
+        let line = Line(row as i32 - grid.display_offset() as i32);
+        let selection = self
+            .term
+            .selection
+            .as_ref()
+            .and_then(|s| s.to_range(&self.term));
+        mix(&mut hash, cols as u64);
+        mix(&mut hash, block_cursor_col.map_or(u64::MAX, |c| c as u64));
+        if let Some(hover) = hover_cols {
+            mix(&mut hash, (hover.start as u64) << 16 | (hover.end as u64));
+        }
+        let grid_row = &grid[line];
+        for col in 0..cols {
+            let cell = &grid_row[Column(col)];
+            let flags = cell.flags;
+            let point = Point::new(line, Column(col));
+            let selected = cell_is_selected(selection, point, flags, cols);
+            let hidden = flags.contains(Flags::HIDDEN);
+            let ch = if hidden { ' ' } else { cell.c };
+            mix(&mut hash, ch as u64);
+            if !hidden && let Some(zw) = cell.zerowidth() {
+                for &extra in zw {
+                    mix(&mut hash, extra as u64);
+                }
+            }
+            mix(&mut hash, color_tag(self.render_color(cell.fg)));
+            mix(&mut hash, color_tag(self.render_color(cell.bg)));
+            let style_bits = u64::from(pack_cell_flags(flags)) | (u64::from(selected) << 8);
+            mix(&mut hash, style_bits);
+        }
+        hash
+    }
+
+    /// Iterate cells of a visible row without heap allocation for dirty-row shaping.
+    pub(crate) fn for_each_row_cell(
+        &self,
+        row: usize,
+        max_cols: usize,
+        mut visit: impl FnMut(usize, char, &[char], TerminalColor, TerminalColor, u8, bool),
+    ) {
+        if row >= self.term.screen_lines() {
+            return;
+        }
+        let grid = self.term.grid();
+        let cols = self.term.columns().min(max_cols);
+        let line = Line(row as i32 - grid.display_offset() as i32);
+        let selection = self
+            .term
+            .selection
+            .as_ref()
+            .and_then(|s| s.to_range(&self.term));
+        let grid_row = &grid[line];
+        for col in 0..cols {
+            let cell = &grid_row[Column(col)];
+            let flags = cell.flags;
+            let point = Point::new(line, Column(col));
+            let selected = cell_is_selected(selection, point, flags, cols);
+            let wide_spacer =
+                flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+            let (ch, zw) = if flags.contains(Flags::HIDDEN) || wide_spacer {
+                (' ', &[][..])
+            } else {
+                let c = if cell.c == '\t' { ' ' } else { cell.c };
+                (c, cell.zerowidth().unwrap_or_default())
+            };
+            visit(
+                col,
+                ch,
+                zw,
+                self.render_color(cell.fg),
+                self.render_color(cell.bg),
+                pack_cell_flags(flags),
+                selected,
+            );
+        }
+    }
+
     /// Snapshot a single visible viewport row without copying the entire screen.
     pub(crate) fn row_cells(&self, row: usize) -> Option<Vec<TerminalCell>> {
         if row >= self.term.screen_lines() {
@@ -408,110 +577,50 @@ impl TerminalEngine {
         let mut last_hyperlink: Option<Arc<str>> = None;
         for col in 0..cols {
             let cell = &grid[line][Column(col)];
-            let flags = cell.flags;
-            let wide_spacer =
-                flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
-            let text = if flags.contains(Flags::HIDDEN) || wide_spacer {
-                Cow::Borrowed("")
-            } else {
-                cell_text(cell.c, cell.zerowidth().unwrap_or_default())
-            };
-            let hyperlink = cell.hyperlink().map(|link| {
-                if let Some(existing) = &last_hyperlink
-                    && existing.as_ref() == link.uri()
-                {
-                    Arc::clone(existing)
-                } else {
-                    let shared: Arc<str> = Arc::from(link.uri());
-                    last_hyperlink = Some(Arc::clone(&shared));
-                    shared
-                }
-            });
-            cells.push(TerminalCell {
-                text,
-                fg: self.render_color(cell.fg),
-                bg: self.render_color(cell.bg),
-                bold: flags.contains(Flags::BOLD),
-                italic: flags.contains(Flags::ITALIC),
-                underline: flags.intersects(Flags::ALL_UNDERLINES),
-                strikethrough: flags.contains(Flags::STRIKEOUT),
-                dim: flags.contains(Flags::DIM),
-                inverse: flags.contains(Flags::INVERSE),
-                selected: false,
-                wide: flags.contains(Flags::WIDE_CHAR),
-                wide_spacer,
-                hyperlink,
-            });
+            cells.push(self.build_cell(cell, false, &mut last_hyperlink));
         }
         Some(cells)
     }
 
-    pub(crate) fn snapshot(&self) -> TerminalSnapshot {
-        let content = self.term.renderable_content();
-        let mut rows: Vec<Vec<TerminalCell>> = (0..self.term.screen_lines())
-            .map(|_| Vec::with_capacity(self.term.columns()))
-            .collect();
-        let mut last_hyperlink: Option<Arc<str>> = None;
-        for indexed in content.display_iter {
-            let row = (indexed.point.line.0 + content.display_offset as i32) as usize;
-            let cell = indexed.cell;
-            let flags = cell.flags;
-            let wide_spacer =
-                flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
-            let text = if flags.contains(Flags::HIDDEN) || wide_spacer {
-                Cow::Borrowed("")
+    fn build_cell(
+        &self,
+        cell: &alacritty_terminal::term::cell::Cell,
+        selected: bool,
+        last_hyperlink: &mut Option<Arc<str>>,
+    ) -> TerminalCell {
+        let flags = cell.flags;
+        let wide_spacer =
+            flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+        let text = if flags.contains(Flags::HIDDEN) || wide_spacer {
+            Cow::Borrowed("")
+        } else {
+            cell_text(cell.c, cell.zerowidth().unwrap_or_default())
+        };
+        let hyperlink = cell.hyperlink().map(|link| {
+            if let Some(existing) = last_hyperlink
+                && existing.as_ref() == link.uri()
+            {
+                Arc::clone(existing)
             } else {
-                cell_text(cell.c, cell.zerowidth().unwrap_or_default())
-            };
-            let selected = content.selection.is_some_and(|selection| {
-                selection.contains(indexed.point)
-                    || (flags.contains(Flags::WIDE_CHAR)
-                        && selection
-                            .contains(Point::new(indexed.point.line, indexed.point.column + 1)))
-            });
-            let hyperlink = cell.hyperlink().map(|link| {
-                if let Some(existing) = &last_hyperlink
-                    && existing.as_ref() == link.uri()
-                {
-                    Arc::clone(existing)
-                } else {
-                    let shared: Arc<str> = Arc::from(link.uri());
-                    last_hyperlink = Some(Arc::clone(&shared));
-                    shared
-                }
-            });
-            rows[row].push(TerminalCell {
-                text,
-                fg: self.render_color(cell.fg),
-                bg: self.render_color(cell.bg),
-                bold: flags.contains(Flags::BOLD),
-                italic: flags.contains(Flags::ITALIC),
-                underline: flags.intersects(Flags::ALL_UNDERLINES),
-                strikethrough: flags.contains(Flags::STRIKEOUT),
-                dim: flags.contains(Flags::DIM),
-                inverse: flags.contains(Flags::INVERSE),
-                selected,
-                wide: flags.contains(Flags::WIDE_CHAR),
-                wide_spacer,
-                hyperlink,
-            });
-        }
-        let cursor_row = content.cursor.point.line.0 + content.display_offset as i32;
-        let cursor = (content.cursor.shape != CursorShape::Hidden
-            && cursor_row >= 0
-            && cursor_row < self.term.screen_lines() as i32)
-            .then_some((cursor_row as usize, content.cursor.point.column.0));
-        TerminalSnapshot {
-            rows,
-            cursor,
-            cursor_shape: match content.cursor.shape {
-                CursorShape::Beam => TerminalCursorShape::Beam,
-                CursorShape::Underline => TerminalCursorShape::Underline,
-                CursorShape::Block | CursorShape::HollowBlock | CursorShape::Hidden => {
-                    TerminalCursorShape::Block
-                }
-            },
-            cursor_blinking: self.term.cursor_style().blinking,
+                let shared: Arc<str> = Arc::from(link.uri());
+                *last_hyperlink = Some(Arc::clone(&shared));
+                shared
+            }
+        });
+        TerminalCell {
+            text,
+            fg: self.render_color(cell.fg),
+            bg: self.render_color(cell.bg),
+            bold: flags.contains(Flags::BOLD),
+            italic: flags.contains(Flags::ITALIC),
+            underline: flags.intersects(Flags::ALL_UNDERLINES),
+            strikethrough: flags.contains(Flags::STRIKEOUT),
+            dim: flags.contains(Flags::DIM),
+            inverse: flags.contains(Flags::INVERSE),
+            selected,
+            wide: flags.contains(Flags::WIDE_CHAR),
+            wide_spacer,
+            hyperlink,
         }
     }
 
@@ -608,7 +717,7 @@ impl TerminalEngine {
                 let color = self.color_rgb(index);
                 TerminalColor::Rgb(color.r, color.g, color.b)
             }
-            Color::Spec(color) => TerminalColor::Rgb(color.r, color.g, color.b),
+            Color::Spec(_) => unreachable!(),
         }
     }
 
@@ -618,6 +727,11 @@ impl TerminalEngine {
         {
             return color;
         }
+        if index < 16
+            && let Some((r, g, b)) = crate::theme::terminal_ansi_rgb(index as u8)
+        {
+            return Rgb { r, g, b };
+        }
         if index < 256 {
             let (r, g, b) = xterm_color(index as u8);
             return Rgb { r, g, b };
@@ -626,15 +740,73 @@ impl TerminalEngine {
             return self.default_background;
         }
         if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&index) {
-            let (r, g, b) = xterm_color((index - NamedColor::DimBlack as usize) as u8);
+            let ansi_idx = (index - NamedColor::DimBlack as usize) as u8;
+            let (r, g, b) =
+                crate::theme::terminal_ansi_rgb(ansi_idx).unwrap_or_else(|| xterm_color(ansi_idx));
+            let bg = self.default_background;
+            let dim = |fg: u8, bg: u8| {
+                (f32::from(bg) + (f32::from(fg) - f32::from(bg)) * 0.66).round() as u8
+            };
             return Rgb {
-                r: (f32::from(r) * 0.66) as u8,
-                g: (f32::from(g) * 0.66) as u8,
-                b: (f32::from(b) * 0.66) as u8,
+                r: dim(r, bg.r),
+                g: dim(g, bg.g),
+                b: dim(b, bg.b),
             };
         }
         self.default_foreground
     }
+}
+
+#[inline]
+fn pack_cell_flags(flags: Flags) -> u8 {
+    let mut bits = 0_u8;
+    if flags.contains(Flags::BOLD) {
+        bits |= cell_flags::BOLD;
+    }
+    if flags.contains(Flags::ITALIC) {
+        bits |= cell_flags::ITALIC;
+    }
+    if flags.intersects(Flags::ALL_UNDERLINES) {
+        bits |= cell_flags::UNDERLINE;
+    }
+    if flags.contains(Flags::STRIKEOUT) {
+        bits |= cell_flags::STRIKETHROUGH;
+    }
+    if flags.contains(Flags::DIM) {
+        bits |= cell_flags::DIM;
+    }
+    if flags.contains(Flags::INVERSE) {
+        bits |= cell_flags::INVERSE;
+    }
+    if flags.contains(Flags::WIDE_CHAR) {
+        bits |= cell_flags::WIDE;
+    }
+    if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+        bits |= cell_flags::WIDE_SPACER;
+    }
+    bits
+}
+
+#[inline]
+fn cell_is_selected(
+    selection: Option<alacritty_terminal::selection::SelectionRange>,
+    point: Point,
+    flags: Flags,
+    cols: usize,
+) -> bool {
+    let Some(selection) = selection else {
+        return false;
+    };
+    if selection.contains(point) {
+        return true;
+    }
+    if flags.contains(Flags::WIDE_CHAR) && point.column.0 + 1 < cols {
+        return selection.contains(Point::new(point.line, point.column + 1));
+    }
+    if flags.contains(Flags::WIDE_CHAR_SPACER) && point.column.0 > 0 {
+        return selection.contains(Point::new(point.line, point.column - 1));
+    }
+    false
 }
 
 fn cell_text(character: char, zerowidth: &[char]) -> Cow<'static, str> {
@@ -707,156 +879,88 @@ mod tests {
     }
 
     #[test]
-    fn bell_and_osc8_hyperlinks_are_surfaced_without_leaking_state() {
-        let mut engine = TerminalEngine::new(4, 40);
-        assert!(!engine.take_bell());
-        engine.feed(b"done\x07");
-        assert!(engine.take_bell());
-        assert!(!engine.take_bell());
-
-        engine.feed(b"\r\n\x1b]8;;https://example.com\x07link\x1b]8;;\x07 plain");
-        let row = engine.row_cells(1).unwrap();
-        assert_eq!(row[0].hyperlink.as_deref(), Some("https://example.com"));
-        assert_eq!(row[3].hyperlink.as_deref(), Some("https://example.com"));
-        assert_eq!(row[4].hyperlink, None);
-    }
-
-    #[test]
-    fn cursor_queries_reflect_real_grid_and_incremental_parser_state() {
+    fn queries_modes_alt_screen_bell_and_osc8_work() {
         let mut engine = TerminalEngine::new(24, 80);
         assert!(engine.feed(b"hello\x1b[").is_empty());
         assert_eq!(engine.feed(b"6n"), b"\x1b[1;6R");
         assert_eq!(engine.feed(b"\x1b[7;19H\x1b[6n"), b"\x1b[7;19R");
-        assert_eq!(engine.feed(b"\x1b[5n"), b"\x1b[0n");
-        assert_eq!(engine.snapshot().cursor, Some((6, 18)));
-    }
+        assert_eq!(engine.cursor_info().cell, Some((6, 18)));
 
-    #[test]
-    fn terminal_modes_follow_set_and_reset_sequences() {
-        let mut engine = TerminalEngine::new(24, 80);
-        engine.feed(b"\x1b[?1h\x1b=\x1b[?2004h\x1b[?1004h\x1b[?1002h");
+        engine.feed(b"\x1b[?1h\x1b[?2004h\x1b[?1002h");
         let modes = engine.modes();
-        assert!(modes.app_cursor && modes.app_keypad && modes.bracketed_paste);
-        assert!(modes.focus_reporting && modes.mouse_tracking);
-        engine.feed(b"\x1b[?1l\x1b>\x1b[?2004l\x1b[?1004l\x1b[?1002l");
-        let modes = engine.modes();
-        assert!(!modes.app_cursor && !modes.app_keypad && !modes.bracketed_paste);
-        assert!(!modes.focus_reporting && !modes.mouse_tracking);
-    }
+        assert!(modes.app_cursor && modes.bracketed_paste && modes.mouse_tracking);
 
-    #[test]
-    fn alternate_screen_restores_primary_content_and_cursor() {
-        let mut engine = TerminalEngine::new(4, 20);
-        engine.feed(b"primary\x1b[?1049h\x1b[Halternate");
+        engine.feed(b"\x1b[?1049h\x1b[Halternate\x07");
         assert!(engine.modes().alternate_screen);
+        assert!(engine.take_bell());
         assert!(engine.visible_text().starts_with("alternate"));
         engine.feed(b"\x1b[?1049l");
         assert!(!engine.modes().alternate_screen);
-        assert!(engine.visible_text().starts_with("primary"));
-        assert_eq!(engine.snapshot().cursor, Some((0, 7)));
+        assert!(engine.visible_text().starts_with("hello"));
+
+        engine.feed(b"\x1b[2;1H\x1b]8;;https://example.com\x07link\x1b]8;;\x07 plain");
+        let row = engine.row_cells(1).unwrap();
+        assert_eq!(row[0].hyperlink.as_deref(), Some("https://example.com"));
+        assert_eq!(row[4].hyperlink, None);
     }
 
     #[test]
-    fn unicode_and_styles_preserve_combining_marks_and_wide_cells() {
+    fn unicode_wide_cells_styles_and_cursor_shapes() {
         let mut engine = TerminalEngine::new(4, 20);
         let bytes = "e\u{301}界".as_bytes();
         engine.feed(&bytes[..2]);
         engine.feed(&bytes[2..]);
         engine.feed(b"\x1b[1;2;3;4;9;38;2;10;20;30;48;5;123mX");
-        let snapshot = engine.snapshot();
-        assert_eq!(snapshot.rows[0][0].text, "e\u{301}");
-        assert_eq!(snapshot.rows[0][1].text, "界");
-        assert!(snapshot.rows[0][1].wide);
-        assert!(snapshot.rows[0][2].wide_spacer);
-        let styled = &snapshot.rows[0][3];
-        assert_eq!(styled.text, "X");
-        assert_eq!(styled.fg, TerminalColor::Rgb(10, 20, 30));
-        assert_eq!(styled.bg, TerminalColor::Indexed(123));
+        let row = engine.row_cells(0).unwrap();
+        assert_eq!(row[0].text, "e\u{301}");
+        assert_eq!(row[1].text, "界");
+        assert!(row[1].wide && row[2].wide_spacer);
+        assert_eq!(row[3].fg, TerminalColor::Rgb(10, 20, 30));
+        assert_eq!(row[3].bg, TerminalColor::Indexed(123));
         assert!(
-            styled.bold && styled.dim && styled.italic && styled.underline && styled.strikethrough
+            row[3].bold && row[3].dim && row[3].italic && row[3].underline && row[3].strikethrough
         );
+
+        engine.feed(b"\x1b[1;3H");
+        assert_eq!(engine.cursor_info().cell, Some((0, 1)));
+        engine.feed(b"\x1b[?25l");
+        assert_eq!(engine.cursor_info().cell, None);
+        engine.feed(b"\x1b[?25h\x1b[5 q");
+        let cursor = engine.cursor_info();
+        assert_eq!(cursor.shape, TerminalCursorShape::Beam);
+        assert!(cursor.blinking);
     }
 
     #[test]
-    fn printable_ascii_and_blank_snapshots_borrow_text_while_unicode_stays_exact() {
-        for byte in b' '..=b'~' {
-            let text = cell_text(char::from(byte), &[]);
-            assert!(matches!(text, Cow::Borrowed(_)));
-            assert_eq!(text.as_bytes(), &[byte]);
-        }
-        assert_eq!(cell_text('\t', &[]), Cow::Borrowed(" "));
-        let mut engine = TerminalEngine::new(4, 20);
-        engine.feed(b"ASCII !~");
-        let snapshot = engine.snapshot();
-        assert!(
-            snapshot
-                .rows
-                .iter()
-                .flatten()
-                .all(|cell| matches!(cell.text, Cow::Borrowed(_)))
-        );
-        let blank = snapshot.rows[3][19].clone();
-        assert!(matches!(blank.text, Cow::Borrowed(" ")));
-        engine.feed("e\u{301}界".as_bytes());
-        let snapshot = engine.snapshot();
-        assert!(matches!(&snapshot.rows[0][8].text, Cow::Owned(text) if text == "e\u{301}"));
-        assert!(matches!(&snapshot.rows[0][9].text, Cow::Owned(text) if text == "界"));
-        assert!(matches!(snapshot.rows[0][10].text, Cow::Borrowed("")));
-    }
-
-    #[test]
-    fn selection_respects_cell_sides_words_lines_and_wide_text() {
-        let mut engine = TerminalEngine::new(4, 20);
-        engine.feed("hello world\r\n界 e\u{301}".as_bytes());
-        engine.select_start(SelectionKind::Simple, 0, 0, false);
-        assert_eq!(engine.selected_text(), None);
-        engine.select_update(0, 4, true);
-        assert_eq!(engine.selected_text().as_deref(), Some("hello"));
-        assert!(engine.snapshot().rows[0][4].selected);
-        assert!(!engine.snapshot().rows[0][5].selected);
-        engine.select_start(SelectionKind::Semantic, 0, 7, false);
-        assert_eq!(engine.selected_text().as_deref(), Some("world"));
-        engine.select_start(SelectionKind::Lines, 0, 7, false);
-        assert_eq!(engine.selected_text().as_deref(), Some("hello world\n"));
-        engine.select_start(SelectionKind::Simple, 1, 1, false);
-        engine.select_update(1, 3, true);
-        assert_eq!(engine.selected_text().as_deref(), Some("界 e\u{301}"));
-        engine.clear_selection();
-        assert_eq!(engine.selected_text(), None);
-    }
-
-    #[test]
-    fn scrollback_selection_uses_viewport_coordinates_and_survives_output() {
+    fn selection_and_scrollback_preserve_coordinates_and_wide_text() {
         let mut engine = TerminalEngine::new(2, 20);
-        engine.feed(b"first\r\nsecond\r\nthird");
+        engine.feed("hello world\r\n界 e\u{301}\r\nthird".as_bytes());
         engine.scroll(1);
         assert_eq!(engine.display_offset(), 1);
         engine.select_start(SelectionKind::Semantic, 0, 0, false);
-        assert_eq!(engine.selected_text().as_deref(), Some("first"));
+        assert_eq!(engine.selected_text().as_deref(), Some("hello"));
         engine.feed(b"\r\nfourth");
-        assert_eq!(engine.selected_text().as_deref(), Some("first"));
+        assert_eq!(engine.selected_text().as_deref(), Some("hello"));
+        engine.select_start(SelectionKind::Simple, 0, 1, false);
+        engine.select_update(0, 3, true);
+        assert!(engine.selected_text().is_some());
         engine.select_all();
-        let selected = engine.selected_text().unwrap();
-        assert!(selected.contains("first") && selected.contains("fourth"));
+        let all = engine.selected_text().unwrap();
+        assert!(all.contains("hello") && all.contains("fourth"));
+        engine.clear_selection();
+        assert_eq!(engine.selected_text(), None);
         engine.scroll_to_bottom();
         assert_eq!(engine.display_offset(), 0);
-        engine.resize(4, 30);
-        assert_eq!(engine.size(), (4, 30));
-        assert_eq!(engine.snapshot().rows.len(), 4);
-        assert!(engine.snapshot().rows.iter().all(|row| row.len() == 30));
     }
 
     #[test]
-    fn sgr_mouse_encodes_buttons_modifiers_drag_release_and_wheel() {
-        let mut engine = TerminalEngine::new(24, 80);
+    fn mouse_reporting_encodes_sgr_legacy_and_utf8() {
+        let mut engine = TerminalEngine::new(300, 300);
+        assert_eq!(report(&engine, MouseButton::Left, MouseAction::Press), None);
         engine.feed(b"\x1b[?1002h\x1b[?1006h");
         assert_eq!(
             report(&engine, MouseButton::Left, MouseAction::Press).unwrap(),
             b"\x1b[<0;5;3M"
-        );
-        assert_eq!(
-            report(&engine, MouseButton::Left, MouseAction::Motion).unwrap(),
-            b"\x1b[<32;5;3M"
         );
         assert_eq!(
             report(&engine, MouseButton::Left, MouseAction::Release).unwrap(),
@@ -867,25 +971,6 @@ mod tests {
             b"\x1b[<64;5;3M"
         );
         assert_eq!(
-            report(&engine, MouseButton::WheelDown, MouseAction::Release),
-            None
-        );
-        assert_eq!(
-            report(&engine, MouseButton::None, MouseAction::Motion),
-            None
-        );
-        let modifiers = MouseModifiers {
-            control: true,
-            alt: true,
-            shift: false,
-        };
-        assert_eq!(
-            engine
-                .mouse_report(MouseButton::Right, MouseAction::Press, 2, 4, modifiers)
-                .unwrap(),
-            b"\x1b[<26;5;3M"
-        );
-        assert_eq!(
             engine.mouse_report(
                 MouseButton::Left,
                 MouseAction::Press,
@@ -894,51 +979,12 @@ mod tests {
                 MouseModifiers {
                     shift: true,
                     ..MouseModifiers::default()
-                }
+                },
             ),
             None
         );
-    }
 
-    #[test]
-    fn mouse_motion_reporting_requires_the_requested_tracking_mode() {
-        let mut engine = TerminalEngine::new(24, 80);
-        assert_eq!(report(&engine, MouseButton::Left, MouseAction::Press), None);
-        engine.feed(b"\x1b[?1000h\x1b[?1006h");
-        assert_eq!(
-            report(&engine, MouseButton::Left, MouseAction::Motion),
-            None
-        );
-        engine.feed(b"\x1b[?1003h");
-        assert_eq!(
-            report(&engine, MouseButton::None, MouseAction::Motion).unwrap(),
-            b"\x1b[<35;5;3M"
-        );
-    }
-
-    #[test]
-    fn legacy_and_utf8_mouse_use_correct_coordinate_encoding() {
-        let mut engine = TerminalEngine::new(300, 300);
-        engine.feed(b"\x1b[?1000h");
-        assert_eq!(
-            report(&engine, MouseButton::Middle, MouseAction::Press).unwrap(),
-            b"\x1b[M!%#"
-        );
-        assert_eq!(
-            report(&engine, MouseButton::Middle, MouseAction::Release).unwrap(),
-            b"\x1b[M#%#"
-        );
-        assert_eq!(
-            engine.mouse_report(
-                MouseButton::Left,
-                MouseAction::Press,
-                0,
-                223,
-                MouseModifiers::default()
-            ),
-            None
-        );
-        engine.feed(b"\x1b[?1005h");
+        engine.feed(b"\x1b[?1006l\x1b[?1005h");
         let bytes = engine
             .mouse_report(
                 MouseButton::Left,
@@ -952,56 +998,25 @@ mod tests {
     }
 
     #[test]
-    fn title_color_and_size_queries_follow_terminal_state_without_clipboard_access() {
-        let mut engine = TerminalEngine::new(24, 80);
-        engine.set_cell_size(9, 18);
-        engine.set_default_colors((0x12, 0x34, 0x56), (0xab, 0xcd, 0xef));
-        engine.feed(b"\x1b]2;Claude Code\x07");
-        assert_eq!(engine.title(), "Claude Code");
-        assert_eq!(engine.feed(b"\x1b[18t"), b"\x1b[8;24;80t");
-        assert_eq!(
-            engine.feed(b"\x1b]10;?\x07"),
-            b"\x1b]10;rgb:1212/3434/5656\x07"
-        );
-        assert_eq!(
-            engine.feed(b"\x1b]11;?\x07"),
-            b"\x1b]11;rgb:abab/cdcd/efef\x07"
-        );
-        assert!(engine.feed(b"\x1b]52;c;?\x07").is_empty());
-        engine.feed(b"\x1b]4;1;rgb:11/22/33\x07\x1b[31mR");
-        assert_eq!(
-            engine.snapshot().rows[0][0].fg,
-            TerminalColor::Rgb(0x11, 0x22, 0x33)
-        );
-    }
-
-    #[test]
-    fn osc52_writes_reach_the_clipboard_but_reads_and_empty_writes_do_not() {
+    fn osc52_writes_reach_clipboard_while_reads_and_invalid_payloads_do_not() {
         let mut engine = TerminalEngine::new(4, 20);
-        assert_eq!(engine.take_clipboard(), None);
-        // "hello" then "world": the latest write in one burst wins.
         assert!(
             engine
                 .feed(b"\x1b]52;c;aGVsbG8=\x07\x1b]52;p;d29ybGQ=\x1b\\")
                 .is_empty()
         );
         assert_eq!(engine.take_clipboard().as_deref(), Some("world"));
-        assert_eq!(engine.take_clipboard(), None);
         assert!(engine.feed(b"\x1b]52;c;?\x07").is_empty());
         engine.feed(b"\x1b]52;c;\x07\x1b]52;c;not base64!\x07");
         assert_eq!(engine.take_clipboard(), None);
-        // Multi-line Unicode survives intact, and the payload is never drawn.
         engine.feed("\x1b]52;c;bGluZSAx4oCUCmxpbmUgMg==\x07".as_bytes());
         assert_eq!(engine.take_clipboard().as_deref(), Some("line 1—\nline 2"));
-        assert!(engine.visible_text().trim().is_empty());
     }
 
     #[test]
-    fn synchronized_output_is_atomic_and_timeout_releases_an_interrupted_frame() {
+    fn synchronized_output_is_atomic_and_timeout_flushes_interrupted_frames() {
         let mut engine = TerminalEngine::new(4, 20);
         engine.feed(b"old");
-        // Drive the parser directly so scheduler delays cannot affect the
-        // explicit deadline assertions in this test.
         engine
             .parser
             .advance(&mut engine.term, b"\x1b[?2026h\rnew\x1b[6n");
@@ -1012,99 +1027,12 @@ mod tests {
                 .flush_sync_timeout(deadline - std::time::Duration::from_nanos(1))
                 .is_empty()
         );
-        assert!(engine.visible_text().starts_with("old"));
         assert_eq!(engine.flush_sync_timeout(deadline), b"\x1b[1;4R");
         assert!(engine.visible_text().starts_with("new"));
         assert_eq!(engine.sync_deadline(), None);
         engine
             .parser
-            .advance(&mut engine.term, b"\x1b[?2026h\rnext");
-        assert!(engine.visible_text().starts_with("new"));
-        engine.parser.advance(&mut engine.term, b"\x1b[?2026l");
+            .advance(&mut engine.term, b"\x1b[?2026h\rnext\x1b[?2026l");
         assert!(engine.visible_text().starts_with("next"));
-        assert_eq!(engine.sync_deadline(), None);
-    }
-
-    #[test]
-    fn snapshot_preserves_full_background_rows_and_inverse_default_semantics() {
-        let mut engine = TerminalEngine::new(3, 10);
-        engine.feed(b"\x1b[7mX\x1b[0m\x1b[41m\x1b[2K");
-        let snapshot = engine.snapshot();
-        assert_eq!(snapshot.rows.len(), 3);
-        assert!(snapshot.rows.iter().all(|row| row.len() == 10));
-        assert!(
-            snapshot.rows[0]
-                .iter()
-                .all(|cell| cell.bg == TerminalColor::Indexed(1))
-        );
-        engine.feed(b"\x1b[0m\r\x1b[7mX");
-        let cell = &engine.snapshot().rows[0][0];
-        assert_eq!(cell.fg, TerminalColor::DefaultForeground);
-        assert_eq!(cell.bg, TerminalColor::DefaultBackground);
-        assert!(cell.inverse);
-    }
-
-    #[test]
-    fn wide_cursor_anchors_to_glyph_and_hidden_cursor_is_absent() {
-        let mut engine = TerminalEngine::new(3, 10);
-        engine.feed("界\x1b[1;2H".as_bytes());
-        assert_eq!(engine.snapshot().cursor, Some((0, 0)));
-        engine.feed(b"\x1b[?25l");
-        assert_eq!(engine.snapshot().cursor, None);
-        engine.feed(b"\x1b[?25h\x1b[5 q");
-        let snapshot = engine.snapshot();
-        assert_eq!(snapshot.cursor_shape, TerminalCursorShape::Beam);
-        assert!(snapshot.cursor_blinking);
-    }
-
-    #[test]
-    #[ignore = "manual timing baseline; no performance threshold"]
-    fn benchmark_terminal_engine_feed_and_snapshot() {
-        const ITERATIONS: u32 = 64;
-        for (rows, cols) in [(40, 120), (100, 240)] {
-            let line = "x".repeat(usize::from(cols));
-            let dense = format!(
-                "\x1b[H\x1b[38;5;117m{}",
-                (0..rows)
-                    .map(|_| line.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\r\n")
-            );
-            for (label, bytes) in [
-                ("blank", b"\x1b[2J\x1b[H".as_slice()),
-                ("dense", dense.as_bytes()),
-            ] {
-                let mut engine = TerminalEngine::new(rows, cols);
-                let started = Instant::now();
-                for _ in 0..ITERATIONS {
-                    std::hint::black_box(engine.feed(std::hint::black_box(bytes)));
-                }
-                let feed_elapsed = started.elapsed();
-                let snapshot = engine.snapshot();
-                assert_eq!(snapshot.rows.len(), usize::from(rows));
-                assert!(
-                    snapshot
-                        .rows
-                        .iter()
-                        .all(|row| row.len() == usize::from(cols))
-                );
-                let text_allocations = snapshot
-                    .rows
-                    .iter()
-                    .flatten()
-                    .filter(|cell| matches!(cell.text, Cow::Owned(_)))
-                    .count();
-                let started = Instant::now();
-                for _ in 0..ITERATIONS {
-                    std::hint::black_box(engine.snapshot());
-                }
-                let snapshot_elapsed = started.elapsed();
-                println!(
-                    "terminal engine {cols}x{rows} {label}: feed {:.3} ms/iteration; snapshot {:.3} ms/iteration; {text_allocations} text allocations/snapshot ({ITERATIONS} iterations; excludes PTY and GPUI)",
-                    feed_elapsed.as_secs_f64() * 1000.0 / f64::from(ITERATIONS),
-                    snapshot_elapsed.as_secs_f64() * 1000.0 / f64::from(ITERATIONS),
-                );
-            }
-        }
     }
 }

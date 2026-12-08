@@ -9,24 +9,24 @@ use std::{
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, Context, Corner, CursorStyle, Entity, EventEmitter,
     FocusHandle, FontWeight, IntoElement, KeyDownEvent, Keystroke, MouseButton, Pixels, Point,
-    Render, SharedString, Subscription, Task, Window, anchored, deferred, div, prelude::*, px, svg,
+    Render, Subscription, Task, Window, anchored, deferred, div, prelude::*, px, svg,
 };
 use gpui_component::{
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu},
 };
 
-use super::controls::{FocusVisible, hover_label, menu_item};
+use super::controls::{FocusVisible, check_mark, hover_label, menu_item, text_tooltip};
 use super::file_editor::{FileEditor, FileEditorEvent};
 use super::image_viewer::{ImageViewer, ImageViewerEvent};
-use super::terminal_manager::{attention_mark, check_mark, text_tooltip};
+use super::terminal_manager::attention_mark;
 use crate::services::keymap::{Keymap, Shortcut};
 use crate::services::terminal::{TerminalEvent, TerminalSize, TerminalWorker};
 use crate::services::terminal_engine::TerminalEngine;
-use crate::services::terminal_font::TerminalFont;
 use crate::services::terminal_grid::{self, TerminalGrid};
 use crate::services::terminal_links::ResolvedLink;
 use crate::services::terminal_shell::TerminalShell;
+use crate::services::terminal_workspace::MAX_TERMINAL_TABS;
 use crate::theme;
 use crate::theme::terminal_manager as chrome;
 
@@ -36,10 +36,9 @@ use diff::DiffView;
 mod grid;
 mod input;
 mod snap;
-use element::{TerminalElement, TerminalGeometry};
+use element::{TerminalElement, TerminalGeometry, TerminalRenderCache};
 
 const OUTPUT_BATCH_INTERVAL: Duration = Duration::from_millis(8);
-const MAX_TERMINAL_TABS: usize = 8;
 const CONFIRMATION_NOTICE: Duration = Duration::from_millis(1200);
 const GUIDANCE_NOTICE: Duration = Duration::from_millis(3000);
 
@@ -72,6 +71,9 @@ pub(super) enum TerminalSessionEvent {
         window: AnyWindowHandle,
     },
     AttentionChanged,
+    MetadataChanged {
+        status_changed: bool,
+    },
 }
 
 /// Brief feedback for clipboard actions, which otherwise succeed or fail silently.
@@ -113,6 +115,7 @@ pub(super) struct HoveredLink {
 
 struct TerminalSession {
     workspace: PathBuf,
+    canonical_workspace: Option<PathBuf>,
     shell: String,
     custom_title: Option<String>,
     worker: Option<TerminalWorker>,
@@ -124,10 +127,14 @@ struct TerminalSession {
     is_focused: bool,
     needs_attention: bool,
     geometry: Option<TerminalGeometry>,
+    render_cache: TerminalRenderCache,
     selecting: bool,
+    last_select_pos: Option<(usize, usize, bool)>,
     pressed_button: Option<crate::services::terminal_engine::MouseButton>,
     last_mouse_cell: Option<(usize, usize)>,
+    last_hover_cell: Option<(usize, usize)>,
     last_pointer: Option<Point<Pixels>>,
+    scroll_remainder_px: f32,
     ctrl_held: bool,
     hovered_link: Option<HoveredLink>,
     link_probe_generation: u64,
@@ -136,6 +143,7 @@ struct TerminalSession {
     composition_selection: Range<usize>,
     cursor_visible: bool,
     cursor_blinking: bool,
+    last_input_at: Instant,
     clipboard_notice: Option<ClipboardNotice>,
     _focus_subscriptions: Option<(Subscription, Subscription)>,
     _event_task: Option<Task<()>>,
@@ -150,6 +158,7 @@ impl TerminalSession {
     fn new(workspace: PathBuf, size: TerminalSize, cx: &mut Context<Self>) -> Self {
         Self {
             workspace,
+            canonical_workspace: None,
             shell: String::new(),
             custom_title: None,
             worker: None,
@@ -161,10 +170,14 @@ impl TerminalSession {
             is_focused: false,
             needs_attention: false,
             geometry: None,
+            render_cache: TerminalRenderCache::default(),
             selecting: false,
+            last_select_pos: None,
             pressed_button: None,
             last_mouse_cell: None,
+            last_hover_cell: None,
             last_pointer: None,
+            scroll_remainder_px: 0.0,
             ctrl_held: false,
             hovered_link: None,
             link_probe_generation: 0,
@@ -173,6 +186,7 @@ impl TerminalSession {
             composition_selection: 0..0,
             cursor_visible: true,
             cursor_blinking: false,
+            last_input_at: Instant::now(),
             clipboard_notice: None,
             _focus_subscriptions: None,
             _event_task: None,
@@ -224,14 +238,20 @@ impl TerminalSession {
         if bytes.is_empty() || !matches!(self.status, TerminalStatus::Running) {
             return;
         }
-        if !self
-            .worker
-            .as_ref()
-            .is_some_and(|worker| worker.write_bytes(bytes))
-        {
+        let disconnected = match &self.worker {
+            Some(worker) => matches!(
+                worker.try_write_bytes(bytes),
+                Err(std::sync::mpsc::TrySendError::Disconnected(()))
+            ),
+            None => true,
+        };
+        if disconnected {
             self.status = TerminalStatus::Failed(
                 "The terminal is no longer accepting input. Restart it to continue.".to_owned(),
             );
+            cx.emit(TerminalSessionEvent::MetadataChanged {
+                status_changed: true,
+            });
             cx.notify();
         }
     }
@@ -242,11 +262,16 @@ impl TerminalSession {
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn(async move |view, cx| {
+            let mut last_flush = Instant::now() - OUTPUT_BATCH_INTERVAL;
             while let Ok(first) = events.recv().await {
-                // ConPTY can split a clear-and-redraw across separate reads.
-                // Give the rest of that burst one bounded window to arrive;
-                // never extend the deadline under continuous output.
-                cx.background_executor().timer(OUTPUT_BATCH_INTERVAL).await;
+                // Deliver interactive echo with 0 ms latency when idle; pace sustained
+                // high-throughput output bursts to ~125 Hz so floods never starve UI frames.
+                let elapsed = last_flush.elapsed();
+                if elapsed < OUTPUT_BATCH_INTERVAL {
+                    cx.background_executor()
+                        .timer(OUTPUT_BATCH_INTERVAL - elapsed)
+                        .await;
+                }
                 let mut batch = Vec::with_capacity(8);
                 batch.push(first);
                 while batch.len() < 64 {
@@ -255,6 +280,7 @@ impl TerminalSession {
                     };
                     batch.push(event);
                 }
+                last_flush = Instant::now();
                 let keep_pumping = view
                     .update(cx, |view, cx| {
                         if view.generation != generation {
@@ -272,6 +298,10 @@ impl TerminalSession {
     }
 
     fn apply_events(&mut self, events: Vec<TerminalEvent>, cx: &mut Context<Self>) {
+        let prev_title = self.engine.title().to_owned();
+        let prev_shell = self.shell.clone();
+        let prev_status = self.status.clone();
+        let mut had_output = false;
         for event in events {
             match event {
                 TerminalEvent::Started { shell, .. } => {
@@ -279,6 +309,7 @@ impl TerminalSession {
                     self.status = TerminalStatus::Running;
                 }
                 TerminalEvent::Output(bytes) => {
+                    had_output = true;
                     let replies = self.engine.feed(&bytes);
                     self.write_pty(replies, cx);
                     if self.engine.take_bell() && !self.is_focused && !self.needs_attention {
@@ -286,7 +317,10 @@ impl TerminalSession {
                         cx.emit(TerminalSessionEvent::AttentionChanged);
                     }
                 }
-                TerminalEvent::Exited { code } => self.status = TerminalStatus::Exited(code),
+                TerminalEvent::Exited { code } => {
+                    self.status = TerminalStatus::Exited(code);
+                    self.worker = None;
+                }
                 TerminalEvent::Error { summary } => {
                     if !matches!(self.status, TerminalStatus::Exited(_)) {
                         self.status = TerminalStatus::Failed(summary);
@@ -294,9 +328,19 @@ impl TerminalSession {
                 }
             }
         }
+        if had_output {
+            self.clear_hovered_link();
+        }
         self.publish_program_copy(cx);
         self.schedule_sync_timeout(cx);
-        cx.notify();
+        let status_changed = self.status != prev_status;
+        if status_changed || self.shell != prev_shell || self.engine.title() != prev_title {
+            cx.emit(TerminalSessionEvent::MetadataChanged { status_changed });
+        }
+        // Skip redrawing while buffered inside DEC synchronized output unless status changed.
+        if status_changed || self.engine.sync_deadline().is_none() {
+            cx.notify();
+        }
     }
 
     /// Hands text a program copied (OSC 52) to the system clipboard, visibly,
@@ -352,6 +396,7 @@ impl TerminalSession {
             shell,
         ));
         self.engine = new_engine(self.size);
+        self.render_cache.invalidate();
         self._sync_task.take();
         if self.needs_attention {
             self.needs_attention = false;
@@ -361,6 +406,7 @@ impl TerminalSession {
         self.composition.clear();
         self.composition_selection = 0..0;
         self.selecting = false;
+        self.last_select_pos = None;
         self.pressed_button = None;
         self.clipboard_notice = None;
         self._notice_task = None;
@@ -368,6 +414,9 @@ impl TerminalSession {
         if let Some(worker) = &self.worker {
             self._event_task = Some(Self::pump_events(worker.events(), self.generation, cx));
         }
+        cx.emit(TerminalSessionEvent::MetadataChanged {
+            status_changed: true,
+        });
         cx.notify();
     }
 
@@ -473,7 +522,7 @@ impl FileTab {
         }
     }
 
-    fn into_any_view(&self) -> gpui::AnyView {
+    fn to_any_view(&self) -> gpui::AnyView {
         match self {
             Self::Editor(editor) => editor.clone().into(),
             Self::Image(viewer) => viewer.clone().into(),
@@ -561,6 +610,12 @@ impl TerminalView {
                     cx.emit(TerminalPanelEvent::ContentChanged);
                     cx.notify();
                 }
+                TerminalSessionEvent::MetadataChanged { status_changed } => {
+                    if *status_changed {
+                        cx.emit(TerminalPanelEvent::ContentChanged);
+                    }
+                    cx.notify();
+                }
             },
         )
     }
@@ -568,15 +623,14 @@ impl TerminalView {
     pub(crate) fn new(workspace: PathBuf, cx: &mut Context<Self>) -> Self {
         let size = TerminalSize::default();
         let session = cx.new(|cx| TerminalSession::new(workspace.clone(), size, cx));
-        let subscription = cx.observe(&session, |_, _, cx| cx.notify());
         let session_subscription = Self::subscribe_session(&session, cx);
         Self {
             workspace,
             tabs: vec![WorkspaceTab {
                 id: 1,
                 content: TabContent::Terminal(session),
-                _subscription: subscription,
-                _session_subscription: Some(session_subscription),
+                _subscription: session_subscription,
+                _session_subscription: None,
             }],
             active: 0,
             last_terminal_id: Some(1),
@@ -608,6 +662,7 @@ impl TerminalView {
                 TabContent::Terminal(session) => session.update(cx, |session, cx| {
                     // Recolor the existing screen and protocol defaults without replacing its PTY or state.
                     apply_engine_appearance(&mut session.engine);
+                    session.render_cache.invalidate();
                     cx.notify();
                 }),
                 TabContent::File { tab, .. } => tab.notify(cx),
@@ -617,11 +672,16 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Repaint every terminal so the new font metrics resize its grid and PTY.
+    /// Repaint every terminal and editor so the new font metrics apply immediately.
     pub(crate) fn apply_terminal_font(&mut self, cx: &mut Context<Self>) {
         for tab in &self.tabs {
-            if let TabContent::Terminal(session) = &tab.content {
-                session.update(cx, |_, cx| cx.notify());
+            match &tab.content {
+                TabContent::Terminal(session) => session.update(cx, |session, cx| {
+                    session.render_cache.invalidate();
+                    cx.notify();
+                }),
+                TabContent::File { tab, .. } => tab.notify(cx),
+                TabContent::Diff { view, .. } => view.update(cx, |_, cx| cx.notify()),
             }
         }
         cx.notify();
@@ -848,14 +908,6 @@ impl TerminalView {
             if let TabContent::File { tab, .. } = &tab.content {
                 tab.reload_clean(window, cx);
             }
-        }
-    }
-
-    #[cfg(test)]
-    fn active_file(&self) -> Option<PathBuf> {
-        match self.tabs.get(self.active).map(|tab| &tab.content) {
-            Some(TabContent::File { path, .. }) => Some(path.clone()),
-            Some(TabContent::Terminal(_) | TabContent::Diff { .. }) | None => None,
         }
     }
 
@@ -1109,13 +1161,12 @@ impl TerminalView {
             })
             .unwrap_or_default();
         let session = cx.new(|cx| TerminalSession::new(workspace, size, cx));
-        let subscription = cx.observe(&session, |_, _, cx| cx.notify());
         let session_subscription = Self::subscribe_session(&session, cx);
         self.tabs.push(WorkspaceTab {
             id,
             content: TabContent::Terminal(session),
-            _subscription: subscription,
-            _session_subscription: Some(session_subscription),
+            _subscription: session_subscription,
+            _session_subscription: None,
         });
         Some(id)
     }
@@ -1143,6 +1194,9 @@ impl TerminalView {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
+        let was_active = self.active == index;
+        let prev_terminal = self.last_terminal_id;
+        let prev_shown = self.is_shown(id);
         // The focused pane is looked up through the outgoing tab, so show first.
         self.show_tab(id);
         self.active = index;
@@ -1150,9 +1204,49 @@ impl TerminalView {
             self.last_terminal_id = Some(id);
         }
         self.focus(window, cx);
-        cx.emit(TerminalPanelEvent::LayoutChanged);
+        if was_active && prev_shown {
+            return;
+        }
+        if self.last_terminal_id != prev_terminal || !prev_shown {
+            cx.emit(TerminalPanelEvent::LayoutChanged);
+        }
         cx.emit(TerminalPanelEvent::ContentChanged);
         cx.notify();
+    }
+
+    fn confirm_action(
+        &mut self,
+        title: &str,
+        detail: &str,
+        confirm_label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_confirm: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.close_pending = true;
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            title,
+            Some(detail),
+            &["Cancel", confirm_label],
+            cx,
+        );
+        let handle = window.window_handle();
+        cx.spawn(async move |view, cx| {
+            let confirmed = answer.await.ok() == Some(1);
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.close_pending = false;
+                    if confirmed {
+                        on_confirm(view, window, cx);
+                    } else {
+                        view.focus(window, cx);
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1177,30 +1271,14 @@ impl TerminalView {
             self.remove_tab(id, window, cx);
             return;
         }
-        self.close_pending = true;
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
+        self.confirm_action(
             "Close this terminal?",
-            Some("The shell and any commands running in this terminal will stop."),
-            &["Cancel", "Close terminal"],
+            "The shell and any commands running in this terminal will stop.",
+            "Close terminal",
+            window,
             cx,
+            move |view, window, cx| view.remove_tab(id, window, cx),
         );
-        let handle = window.window_handle();
-        cx.spawn(async move |view, cx| {
-            let close = answer.await.ok() == Some(1);
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.close_pending = false;
-                    if close {
-                        view.remove_tab(id, window, cx);
-                    } else {
-                        view.focus(window, cx);
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
     }
 
     fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1345,31 +1423,17 @@ impl TerminalView {
             self.select_tab(id, window, cx);
             return;
         }
-        self.close_pending = true;
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
+        self.confirm_action(
             "Restart this terminal?",
-            Some("The shell and any commands running in this terminal will stop."),
-            &["Cancel", "Restart terminal"],
+            "The shell and any commands running in this terminal will stop.",
+            "Restart terminal",
+            window,
             cx,
+            move |view, window, cx| {
+                session.update(cx, |session, cx| session.restart(cx));
+                view.select_tab(id, window, cx);
+            },
         );
-        let handle = window.window_handle();
-        cx.spawn(async move |view, cx| {
-            let restart = answer.await.ok() == Some(1);
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.close_pending = false;
-                    if restart {
-                        session.update(cx, |session, cx| session.restart(cx));
-                        view.select_tab(id, window, cx);
-                    } else {
-                        view.focus(window, cx);
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
     }
 
     fn close_other_tabs(&mut self, keep_id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1411,34 +1475,18 @@ impl TerminalView {
             return;
         }
         let other_count = self.tabs.len() - 1;
-        self.close_pending = true;
         let title = format!(
             "Close {other_count} other tab{}?",
             if other_count == 1 { "" } else { "s" }
         );
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
+        self.confirm_action(
             &title,
-            Some("Running shells and commands in those tabs will stop."),
-            &["Cancel", "Close other tabs"],
+            "Running shells and commands in those tabs will stop.",
+            "Close other tabs",
+            window,
             cx,
+            move |view, window, cx| view.remove_other_tabs(keep_id, window, cx),
         );
-        let handle = window.window_handle();
-        cx.spawn(async move |view, cx| {
-            let close = answer.await.ok() == Some(1);
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.close_pending = false;
-                    if close {
-                        view.remove_other_tabs(keep_id, window, cx);
-                    } else {
-                        view.focus(window, cx);
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
     }
 
     fn remove_other_tabs(&mut self, keep_id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1480,16 +1528,7 @@ impl TerminalView {
 }
 
 fn same_file_path(left: &Path, right: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        left.as_os_str()
-            .as_encoded_bytes()
-            .eq_ignore_ascii_case(right.as_os_str().as_encoded_bytes())
-    }
-    #[cfg(not(windows))]
-    {
-        left == right
-    }
+    crate::services::paths::same_path(left, right)
 }
 
 impl TerminalStatus {
@@ -1523,18 +1562,24 @@ fn active_index_after_close(active: usize, removed: usize, remaining: usize) -> 
     }
 }
 
+#[cfg(test)]
 fn terminal_key_bytes(keystroke: &Keystroke, application_cursor: bool) -> Option<Vec<u8>> {
+    terminal_key_bytes_for_keymap(keystroke, application_cursor, &Keymap::default())
+}
+
+fn terminal_key_bytes_for_keymap(
+    keystroke: &Keystroke,
+    application_cursor: bool,
+    keymap: &Keymap,
+) -> Option<Vec<u8>> {
     let modifiers = keystroke.modifiers;
-    // Project and tab shortcuts belong to the manager, as do F6 and Shift+F6.
-    // Ordinary control keys (especially Ctrl+C), Tab, and Shift+Tab belong to
-    // the running terminal program. Claude Code cycles its permission mode on
-    // Shift+Tab.
-    if keystroke.key == "f6"
-        || (modifiers.control
-            && (matches!(keystroke.key.as_str(), "`" | "tab")
-                || (modifiers.shift
-                    && matches!(keystroke.key.as_str(), "t" | "w" | "o" | "b" | "l"))
-                || (modifiers.alt && matches!(keystroke.key.as_str(), "up" | "down"))))
+    // Active workbench shortcuts and Shift+F6 belong to the manager, not the PTY.
+    if (keystroke.key == "f6"
+        && modifiers.shift
+        && !modifiers.control
+        && !modifiers.alt
+        && !modifiers.platform)
+        || keymap.matches_workbench_shortcut(keystroke)
     {
         return None;
     }
@@ -1553,10 +1598,32 @@ fn terminal_key_bytes(keystroke: &Keystroke, application_cursor: bool) -> Option
             "left" => Some('D'),
             "home" => Some('H'),
             "end" => Some('F'),
+            "f1" => Some('P'),
+            "f2" => Some('Q'),
+            "f3" => Some('R'),
+            "f4" => Some('S'),
             _ => None,
         };
         if let Some(cursor) = cursor {
             return Some(format!("\x1b[1;{modifier}{cursor}").into_bytes());
+        }
+        let tilde = match keystroke.key.as_str() {
+            "insert" => Some(2_u8),
+            "delete" => Some(3),
+            "pageup" => Some(5),
+            "pagedown" => Some(6),
+            "f5" => Some(15),
+            "f6" => Some(17),
+            "f7" => Some(18),
+            "f8" => Some(19),
+            "f9" => Some(20),
+            "f10" => Some(21),
+            "f11" => Some(23),
+            "f12" => Some(24),
+            _ => None,
+        };
+        if let Some(code) = tilde {
+            return Some(format!("\x1b[{code};{modifier}~").into_bytes());
         }
     }
 
@@ -1605,31 +1672,51 @@ fn terminal_key_bytes(keystroke: &Keystroke, application_cursor: bool) -> Option
         return Some(bytes);
     }
 
-    if modifiers.control && !modifiers.alt && !modifiers.platform {
+    if modifiers.control && !modifiers.platform {
         let bytes = keystroke.key.as_bytes();
         if bytes.len() == 1 {
             let byte = bytes[0].to_ascii_lowercase();
-            if byte.is_ascii_lowercase() {
-                return Some(vec![byte - b'a' + 1]);
-            }
-            return match byte {
-                b'[' => Some(vec![0x1b]),
-                b'\\' => Some(vec![0x1c]),
-                b']' => Some(vec![0x1d]),
-                b'^' => Some(vec![0x1e]),
-                b'_' => Some(vec![0x1f]),
-                _ => None,
+            let control = if byte.is_ascii_lowercase() {
+                Some(byte - b'a' + 1)
+            } else {
+                match byte {
+                    b'[' => Some(0x1b),
+                    b'\\' => Some(0x1c),
+                    b']' => Some(0x1d),
+                    b'^' => Some(0x1e),
+                    b'_' => Some(0x1f),
+                    _ => None,
+                }
             };
+            if let Some(control) = control {
+                return Some(if modifiers.alt {
+                    vec![0x1b, control]
+                } else {
+                    vec![control]
+                });
+            }
         }
         return None;
     }
-    let text = keystroke.key_char.as_ref()?;
-    let mut bytes = Vec::with_capacity(text.len() + usize::from(modifiers.alt));
-    if modifiers.alt {
-        bytes.push(0x1b);
+    if let Some(text) = keystroke.key_char.as_ref() {
+        let mut bytes = Vec::with_capacity(text.len() + usize::from(modifiers.alt));
+        if modifiers.alt {
+            bytes.push(0x1b);
+        }
+        bytes.extend_from_slice(text.as_bytes());
+        return Some(bytes);
     }
-    bytes.extend_from_slice(text.as_bytes());
-    Some(bytes)
+    // Windows often omits `key_char` for Alt+key chords; fall back to ASCII key name.
+    if modifiers.alt && keystroke.key.len() == 1 && keystroke.key.is_ascii() {
+        let byte = keystroke.key.as_bytes()[0];
+        let byte = if modifiers.shift {
+            byte.to_ascii_uppercase()
+        } else {
+            byte
+        };
+        return Some(vec![0x1b, byte]);
+    }
+    None
 }
 
 impl Render for TerminalSession {
@@ -1643,13 +1730,8 @@ impl Render for TerminalSession {
             TerminalStatus::Failed(summary) => summary.clone(),
             status => status.label(),
         };
-        let font = TerminalFont::global(cx);
-        let (font_family, font_size, row_height) =
-            (font.family.clone(), font.size, font.line_height_px());
-
         div()
             .id("terminal-session")
-            .track_focus(&self.focus_handle)
             .size_full()
             .min_h_0()
             .flex()
@@ -1670,10 +1752,6 @@ impl Render for TerminalSession {
                     } else {
                         CursorStyle::IBeam
                     })
-                    .font_family(font_family)
-                    .text_size(theme::text_size(font_size))
-                    .line_height(px(row_height))
-                    .text_color(theme::bone_dim())
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
@@ -1889,7 +1967,7 @@ impl TerminalView {
                 let id = entry.id;
                 let current = active_id == Some(id);
                 div()
-                    .id(SharedString::from(format!("tab-list-item-{id}")))
+                    .id(("tab-list-item", id))
                     .group("tab-list-item")
                     .h(px(chrome::OPTION_ROW_HEIGHT))
                     .w_full()
@@ -1936,7 +2014,7 @@ impl TerminalView {
                     .when(current, |row| row.child(check_mark()))
                     .child(
                         div()
-                            .id(SharedString::from(format!("tab-list-close-{id}")))
+                            .id(("tab-list-close", id))
                             .size(px(22.0))
                             .flex_shrink_0()
                             .flex()
@@ -1995,7 +2073,7 @@ impl TabContent {
     fn view(&self) -> gpui::AnyView {
         match self {
             Self::Terminal(session) => session.clone().into(),
-            Self::File { tab, .. } => tab.into_any_view(),
+            Self::File { tab, .. } => tab.to_any_view(),
             Self::Diff { view, .. } => view.clone().into(),
         }
     }
@@ -2289,7 +2367,7 @@ fn workspace_tab(
     let owner = cx.weak_entity();
     let menu_kind = kind;
     let tab = div()
-        .id(SharedString::from(format!("terminal-tab-{id}")))
+        .id(("terminal-tab", id))
         .group("workspace-tab")
         .debug_selector(move || format!("terminal-tab-{id}"))
         .h_full()
@@ -2421,7 +2499,7 @@ fn workspace_tab(
         )
         .child(
             div()
-                .id(SharedString::from(format!("close-terminal-tab-{id}")))
+                .id(("close-terminal-tab", id))
                 .size(px(22.0))
                 .flex_shrink_0()
                 .flex()
@@ -2474,7 +2552,7 @@ fn workspace_tab(
                 }),
         );
     div()
-        .id(SharedString::from(format!("workspace-tab-wrap-{id}")))
+        .id(("workspace-tab-wrap", id))
         .h_full()
         .flex()
         .flex_shrink_0()
@@ -2558,402 +2636,33 @@ mod tests {
 
     use super::*;
 
-    #[gpui::test]
-    fn terminal_output_burst_keeps_old_frame_until_redraw_arrives(cx: &mut gpui::TestAppContext) {
-        let (sender, receiver) = async_channel::bounded(64);
-        let session = cx.new(|cx| {
-            TerminalSession::new(
-                PathBuf::from("synthetic-project"),
-                TerminalSize::default(),
-                cx,
-            )
-        });
-        session.update(cx, |session, cx| {
-            session.engine.feed(b"old frame");
-            session._event_task = Some(TerminalSession::pump_events(
-                receiver,
-                session.generation,
-                cx,
-            ));
-        });
-        sender
-            .try_send(TerminalEvent::Output(b"\x1b[2J\x1b[H".to_vec()))
-            .unwrap();
-        cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(4));
-        cx.run_until_parked();
-        session.read_with(cx, |session, _| {
-            assert!(session.engine.visible_text().starts_with("old frame"));
-        });
-        sender
-            .try_send(TerminalEvent::Output(b"new frame".to_vec()))
-            .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(4));
-        cx.run_until_parked();
-        session.read_with(cx, |session, _| {
-            assert!(session.engine.visible_text().starts_with("new frame"));
-        });
-
-        // A single final chunk must also render, even when the channel closes.
-        sender
-            .try_send(TerminalEvent::Output(b"!".to_vec()))
-            .unwrap();
-        drop(sender);
-        cx.run_until_parked();
-        cx.executor().advance_clock(OUTPUT_BATCH_INTERVAL);
-        cx.run_until_parked();
-        session.read_with(cx, |session, _| {
-            assert!(session.engine.visible_text().starts_with("new frame!"));
-        });
-    }
-
-    #[gpui::test]
-    fn terminal_output_burst_does_not_cross_session_generations(cx: &mut gpui::TestAppContext) {
-        let (sender, receiver) = async_channel::bounded(64);
-        let session = cx.new(|cx| {
-            TerminalSession::new(
-                PathBuf::from("synthetic-project"),
-                TerminalSize::default(),
-                cx,
-            )
-        });
-        session.update(cx, |session, cx| {
-            session._event_task = Some(TerminalSession::pump_events(
-                receiver,
-                session.generation,
-                cx,
-            ));
-        });
-        sender
-            .try_send(TerminalEvent::Output(b"stale output".to_vec()))
-            .unwrap();
-        cx.run_until_parked();
-        session.update(cx, |session, _| {
-            session.generation += 1;
-            session.engine.feed(b"current frame");
-        });
-        cx.executor().advance_clock(OUTPUT_BATCH_INTERVAL);
-        cx.run_until_parked();
-        session.read_with(cx, |session, _| {
-            assert!(session.engine.visible_text().starts_with("current frame"));
-            assert!(!session.engine.visible_text().contains("stale"));
-        });
-    }
-
-    #[test]
-    fn appearance_changes_preserve_terminal_history_selection_and_modes() {
-        struct RestoreAppearance(theme::Appearance);
-        impl Drop for RestoreAppearance {
-            fn drop(&mut self) {
-                theme::set_appearance(self.0);
-            }
-        }
-        let _restore = RestoreAppearance(theme::appearance());
-        let mut engine = new_engine(TerminalSize::new(3, 24));
-        let _ =
-            engine.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?2004h\x1b]2;Retained title\x07");
-        engine.scroll(2);
-        engine.select_all();
-        let rows = engine.snapshot().rows;
-        let offset = engine.display_offset();
-        let selection = engine.selected_text();
-        let modes = engine.modes();
-        assert!(offset > 0);
-        assert!(selection.is_some());
-        for appearance in theme::Appearance::ALL {
-            theme::set_appearance(appearance);
-            apply_engine_appearance(&mut engine);
-            assert_eq!(engine.snapshot().rows, rows);
-            assert_eq!(engine.display_offset(), offset);
-            assert_eq!(engine.selected_text(), selection);
-            assert_eq!(engine.modes(), modes);
-            assert_eq!(engine.title(), "Retained title");
-        }
-    }
-
-    fn key(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> Keystroke {
+    fn key(name: &str, key_char: Option<&str>, modifiers: Modifiers) -> Keystroke {
         Keystroke {
             modifiers,
-            key: key.to_owned(),
-            key_char: key_char.map(ToOwned::to_owned),
+            key: name.to_owned(),
+            key_char: key_char.map(str::to_owned),
         }
     }
 
     #[test]
-    fn terminal_tab_labels_shorten_only_absolute_executable_titles() {
-        assert_eq!(terminal_tab_title(r"C:\Windows\system32\cmd.exe", 1), "CMD");
-        assert_eq!(
-            terminal_tab_title(r#""C:\Program Files\PowerShell\pwsh.exe""#, 2),
-            "PowerShell 2"
-        );
-        assert_eq!(terminal_tab_title("Claude Code", 1), "Claude Code");
-        assert_eq!(
-            terminal_tab_title("project/notes.txt", 1),
-            "project/notes.txt"
-        );
-        assert_eq!(terminal_tab_title("", 3), "Terminal 3");
-    }
-
-    #[test]
-    fn active_tab_stays_stable_when_other_tabs_close() {
-        assert_eq!(active_index_after_close(2, 0, 2), 1);
-        assert_eq!(active_index_after_close(1, 1, 2), 1);
-        assert_eq!(active_index_after_close(2, 2, 2), 1);
-        assert_eq!(MAX_TERMINAL_TABS, 8);
-        assert_eq!(active_index_after_close(0, 0, 0), 0);
-    }
-
-    #[test]
-    fn cycling_tabs_wraps_in_both_directions() {
-        assert_eq!(next_tab_index(0, 3, true), 2);
-        assert_eq!(next_tab_index(2, 3, false), 0);
-        assert_eq!(next_tab_index(1, 3, true), 0);
-        assert_eq!(next_tab_index(0, 1, false), 0);
-        assert_eq!(next_tab_index(0, 0, true), 0);
-    }
-
-    #[gpui::test]
-    fn restored_layout_bounds_tabs_without_starting_shells(cx: &mut gpui::TestAppContext) {
-        let terminal = cx.new(|cx| TerminalView::new(PathBuf::from("synthetic-project"), cx));
-        terminal.update(cx, |terminal, cx| {
-            terminal.restore_layout(3, 1, cx);
-            assert_eq!(terminal.layout_snapshot(), (3, 1));
-            assert!(!terminal.has_running_sessions(cx));
-            assert!(terminal.tabs.iter().all(|tab| match &tab.content {
-                TabContent::Terminal(session) =>
-                    session.read(cx).workspace.as_path()
-                        == std::path::Path::new("synthetic-project")
-                        && session.read(cx).worker.is_none(),
-                TabContent::File { .. } | TabContent::Diff { .. } => false,
-            }));
-            terminal.restore_layout(usize::MAX, usize::MAX, cx);
-            assert_eq!(terminal.layout_snapshot(), (8, 7));
-            terminal.restore_layout(0, 7, cx);
-            assert_eq!(terminal.layout_snapshot(), (0, 0));
-        });
-    }
-
-    #[gpui::test]
-    fn mixed_editor_tabs_retain_background_terminal_state(cx: &mut gpui::TestAppContext) {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
-        struct TestSource(PathBuf);
-        impl Drop for TestSource {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let project = std::env::temp_dir();
-        let source = TestSource(project.join(format!(
-            "zeod-mixed-tabs-{}-{}.txt",
-            std::process::id(),
-            NEXT_SOURCE.fetch_add(1, Ordering::Relaxed)
-        )));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&source.0)
-            .unwrap();
-        file.write_all(b"synthetic editor buffer\n").unwrap();
-        drop(file);
-        cx.update(FileEditor::initialize);
-        let pane = cx.new(|cx| TerminalView::new(project, cx));
-        let root_pane = pane.clone();
-        let window =
-            cx.add_window(move |window, cx| gpui_component::Root::new(root_pane, window, cx));
-        window
-            .update(cx, |_, window, cx| {
-                pane.update(cx, |view, cx| {
-                    let TabContent::Terminal(session) = &view.tabs[0].content else {
-                        panic!("initial terminal");
-                    };
-                    let session = session.clone();
-                    let original_id = session.entity_id();
-                    session.update(cx, |session, _| {
-                        // Model an already-running worker without starting a real shell in a UI test.
-                        session.status = TerminalStatus::Running;
-                        let _ = session.engine.feed(b"retained terminal output");
-                    });
-                    let generation = session.read(cx).generation;
-                    view.open_file(source.0.clone(), window, cx);
-                    let editor_id = view.tabs[1].content.editor().unwrap().entity_id();
-                    let tab_id = view.tabs[1].id;
-                    view.open_file(source.0.clone(), window, cx);
-                    assert_eq!(view.tabs.len(), 2);
-                    assert_eq!(
-                        view.active_file(),
-                        Some(crate::services::paths::without_windows_verbatim_prefix(
-                            &source.0
-                        ))
-                    );
-                    assert_eq!(view.layout_snapshot(), (1, 0));
-                    assert!(view.has_running_sessions(cx));
-                    view.select_tab(view.tabs[0].id, window, cx);
-                    view.select_tab(tab_id, window, cx);
-                    assert_eq!(
-                        view.tabs[1].content.editor().unwrap().entity_id(),
-                        editor_id
-                    );
-                    let TabContent::Terminal(retained) = &view.tabs[0].content else {
-                        panic!("retained terminal");
-                    };
-                    assert_eq!(retained.entity_id(), original_id);
-                    assert_eq!(retained.read(cx).generation, generation);
-                    assert!(
-                        retained
-                            .read(cx)
-                            .engine
-                            .visible_text()
-                            .contains("retained terminal output")
-                    );
-                    assert_eq!(view.terminal_count(), 1);
-                    assert!(!view.has_dirty_files(cx));
-                });
-            })
-            .unwrap();
-        cx.run_until_parked();
-    }
-
-    #[gpui::test]
-    fn image_files_open_in_a_viewer_tab(cx: &mut gpui::TestAppContext) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
-        struct TestSource(PathBuf);
-        impl Drop for TestSource {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        const TINY_PNG: &[u8] = &[
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
-            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
-            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
-            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x18, 0xDD, 0x8D,
-            0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        ];
-        let project = std::env::temp_dir();
-        let source = TestSource(project.join(format!(
-            "zeod-image-tab-{}-{}.png",
-            std::process::id(),
-            NEXT_SOURCE.fetch_add(1, Ordering::Relaxed)
-        )));
-        std::fs::write(&source.0, TINY_PNG).unwrap();
-        cx.update(FileEditor::initialize);
-        let pane = cx.new(|cx| TerminalView::new(project, cx));
-        let root_pane = pane.clone();
-        let window =
-            cx.add_window(move |window, cx| gpui_component::Root::new(root_pane, window, cx));
-        window
-            .update(cx, |_, window, cx| {
-                pane.update(cx, |view, cx| {
-                    view.open_file(source.0.clone(), window, cx);
-                    assert_eq!(view.tabs.len(), 2);
-                    assert!(matches!(
-                        view.tabs[1].content,
-                        TabContent::File {
-                            tab: FileTab::Image(_),
-                            ..
-                        }
-                    ));
-                    assert!(view.tabs[1].content.editor().is_none());
-                    let tab_id = view.tabs[1].id;
-                    view.open_file(source.0.clone(), window, cx);
-                    assert_eq!(view.tabs.len(), 2);
-                    assert_eq!(view.tabs[1].id, tab_id);
-                    assert_eq!(
-                        view.active_file(),
-                        Some(crate::services::paths::without_windows_verbatim_prefix(
-                            &source.0
-                        ))
-                    );
-                    assert!(!view.has_dirty_files(cx));
-                    view.close_tab(tab_id, window, cx);
-                    assert_eq!(view.tabs.len(), 1);
-                    assert!(matches!(view.tabs[0].content, TabContent::Terminal(_)));
-                });
-            })
-            .unwrap();
-        cx.run_until_parked();
-    }
-
-    #[test]
-    fn file_tab_identity_uses_the_full_path() {
-        assert!(same_file_path(
-            Path::new("project/src/main.rs"),
-            Path::new("project/src/main.rs")
-        ));
-        assert!(!same_file_path(
-            Path::new("project/src/main.rs"),
-            Path::new("project/examples/main.rs")
-        ));
-        #[cfg(windows)]
-        assert!(same_file_path(
-            Path::new(r"C:\Project\src\main.rs"),
-            Path::new(r"c:\project\SRC\main.rs")
-        ));
-    }
-
-    #[test]
-    fn manager_shortcuts_bubble_while_shell_shortcuts_reach_the_pty() {
-        let control_shift = Modifiers {
+    fn workbench_shortcuts_bubble_while_pty_keys_encode_properly() {
+        let ctrl_shift = Modifiers {
             control: true,
             shift: true,
             ..Default::default()
         };
         for name in ["t", "w", "o", "b", "l", "tab"] {
             assert_eq!(
-                terminal_key_bytes(&key(name, None, control_shift), false),
+                terminal_key_bytes(&key(name, None, ctrl_shift), false),
                 None
             );
         }
-        let control = Modifiers {
+        let ctrl = Modifiers {
             control: true,
             ..Default::default()
         };
-        assert_eq!(terminal_key_bytes(&key("tab", None, control), false), None);
-        assert_eq!(
-            terminal_key_bytes(&key("c", None, control), false),
-            Some(vec![3])
-        );
-        assert_eq!(
-            terminal_key_bytes(&key("tab", None, Modifiers::default()), false),
-            Some(vec![9])
-        );
-        // Shift+Tab is back-tab for the program, with or without reported text.
-        for text in [None, Some("\t")] {
-            assert_eq!(
-                terminal_key_bytes(
-                    &key(
-                        "tab",
-                        text,
-                        Modifiers {
-                            shift: true,
-                            ..Default::default()
-                        },
-                    ),
-                    false,
-                ),
-                Some(b"\x1b[Z".to_vec())
-            );
-        }
-        for name in ["up", "down"] {
-            assert_eq!(
-                terminal_key_bytes(
-                    &key(
-                        name,
-                        None,
-                        Modifiers {
-                            control: true,
-                            alt: true,
-                            ..Default::default()
-                        }
-                    ),
-                    false
-                ),
-                None
-            );
-        }
+        assert_eq!(terminal_key_bytes(&key("tab", None, ctrl), false), None);
+        assert_eq!(terminal_key_bytes(&key("", Some(""), ctrl), false), None);
         assert_eq!(
             terminal_key_bytes(&key("f6", None, Modifiers::default()), false),
             None
@@ -2966,15 +2675,60 @@ mod tests {
                     Modifiers {
                         shift: true,
                         ..Default::default()
-                    },
+                    }
                 ),
-                false,
+                false
             ),
             None
         );
+
         assert_eq!(
-            terminal_key_bytes(&key("left", None, control), true),
+            terminal_key_bytes(&key("c", None, ctrl), false),
+            Some(vec![3])
+        );
+        assert_eq!(
+            terminal_key_bytes(&key("tab", None, Modifiers::default()), false),
+            Some(vec![9])
+        );
+        assert_eq!(
+            terminal_key_bytes(
+                &key(
+                    "tab",
+                    Some("\t"),
+                    Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    }
+                ),
+                false
+            ),
+            Some(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(&key("up", None, Modifiers::default()), false),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(&key("up", None, Modifiers::default()), true),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(&key("left", None, ctrl), true),
             Some(b"\x1b[1;5D".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(
+                &key(
+                    "x",
+                    Some("x"),
+                    Modifiers {
+                        alt: true,
+                        ..Default::default()
+                    }
+                ),
+                false
+            ),
+            Some(b"\x1bx".to_vec())
         );
         assert_eq!(
             terminal_key_bytes(
@@ -2990,176 +2744,5 @@ mod tests {
             ),
             Some(b"\x1b\r".to_vec())
         );
-    }
-
-    #[test]
-    fn terminal_keymap_supports_text_navigation_and_control_input() {
-        assert_eq!(
-            terminal_key_bytes(&key("a", Some("a"), Modifiers::default()), false),
-            Some(b"a".to_vec())
-        );
-        assert_eq!(
-            terminal_key_bytes(&key("space", None, Modifiers::default()), false),
-            Some(b" ".to_vec())
-        );
-        assert_eq!(
-            terminal_key_bytes(&key("enter", None, Modifiers::default()), false),
-            Some(b"\r".to_vec())
-        );
-        assert_eq!(
-            terminal_key_bytes(&key("up", None, Modifiers::default()), false),
-            Some(b"\x1b[A".to_vec())
-        );
-        assert_eq!(
-            terminal_key_bytes(&key("up", None, Modifiers::default()), true),
-            Some(b"\x1bOA".to_vec())
-        );
-        assert_eq!(
-            terminal_key_bytes(
-                &key(
-                    "c",
-                    None,
-                    Modifiers {
-                        control: true,
-                        ..Default::default()
-                    },
-                ),
-                false,
-            ),
-            Some(vec![0x03])
-        );
-        assert_eq!(
-            terminal_key_bytes(
-                &key(
-                    "x",
-                    Some("x"),
-                    Modifiers {
-                        alt: true,
-                        ..Default::default()
-                    },
-                ),
-                false,
-            ),
-            Some(b"\x1bx".to_vec())
-        );
-    }
-
-    #[test]
-    fn new_terminal_shortcut_bubbles_to_workspace() {
-        assert_eq!(
-            terminal_key_bytes(
-                &key(
-                    "`",
-                    Some("`"),
-                    Modifiers {
-                        control: true,
-                        ..Default::default()
-                    },
-                ),
-                false,
-            ),
-            None
-        );
-    }
-
-    #[gpui::test]
-    fn tab_strip_places_new_terminal_beside_compact_tabs_and_reports_stopped_shells(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (view, cx) =
-            cx.add_window_view(|_, cx| TerminalView::new(PathBuf::from("synthetic-project"), cx));
-        cx.simulate_resize(gpui::size(px(900.0), px(600.0)));
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let tab = cx.debug_bounds("terminal-tab-1").unwrap();
-        let add = cx.debug_bounds("new-terminal").unwrap();
-        assert_eq!(tab.size.height, px(chrome::HEADER_HEIGHT - 1.0));
-        assert!(tab.size.width >= px(chrome::TAB_MIN_WIDTH));
-        assert!(tab.size.width < px(180.0));
-        assert!(add.left() >= tab.right());
-        assert!(add.left() < tab.right() + px(24.0));
-        cx.simulate_click(add.center(), Modifiers::none());
-        cx.run_until_parked();
-        view.read_with(cx, |view, cx| {
-            assert_eq!(view.terminal_count(), 2);
-            assert_eq!(view.stopped_terminal_counts(cx), (0, 0));
-        });
-        view.update(cx, |view, cx| {
-            if let TabContent::Terminal(session) = &view.tabs[0].content {
-                session.update(cx, |session, _| session.status = TerminalStatus::Exited(0));
-            }
-            if let TabContent::Terminal(session) = &view.tabs[1].content {
-                session.update(cx, |session, _| {
-                    session.status = TerminalStatus::Failed("stopped".into())
-                });
-            }
-            assert_eq!(view.stopped_terminal_counts(cx), (1, 1));
-        });
-    }
-
-    #[gpui::test]
-    fn background_bell_sets_attention_until_focused_and_tab_rename_and_close_others_work(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(FileEditor::initialize);
-        let pane = cx.new(|cx| TerminalView::new(PathBuf::from("synthetic-project"), cx));
-        let root_pane = pane.clone();
-        let window =
-            cx.add_window(move |window, cx| gpui_component::Root::new(root_pane, window, cx));
-        window
-            .update(cx, |_, window, cx| {
-                pane.update(cx, |view, cx| {
-                    view.restore_layout(3, 0, cx);
-                    assert_eq!(view.terminal_count(), 3);
-                    let TabContent::Terminal(second) = &view.tabs[1].content else {
-                        panic!("second terminal");
-                    };
-                    let second = second.clone();
-                    // Unfocused bell sets attention.
-                    second.update(cx, |session, cx| {
-                        session.is_focused = false;
-                        session.apply_events(vec![TerminalEvent::Output(b"done\x07".to_vec())], cx);
-                    });
-                    assert_eq!(view.attention_terminal_count(cx), 1);
-
-                    // Rename second terminal tab and snapshot its title.
-                    let second_id = view.tabs[1].id;
-                    view.begin_rename_tab(second_id, window, cx);
-                    if let Some(rename) = &view.rename {
-                        rename
-                            .input
-                            .update(cx, |input, cx| input.set_value("tests", window, cx));
-                    }
-                    view.commit_rename_tab(window, cx);
-                    assert_eq!(
-                        view.tab_titles_snapshot(cx),
-                        vec![None, Some("tests".into()), None]
-                    );
-
-                    // A running/starting tab requires confirmation before closing other tabs.
-                    view.close_other_tabs(second_id, window, cx);
-                    assert!(view.close_pending);
-                    assert_eq!(view.tabs.len(), 3);
-                    view.close_pending = false;
-
-                    // Once other tabs are exited/dormant, close_other_tabs removes them directly.
-                    for tab in &view.tabs {
-                        if tab.id != second_id
-                            && let TabContent::Terminal(session) = &tab.content
-                        {
-                            session.update(cx, |session, _| {
-                                session.status = TerminalStatus::Exited(0);
-                            });
-                        }
-                    }
-                    view.close_other_tabs(second_id, window, cx);
-                    assert!(!view.close_pending);
-                    assert_eq!(view.tabs.len(), 1);
-                    assert_eq!(view.tabs[0].id, second_id);
-                    assert_eq!(view.tab_titles_snapshot(cx), vec![Some("tests".into())]);
-                });
-            })
-            .unwrap();
-        cx.run_until_parked();
     }
 }

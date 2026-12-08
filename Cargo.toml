@@ -47,6 +47,12 @@ codegen-units = 16
 [profile.dev.package.gpui]
 opt-level = 3
 
+[profile.dev.package.gpui-component]
+opt-level = 3
+
+[profile.dev.package.alacritty_terminal]
+opt-level = 3
+
 [profile.dev.package.serde_json]
 opt-level = 3
 

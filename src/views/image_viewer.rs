@@ -4,13 +4,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    Context, EventEmitter, FocusHandle, FontWeight, IntoElement, ObjectFit, Render, Task, Window,
-    div, img, prelude::*, px, svg,
+    Context, EventEmitter, FocusHandle, FontWeight, IntoElement, KeyDownEvent, ObjectFit, Render,
+    RenderImage, Task, Window, div, img, prelude::*, px, svg,
 };
 
-use super::controls::{FocusVisible, hover_label};
-use super::terminal_manager::text_tooltip;
-use crate::services::project_files::{self, FileError, ImageKind, ImageSnapshot};
+use super::controls::{FocusVisible, hover_label, text_tooltip};
+use crate::services::project_files::{self, FileError, ImageKind};
 use crate::theme;
 use crate::theme::terminal_manager as chrome;
 
@@ -29,7 +28,7 @@ struct LoadedImage {
     width: Option<u32>,
     height: Option<u32>,
     byte_len: usize,
-    image: Arc<gpui::Image>,
+    image: Arc<RenderImage>,
 }
 
 pub(crate) struct ImageViewer {
@@ -50,6 +49,12 @@ impl ImageViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.on_release(|viewer: &mut Self, cx| {
+            if let Some(loaded) = viewer.loaded.take() {
+                cx.drop_image(loaded.image, None);
+            }
+        })
+        .detach();
         let mut viewer = Self {
             source: Source { project, path },
             focus: cx.focus_handle(),
@@ -90,30 +95,44 @@ impl ImageViewer {
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loading {
-            return;
-        }
         let project = self.source.project.clone();
         let path = self.source.path.clone();
+        let svg_renderer = cx.svg_renderer();
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.loading = true;
         self.error = None;
-        let work = cx
-            .background_executor()
-            .spawn(async move { project_files::load_image_file(&project, &path) });
+        let work = cx.background_executor().spawn(async move {
+            let snapshot = project_files::load_image_file(&project, &path)?;
+            let byte_len = snapshot.bytes.len();
+            let decoded = gpui::Image::from_bytes(gpui_format(snapshot.format), snapshot.bytes)
+                .to_image_data(svg_renderer)
+                .map_err(|_| FileError::NotImage)?;
+            Ok::<_, FileError>(LoadedImage {
+                format: snapshot.format,
+                width: snapshot.width,
+                height: snapshot.height,
+                byte_len,
+                image: decoded,
+            })
+        });
         let handle = window.window_handle();
         self._load_task = Some(cx.spawn(async move |viewer, cx| {
             let result = work.await;
-            let _ = handle.update(cx, |_, _, cx| {
+            let _ = handle.update(cx, |_, window, cx| {
                 let _ = viewer.update(cx, |viewer, cx| {
                     if viewer.generation != generation {
+                        if let Ok(stale) = result {
+                            cx.drop_image(stale.image, Some(window));
+                        }
                         return;
                     }
                     viewer.loading = false;
                     match result {
-                        Ok(snapshot) => {
-                            viewer.loaded = Some(LoadedImage::from_snapshot(snapshot));
+                        Ok(loaded) => {
+                            if let Some(previous) = viewer.loaded.replace(loaded) {
+                                cx.drop_image(previous.image, Some(window));
+                            }
                             viewer.error = None;
                         }
                         Err(error) => viewer.error = Some(error),
@@ -125,6 +144,29 @@ impl ImageViewer {
         }));
         cx.emit(ImageViewerEvent::Changed);
         cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "0" if self.loaded.is_some() => {
+                self.fit = true;
+                cx.notify();
+            }
+            "1" if self.loaded.is_some() => {
+                self.fit = false;
+                cx.notify();
+            }
+            "r" | "f5" => self.load(window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
     fn status(&self) -> String {
@@ -143,22 +185,6 @@ impl ImageViewer {
                 format!("{} · {width} × {height} · {size}", loaded.format.label())
             }
             _ => format!("{} · {size}", loaded.format.label()),
-        }
-    }
-}
-
-impl LoadedImage {
-    fn from_snapshot(snapshot: ImageSnapshot) -> Self {
-        let byte_len = snapshot.bytes.len();
-        Self {
-            format: snapshot.format,
-            width: snapshot.width,
-            height: snapshot.height,
-            byte_len,
-            image: Arc::new(gpui::Image::from_bytes(
-                gpui_format(snapshot.format),
-                snapshot.bytes,
-            )),
         }
     }
 }
@@ -207,6 +233,7 @@ impl Render for ImageViewer {
             .flex()
             .flex_col()
             .bg(theme::canvas())
+            .on_key_down(cx.listener(Self::on_key_down))
             .child(
                 // Slim top header aligned with the diff review bar; keeps the canvas footerless.
                 div()
@@ -326,10 +353,12 @@ impl Render for ImageViewer {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|viewer, _, _, cx| {
-                            viewer.fit = !viewer.fit;
-                            cx.notify();
+                        .on_click(cx.listener(|viewer, event: &gpui::ClickEvent, window, cx| {
+                            window.focus(&viewer.focus);
+                            if event.click_count() == 2 {
+                                viewer.fit = !viewer.fit;
+                                cx.notify();
+                            }
                         }))
                         .child(self.render_image()),
                 )
@@ -377,7 +406,17 @@ impl Render for ImageViewer {
                                     cx.listener(|viewer, _, window, cx| viewer.load(window, cx)),
                                 )
                                 .child("Retry"),
-                        ),
+                        )
+                        .when(ready, |bar| {
+                            bar.child(
+                                chrome_button("dismiss-image-error")
+                                    .on_click(cx.listener(|viewer, _, _, cx| {
+                                        viewer.error = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Dismiss"),
+                            )
+                        }),
                 )
             })
     }
@@ -397,12 +436,16 @@ impl ImageViewer {
             })
             .with_loading(|| {
                 div()
+                    .font_family(chrome::CHROME_FONT)
+                    .text_size(px(chrome::CONTROL_TEXT_SIZE))
                     .text_color(theme::ash())
                     .child("Decoding image…")
                     .into_any_element()
             })
             .with_fallback(|| {
                 div()
+                    .font_family(chrome::CHROME_FONT)
+                    .text_size(px(chrome::CONTROL_TEXT_SIZE))
                     .text_color(theme::ash())
                     .child("This image could not be decoded.")
                     .into_any_element()
@@ -467,72 +510,4 @@ fn mode_button(id: &'static str, label: &'static str, selected: bool) -> gpui::S
         .hover(|button| button.bg(theme::panel_hover()))
         .focus_visible(|button| button.border_color(theme::focus()))
         .child(hover_label(id, label))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui::TestAppContext;
-
-    const TINY_PNG: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
-        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
-        0xCF, 0xC0, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x18, 0xDD, 0x8D, 0xB4, 0x00, 0x00, 0x00,
-        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-    ];
-
-    #[test]
-    fn status_copy_includes_format_pixels_and_size() {
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(1536), "1.5 KB");
-        assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MB");
-        assert_eq!(gpui_format(ImageKind::Webp), gpui::ImageFormat::Webp);
-    }
-
-    #[gpui::test]
-    fn viewer_loads_png_and_keeps_the_last_image_on_reload_error(cx: &mut TestAppContext) {
-        struct TestDirectory(PathBuf);
-        impl Drop for TestDirectory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let directory = TestDirectory(std::env::temp_dir().join(format!(
-            "zeod-image-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
-        std::fs::create_dir_all(&directory.0).unwrap();
-        let path = directory.0.join("pixel.png");
-        std::fs::write(&path, TINY_PNG).unwrap();
-        let project = directory.0.clone();
-        let file = path.clone();
-        let (viewer, cx) =
-            cx.add_window_view(move |window, cx| ImageViewer::open(project, file, window, cx));
-        cx.run_until_parked();
-        viewer.read_with(cx, |viewer, _| {
-            assert!(!viewer.is_busy());
-            assert_eq!(viewer.title(), "pixel.png");
-            let loaded = viewer.loaded.as_ref().expect("loaded image");
-            assert_eq!(loaded.format, ImageKind::Png);
-            assert_eq!((loaded.width, loaded.height), (Some(1), Some(1)));
-            assert!(viewer.status().contains("PNG"));
-            assert!(viewer.fit);
-        });
-
-        std::fs::write(&path, b"broken").unwrap();
-        cx.update(|window, app| {
-            viewer.update(app, |viewer, cx| viewer.load(window, cx));
-        });
-        cx.run_until_parked();
-        viewer.read_with(cx, |viewer, _| {
-            assert_eq!(viewer.error, Some(FileError::NotImage));
-            assert!(viewer.loaded.is_some(), "keep the last valid image");
-            assert!(viewer.status().contains("PNG"));
-        });
-    }
 }

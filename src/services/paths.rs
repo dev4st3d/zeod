@@ -16,6 +16,34 @@ pub(crate) fn without_windows_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+#[cfg(windows)]
+fn normalized_bytes(path: &Path) -> (&[u8], bool) {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if let Some(rest) = bytes.strip_prefix(br"\\?\UNC\") {
+        (rest, true)
+    } else if let Some(rest) = bytes.strip_prefix(br"\\?\") {
+        (rest, false)
+    } else if let Some(rest) = bytes.strip_prefix(br"\\") {
+        (rest, true)
+    } else {
+        (bytes, false)
+    }
+}
+
+/// Compare two paths for identity, ignoring Windows `\\?\` prefixes and ASCII case.
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let (left_bytes, left_unc) = normalized_bytes(left);
+        let (right_bytes, right_unc) = normalized_bytes(right);
+        left_unc == right_unc && left_bytes.eq_ignore_ascii_case(right_bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -24,6 +52,7 @@ mod tests {
     fn ordinary_paths_are_unchanged() {
         let path = Path::new("synthetic/project");
         assert_eq!(without_windows_verbatim_prefix(path), path);
+        assert!(same_path(path, path));
     }
 
     #[cfg(windows)]
@@ -37,5 +66,17 @@ mod tests {
             without_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\workspace")),
             PathBuf::from(r"\\server\share\workspace")
         );
+        assert!(same_path(
+            Path::new(r"\\?\C:\Synthetic\Workspace"),
+            Path::new(r"c:\synthetic\workspace")
+        ));
+        assert!(same_path(
+            Path::new(r"\\?\UNC\Server\Share\Workspace"),
+            Path::new(r"\\server\share\workspace")
+        ));
+        assert!(!same_path(
+            Path::new(r"C:\synthetic\a"),
+            Path::new(r"C:\synthetic\b")
+        ));
     }
 }

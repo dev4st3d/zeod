@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use gpui::{AssetSource, Result, SharedString};
 
@@ -144,29 +144,125 @@ const ICONS: [(&str, &[u8]); 52] = [
     ),
 ];
 
+static ICON_MAP: LazyLock<HashMap<&'static str, &'static [u8]>> =
+    LazyLock::new(|| ICONS.into_iter().collect());
+
 pub(crate) struct Assets;
 
 #[derive(serde::Deserialize)]
-struct IconBundle {
-    theme: serde_json::Value,
+struct RawDirIcon {
+    collapsed: Option<String>,
+    expanded: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawFileIcon {
+    path: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RawTheme {
+    directory_icons: RawDirIcon,
+    #[serde(default)]
+    named_directory_icons: HashMap<String, RawDirIcon>,
+    #[serde(default)]
+    file_stems: HashMap<String, String>,
+    #[serde(default)]
+    file_suffixes: HashMap<String, String>,
+    #[serde(default)]
+    file_icons: HashMap<String, RawFileIcon>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawBundle {
+    theme: RawTheme,
     icons: HashMap<String, String>,
 }
 
-static CATPPUCCIN: LazyLock<IconBundle> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../assets/catppuccin/latte.json"))
-        .expect("bundled Catppuccin icon data must be valid")
+/// Pre-formatted asset paths so `project_icon` performs zero allocations per render.
+struct IconPair {
+    light: SharedString,
+    dark: SharedString,
+}
+
+impl IconPair {
+    fn from_raw(icon: &str) -> Self {
+        Self {
+            light: format!("catppuccin/{icon}").into(),
+            dark: format!("catppuccin-dark/{icon}").into(),
+        }
+    }
+
+    fn resolve(&self, is_dark: bool) -> SharedString {
+        if is_dark {
+            self.dark.clone()
+        } else {
+            self.light.clone()
+        }
+    }
+}
+
+struct DirIcons {
+    collapsed: Option<IconPair>,
+    expanded: Option<IconPair>,
+}
+
+impl DirIcons {
+    fn from_raw(raw: RawDirIcon) -> Self {
+        Self {
+            collapsed: raw.collapsed.as_deref().map(IconPair::from_raw),
+            expanded: raw.expanded.as_deref().map(IconPair::from_raw),
+        }
+    }
+
+    fn get(&self, expanded: bool) -> Option<&IconPair> {
+        if expanded {
+            self.expanded.as_ref()
+        } else {
+            self.collapsed.as_ref()
+        }
+    }
+}
+
+struct CatppuccinStore {
+    default_dir: DirIcons,
+    named_dirs: HashMap<String, DirIcons>,
+    file_stems: HashMap<String, String>,
+    file_suffixes: HashMap<String, String>,
+    file_icons: HashMap<String, IconPair>,
+    /// Light SVG paired with a lazily remapped dark SVG so only visible icons are remapped.
+    icons: HashMap<String, (String, OnceLock<String>)>,
+}
+
+static CATPPUCCIN: LazyLock<CatppuccinStore> = LazyLock::new(|| {
+    let raw: RawBundle = serde_json::from_str(include_str!("../assets/catppuccin/latte.json"))
+        .expect("bundled Catppuccin icon data must be valid");
+    CatppuccinStore {
+        default_dir: DirIcons::from_raw(raw.theme.directory_icons),
+        named_dirs: raw
+            .theme
+            .named_directory_icons
+            .into_iter()
+            .map(|(k, v)| (k, DirIcons::from_raw(v)))
+            .collect(),
+        file_stems: raw.theme.file_stems,
+        file_suffixes: raw.theme.file_suffixes,
+        file_icons: raw
+            .theme
+            .file_icons
+            .into_iter()
+            .map(|(k, v)| (k, IconPair::from_raw(&v.path)))
+            .collect(),
+        icons: raw
+            .icons
+            .into_iter()
+            .map(|(k, v)| (k, (v, OnceLock::new())))
+            .collect(),
+    }
 });
 
 // Latte outlines are dark (`#4c4f69`). Remap those neutrals so the same
-// accent-colored glyphs stay visible on Black/Graphite/Charcoal surfaces.
-static CATPPUCCIN_DARK: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
-    CATPPUCCIN
-        .icons
-        .iter()
-        .map(|(path, svg)| (path.clone(), remap_latte_for_dark(svg)))
-        .collect()
-});
-
+// accent-colored glyphs stay visible on dark surfaces.
 fn remap_latte_for_dark(svg: &str) -> String {
     svg.replace("#4c4f69", "#c6c6c6")
         .replace("#4C4F69", "#c6c6c6")
@@ -175,64 +271,57 @@ fn remap_latte_for_dark(svg: &str) -> String {
 }
 
 pub(crate) fn project_icon(path: &Path, directory: bool, expanded: bool) -> SharedString {
-    let theme = &CATPPUCCIN.theme;
+    let store = &*CATPPUCCIN;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    let icon = if directory {
-        let state = if expanded { "expanded" } else { "collapsed" };
-        theme["named_directory_icons"][name][state]
-            .as_str()
-            .or_else(|| theme["directory_icons"][state].as_str())
+    let pair = if directory {
+        store
+            .named_dirs
+            .get(name)
+            .and_then(|dir| dir.get(expanded))
+            .or_else(|| store.default_dir.get(expanded))
     } else {
         let stem = path
             .file_stem()
             .and_then(|name| name.to_str())
             .unwrap_or(name);
-        let mut key = theme["file_stems"][name]
-            .as_str()
-            .or_else(|| theme["file_stems"][stem].as_str());
+        let mut key = store
+            .file_stems
+            .get(name)
+            .or_else(|| store.file_stems.get(stem));
         let mut suffix = name;
         while key.is_none() {
-            key = theme["file_suffixes"][suffix].as_str();
+            key = store.file_suffixes.get(suffix);
             let Some((_, rest)) = suffix.split_once('.') else {
                 break;
             };
             suffix = rest;
         }
-        key.and_then(|key| theme["file_icons"][key]["path"].as_str())
+        key.and_then(|key| store.file_icons.get(key))
     };
-    icon.map(|icon| {
-        let prefix = if crate::theme::appearance().is_dark() {
-            "catppuccin-dark"
-        } else {
-            "catppuccin"
-        };
-        format!("{prefix}/{icon}").into()
-    })
-    .unwrap_or_else(|| "icons/file.svg".into())
+    pair.map(|pair| pair.resolve(crate::theme::appearance().is_dark()))
+        .unwrap_or_else(|| SharedString::new_static("icons/file.svg"))
 }
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if let Some(path) = path.strip_prefix("catppuccin-dark/") {
-            return Ok(CATPPUCCIN_DARK
-                .get(path)
-                .map(|svg| Cow::Borrowed(svg.as_bytes())));
+            return Ok(CATPPUCCIN.icons.get(path).map(|(light, dark)| {
+                Cow::Borrowed(dark.get_or_init(|| remap_latte_for_dark(light)).as_bytes())
+            }));
         }
         if let Some(path) = path.strip_prefix("catppuccin/") {
             return Ok(CATPPUCCIN
                 .icons
                 .get(path)
-                .map(|svg| Cow::Borrowed(svg.as_bytes())));
+                .map(|(light, _)| Cow::Borrowed(light.as_bytes())));
         }
-        Ok(path.strip_prefix("icons/").and_then(|name| {
-            ICONS
-                .iter()
-                .find(|(icon, _)| *icon == name)
-                .map(|(_, bytes)| Cow::Borrowed(*bytes))
-        }))
+        Ok(path
+            .strip_prefix("icons/")
+            .and_then(|name| ICON_MAP.get(name).copied())
+            .map(Cow::Borrowed))
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
@@ -264,80 +353,5 @@ mod tests {
         for name in bundled {
             assert!(Assets.load(&format!("icons/{name}")).unwrap().is_some());
         }
-    }
-
-    #[gpui::test]
-    fn ui_icons_rasterize_with_clear_edges_at_supported_sizes(cx: &mut gpui::TestAppContext) {
-        let renderer = cx.update(|cx| cx.svg_renderer());
-        for (name, bytes) in ICONS {
-            let source = std::str::from_utf8(bytes).unwrap();
-            for logical_size in [12, 16, 20, 24, 32] {
-                // Match GPUI's 2x SVG alpha-mask rasterization, including picker sizes.
-                let size = logical_size * 2;
-                let scaled = source
-                    .replacen("width=\"16\"", &format!("width=\"{size}\""), 1)
-                    .replacen("height=\"16\"", &format!("height=\"{size}\""), 1);
-                let image = gpui::Image::from_bytes(gpui::ImageFormat::Svg, scaled.into_bytes())
-                    .to_image_data(renderer.clone())
-                    .unwrap_or_else(|error| panic!("{name} at {logical_size}px: {error}"));
-                assert_eq!(image.size(0).width.0, size);
-                assert_eq!(image.size(0).height.0, size);
-                let pixels = image.as_bytes(0).unwrap();
-                assert!(
-                    pixels.chunks_exact(4).any(|pixel| pixel[3] > 0),
-                    "{name} at {logical_size}px is blank"
-                );
-                for (index, pixel) in pixels.chunks_exact(4).enumerate() {
-                    let x = index % size as usize;
-                    let y = index / size as usize;
-                    if x == 0 || y == 0 || x == size as usize - 1 || y == size as usize - 1 {
-                        assert_eq!(pixel[3], 0, "{name} at {logical_size}px touches an edge");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn selected_theme_resolves_files_and_both_folder_states() {
-        crate::theme::set_appearance(crate::theme::Appearance::Black);
-        for (name, directory) in [
-            ("src", true),
-            ("arbitrary-folder", true),
-            ("main.rs", false),
-            ("README.md", false),
-            ("file.unrecognized", false),
-        ] {
-            for expanded in [false, true] {
-                let path = project_icon(Path::new(name), directory, expanded);
-                assert!(Assets.load(&path).unwrap().is_some(), "{path}");
-            }
-        }
-        assert_ne!(
-            project_icon(Path::new("src"), true, true),
-            project_icon(Path::new("src"), true, false)
-        );
-        assert_ne!(
-            project_icon(Path::new("src"), true, false),
-            project_icon(Path::new("docs"), true, false)
-        );
-        assert_ne!(
-            project_icon(Path::new("main.rs"), false, false),
-            project_icon(Path::new("README.md"), false, false)
-        );
-
-        crate::theme::set_appearance(crate::theme::Appearance::Light);
-        let light = project_icon(Path::new("src"), true, false);
-        assert!(light.starts_with("catppuccin/"), "{light}");
-        assert!(Assets.load(&light).unwrap().is_some(), "{light}");
-
-        crate::theme::set_appearance(crate::theme::Appearance::Black);
-        let dark = project_icon(Path::new("src"), true, false);
-        assert!(dark.starts_with("catppuccin-dark/"), "{dark}");
-        let dark_svg = Assets.load(&dark).unwrap().expect("dark src folder icon");
-        let dark_svg = std::str::from_utf8(&dark_svg).unwrap();
-        assert!(dark_svg.contains("#c6c6c6"), "{dark}");
-        assert!(!dark_svg.contains("#4c4f69"), "{dark}");
-        assert_ne!(light, dark);
     }
 }

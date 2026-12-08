@@ -1,13 +1,9 @@
 //! Commit subject presentation shared by the history list and the commit header.
 
-use gpui::{AnyElement, FontWeight, HighlightStyle, Rgba, StyledText, div, prelude::*, px};
+use gpui::{AnyElement, FontWeight, HighlightStyle, StyledText, div, prelude::*, px};
 
 use crate::services::project_git::workflow;
 use crate::theme::{self, terminal_manager as chrome};
-
-pub(super) fn tint(color: Rgba, alpha: f32) -> Rgba {
-    Rgba { a: alpha, ..color }
-}
 
 /// Flat label for a Conventional Commits prefix. Tone only reinforces the text: the kind
 /// is semibold and the scope is plain muted text, so both read without color.
@@ -30,7 +26,7 @@ pub(super) fn prefix_badge(prefix: workflow::CommitPrefix<'_>) -> gpui::Div {
         .gap(px(5.0))
         .overflow_hidden()
         .rounded(px(4.0))
-        .bg(tint(tone, 0.12))
+        .bg(theme::tint(tone, 0.12))
         .font_family(chrome::CHROME_FONT)
         .text_size(px(chrome::DETAIL_TEXT_SIZE))
         .line_height(px(14.0))
@@ -58,7 +54,7 @@ pub(super) fn subject(text: &str) -> AnyElement {
         return text.to_owned().into_any_element();
     };
     let code = HighlightStyle {
-        background_color: Some(tint(theme::bone(), 0.1).into()),
+        background_color: Some(theme::tint(theme::bone(), 0.1).into()),
         ..Default::default()
     };
     StyledText::new(text)

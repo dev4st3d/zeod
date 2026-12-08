@@ -415,6 +415,7 @@ pub(super) fn git_control(
         .bg(theme::chrome())
         .text_size(px(12.0))
         .text_color(if enabled { theme::bone() } else { theme::ash() })
+        .when(!enabled, |control| control.opacity(0.45))
         .when(!label.is_empty(), |control| {
             control.tooltip(text_tooltip(label.to_string()))
         })
@@ -470,7 +471,9 @@ fn git_primary(
                 })
                 .focus_visible(|style| style.border_color(theme::on_accent()))
         })
-        .when(!enabled, |button| button.border_color(theme::edge()))
+        .when(!enabled, |button| {
+            button.border_color(theme::edge()).opacity(0.45)
+        })
         .child(
             svg()
                 .path(icon)
@@ -579,10 +582,26 @@ fn row_action(
     id: impl Into<gpui::ElementId>,
     icon: &'static str,
     enabled: bool,
+    focusable: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    git_quiet(git_control(id, "", None, enabled))
+    div()
+        .id(id)
         .size(px(ROW_ACTION_SIZE))
-        .px_0()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(rgba(0))
+        .when(!enabled, |control| control.opacity(0.45))
+        .when(enabled, |control| {
+            control
+                .when(focusable, |control| control.tab_index(0))
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::panel_hover()))
+                .focus_visible(|style| style.border_color(theme::focus()))
+        })
         .child(svg().path(icon).size(px(14.0)).text_color(if enabled {
             theme::bone_dim()
         } else {
@@ -727,46 +746,52 @@ impl GitPanel {
                     .items_center()
                     .gap(px(ROW_ACTION_GAP))
                     .child(if working {
-                        row_action(
-                            "git-discard-all",
-                            "icons/undo.svg",
-                            available && !conflicted,
-                        )
-                        .debug_selector(|| "git-discard-all".into())
-                        .tooltip(text_tooltip(if conflicted {
-                            "Resolve merge conflicts before discarding"
-                        } else {
-                            "Discard all changes"
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            cx.stop_propagation();
-                            if view.status.as_ref().is_none_or(|status| status.truncated) {
-                                return;
-                            }
-                            let entries = view.review_entries(DiffKind::WorkingTree);
-                            view.request_discard(entries, window, cx);
-                        }))
-                        .into_any_element()
+                        let discard_enabled = available && !conflicted;
+                        row_action("git-discard-all", "icons/undo.svg", discard_enabled, true)
+                            .debug_selector(|| "git-discard-all".into())
+                            .tooltip(text_tooltip(if conflicted {
+                                "Resolve merge conflicts before discarding"
+                            } else {
+                                "Discard all changes"
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .when(discard_enabled, |button| {
+                                button.on_click(cx.listener(move |view, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if view.status.as_ref().is_none_or(|status| status.truncated) {
+                                        return;
+                                    }
+                                    let entries = view.review_entries(DiffKind::WorkingTree);
+                                    view.request_discard(entries, window, cx);
+                                }))
+                            })
+                            .into_any_element()
                     } else {
                         action_spacer().into_any_element()
                     })
                     .child(
-                        row_action(("git-section-stage", index), stage_icon(kind), available)
-                            .tooltip(text_tooltip(if working {
-                                "Stage all changes"
-                            } else {
-                                "Unstage all changes"
-                            }))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |view, _, window, cx| {
+                        row_action(
+                            ("git-section-stage", index),
+                            stage_icon(kind),
+                            available,
+                            true,
+                        )
+                        .tooltip(text_tooltip(if working {
+                            "Stage all changes"
+                        } else {
+                            "Unstage all changes"
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(available, |button| {
+                            button.on_click(cx.listener(move |view, _, window, cx| {
                                 cx.stop_propagation();
                                 if view.status.as_ref().is_none_or(|status| status.truncated) {
                                     return;
                                 }
                                 let entries = view.review_entries(kind);
                                 view.stage_entries(entries, working, window, cx);
-                            })),
+                            }))
+                        }),
                     ),
             )
     }
@@ -860,10 +885,12 @@ impl GitPanel {
                             .when(!selected, |actions| actions.invisible())
                             .group_hover("git-change-row", |style| style.visible())
                             .child(if working {
+                                let discard_enabled = enabled && !entry.conflicted;
                                 row_action(
                                     ("git-discard", index),
                                     "icons/undo.svg",
-                                    enabled && !entry.conflicted,
+                                    discard_enabled,
+                                    selected,
                                 )
                                 .tooltip(text_tooltip(if entry.untracked {
                                     "Discard new file · move to Recycle Bin"
@@ -871,25 +898,31 @@ impl GitPanel {
                                     "Discard unstaged changes"
                                 }))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    cx.stop_propagation();
-                                    view.request_discard(vec![discard_entry.clone()], window, cx);
-                                }))
+                                .when(discard_enabled, |button| {
+                                    button.on_click(cx.listener(move |view, _, window, cx| {
+                                        cx.stop_propagation();
+                                        view.request_discard(
+                                            vec![discard_entry.clone()],
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                })
                                 .into_any_element()
                             } else {
                                 action_spacer().into_any_element()
                             })
                             .child(
-                                row_action(("git-stage", index), stage_icon(kind), enabled)
-                                    .tooltip(text_tooltip(if working {
-                                        "Stage"
-                                    } else {
-                                        "Unstage"
-                                    }))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                row_action(
+                                    ("git-stage", index),
+                                    stage_icon(kind),
+                                    enabled,
+                                    selected,
+                                )
+                                .tooltip(text_tooltip(if working { "Stage" } else { "Unstage" }))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .when(enabled, |button| {
+                                    button.on_click(cx.listener(move |view, _, window, cx| {
                                         cx.stop_propagation();
                                         view.stage_entries(
                                             vec![stage_entry.clone()],
@@ -897,7 +930,8 @@ impl GitPanel {
                                             window,
                                             cx,
                                         );
-                                    })),
+                                    }))
+                                }),
                             ),
                     ),
             )
@@ -981,31 +1015,34 @@ impl GitPanel {
     }
 
     fn pull_button(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        git_control(
-            "git-pull",
-            "",
-            Some("icons/arrow-down.svg"),
-            self.can_pull(),
-        )
-        .h(px(28.0))
-        .child(self.pull_label())
-        .tooltip(text_tooltip(self.pull_tooltip()))
-        .on_click(cx.listener(|view, _, window, cx| view.pull_current(window, cx)))
-        .into_any_element()
+        let enabled = self.can_pull();
+        git_control("git-pull", "", Some("icons/arrow-down.svg"), enabled)
+            .h(px(28.0))
+            .child(self.pull_label())
+            .tooltip(text_tooltip(self.pull_tooltip()))
+            .when(enabled, |button| {
+                button.on_click(cx.listener(|view, _, window, cx| view.pull_current(window, cx)))
+            })
+            .into_any_element()
     }
 
     fn push_button(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        git_control("git-push", "", Some("icons/arrow-up.svg"), self.can_push())
+        let enabled = self.can_push();
+        git_control("git-push", "", Some("icons/arrow-up.svg"), enabled)
             .h(px(28.0))
             .child(self.push_label())
             .tooltip(text_tooltip(self.push_tooltip()))
-            .on_click(cx.listener(|view, _, window, cx| view.push_current(None, window, cx)))
+            .when(enabled, |button| {
+                button.on_click(
+                    cx.listener(|view, _, window, cx| view.push_current(None, window, cx)),
+                )
+            })
             .into_any_element()
     }
 
     /// Branch select in the panel header; the option list floats over the panel.
     fn branch_select(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let enabled = !self.git_busy() && !self.loading;
+        let enabled = !self.git_busy() && !self.loading && !self.not_repository;
         let branch = self.branch().unwrap_or("No repository").to_owned();
         let open = self.branch_picker;
         // The trigger hugs the branch name so its chevron reads as part of it; a
@@ -1045,15 +1082,21 @@ impl GitPanel {
                             .active(|style| style.bg(theme::selection()))
                             .focus_visible(|style| style.border_color(theme::focus()))
                     })
-                    .tooltip(text_tooltip(format!("Switch branch · B\n{branch}")))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        if view.git_busy() || view.loading {
-                            return;
-                        }
-                        view.toggle_branch_picker();
-                        window.focus(&view.focus);
-                        cx.notify();
+                    .tooltip(text_tooltip(if self.not_repository {
+                        "No Git repository".to_owned()
+                    } else {
+                        format!("Switch branch · B\n{branch}")
                     }))
+                    .when(enabled, |control| {
+                        control.on_click(cx.listener(|view, _, window, cx| {
+                            if view.git_busy() || view.loading || view.not_repository {
+                                return;
+                            }
+                            view.toggle_branch_picker();
+                            window.focus(&view.focus);
+                            cx.notify();
+                        }))
+                    })
                     .child(panel_icon("icons/branch.svg"))
                     .child(
                         div()
@@ -1146,6 +1189,7 @@ impl GitPanel {
             .max(chrome::MENU_WIDTH);
         div()
             .id("branch-list")
+            .track_scroll(&self.branch_scroll)
             .occlude()
             .w(px(width))
             .max_h(px(chrome::MENU_MAX_HEIGHT))
@@ -1314,19 +1358,24 @@ impl GitPanel {
                                                         .disabled(self.switching),
                                                 ),
                                             )
-                                            .child(
+                                            .child({
+                                                let create_enabled = !self.switching;
                                                 git_control(
                                                     "branch-create-submit",
                                                     if self.switching { "…" } else { "Create" },
                                                     None,
-                                                    !self.switching,
+                                                    create_enabled,
                                                 )
                                                 .h(px(28.0))
                                                 .px(px(8.0))
-                                                .on_click(cx.listener(|view, _, window, cx| {
-                                                    view.submit_create_branch(window, cx)
-                                                })),
-                                            ),
+                                                .when(create_enabled, |button| {
+                                                    button.on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.submit_create_branch(window, cx)
+                                                        },
+                                                    ))
+                                                })
+                                            }),
                                     )
                                     .when_some(self.branch_error.clone(), |form, error| {
                                         form.child(
@@ -1459,40 +1508,50 @@ impl GitPanel {
                                 .flex()
                                 .flex_wrap()
                                 .gap(px(6.0))
-                                .child(
+                                .child({
+                                    let refresh_enabled = !self.git_busy();
                                     git_control(
                                         "git-error-refresh",
                                         "Refresh",
                                         Some("icons/refresh.svg"),
-                                        !self.git_busy(),
+                                        refresh_enabled,
                                     )
-                                    .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
-                                )
-                                .child(
+                                    .when(refresh_enabled, |button| {
+                                        button.on_click(cx.listener(|view, _, _, cx| {
+                                            view.refresh(cx)
+                                        }))
+                                    })
+                                })
+                                .child({
+                                    let fetch_enabled =
+                                        !self.git_busy() && self.repository.is_some();
                                     git_control(
                                         "git-error-fetch",
                                         "Fetch",
-                                        Some("icons/arrow-up.svg"),
-                                        !self.git_busy() && self.repository.is_some(),
+                                        Some("icons/refresh.svg"),
+                                        fetch_enabled,
                                     )
-                                    .on_click(cx.listener(
-                                        |view, _, window, cx| view.fetch_current(window, cx),
-                                    )),
-                                )
-                                .child(
+                                    .when(fetch_enabled, |button| {
+                                        button.on_click(cx.listener(|view, _, window, cx| {
+                                            view.fetch_current(window, cx)
+                                        }))
+                                    })
+                                })
+                                .child({
+                                    let dismiss_enabled = !self.git_busy();
                                     git_control(
                                         "dismiss-git-error",
                                         "Dismiss",
                                         None,
-                                        !self.git_busy(),
+                                        dismiss_enabled,
                                     )
-                                    .on_click(cx.listener(
-                                        |view, _, _, cx| {
+                                    .when(dismiss_enabled, |button| {
+                                        button.on_click(cx.listener(|view, _, _, cx| {
                                             view.operation_error = None;
                                             cx.notify();
-                                        },
-                                    )),
-                                ),
+                                        }))
+                                    })
+                                }),
                         ),
                 )
             })
@@ -1597,11 +1656,18 @@ impl GitPanel {
             .into_any_element()
     }
 
-    /// Quiet footer action; hidden when the branch is not behind its upstream.
-    fn composer_pull(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let pulling = self.operation == Some("Pulling…");
+    /// Quiet footer action shared by Pull and Push; hidden when idle.
+    fn composer_sync_action(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        label: String,
+        tooltip: String,
+        active: bool,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> gpui::AnyElement {
         div()
-            .id("git-pull")
+            .id(id)
             .h(px(28.0))
             .px(px(8.0))
             .flex_shrink_0()
@@ -1612,71 +1678,52 @@ impl GitPanel {
             .border_1()
             .border_color(rgba(0))
             .text_size(px(12.0))
-            .text_color(if pulling {
+            .text_color(if active {
                 theme::ash()
             } else {
                 theme::bone_dim()
             })
-            .tooltip(text_tooltip(self.pull_tooltip()))
-            .when(!pulling, |button| {
+            .when(active, |button| button.opacity(0.6))
+            .tooltip(text_tooltip(tooltip))
+            .when(!active, |button| {
                 button
                     .tab_index(0)
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::panel_hover()))
                     .focus_visible(|style| style.border_color(theme::focus()))
-                    .on_click(cx.listener(|view, _, window, cx| view.pull_current(window, cx)))
+                    .on_click(on_click)
             })
             .child(
                 svg()
-                    .path("icons/arrow-down.svg")
+                    .path(icon)
                     .size(px(14.0))
                     .flex_shrink_0()
                     .text_color(theme::ash()),
             )
-            .child(self.pull_label())
+            .child(label)
             .into_any_element()
     }
 
-    /// Quiet footer action; hidden when there is nothing to push.
+    fn composer_pull(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.composer_sync_action(
+            "git-pull",
+            "icons/arrow-down.svg",
+            self.pull_label(),
+            self.pull_tooltip(),
+            self.operation == Some("Pulling…"),
+            cx.listener(|view, _, window, cx| view.pull_current(window, cx)),
+        )
+    }
+
     fn composer_push(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let pushing = self.operation == Some("Pushing…");
-        div()
-            .id("git-push")
-            .h(px(28.0))
-            .px(px(8.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(rgba(0))
-            .text_size(px(12.0))
-            .text_color(if pushing {
-                theme::ash()
-            } else {
-                theme::bone_dim()
-            })
-            .tooltip(text_tooltip(self.push_tooltip()))
-            .when(!pushing, |button| {
-                button
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme::panel_hover()))
-                    .focus_visible(|style| style.border_color(theme::focus()))
-                    .on_click(
-                        cx.listener(|view, _, window, cx| view.push_current(None, window, cx)),
-                    )
-            })
-            .child(
-                svg()
-                    .path("icons/arrow-up.svg")
-                    .size(px(14.0))
-                    .flex_shrink_0()
-                    .text_color(theme::ash()),
-            )
-            .child(self.push_label())
-            .into_any_element()
+        self.composer_sync_action(
+            "git-push",
+            "icons/arrow-up.svg",
+            self.push_label(),
+            self.push_tooltip(),
+            self.operation == Some("Pushing…"),
+            cx.listener(|view, _, window, cx| view.push_current(None, window, cx)),
+        )
     }
 
     fn composer_commit(
@@ -1864,12 +1911,15 @@ impl GitPanel {
                                                 Some("icons/refresh.svg"),
                                                 !busy,
                                             )
-                                            .on_click(
-                                                cx.listener(|view, _, window, cx| {
-                                                    if !view.git_busy() {
-                                                        view.fetch_current(window, cx);
-                                                    }
-                                                }),
+                                            .when(
+                                                !busy,
+                                                |button| {
+                                                    button.on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.fetch_current(window, cx);
+                                                        },
+                                                    ))
+                                                },
                                             ),
                                         )
                                     },
@@ -1954,27 +2004,32 @@ impl GitPanel {
                         },
                     )
                     .when(!self.history.visible, |header| {
+                        let history_enabled = self.repository.is_some();
                         header.child(
                             git_icon_button(
                                 "git-history",
                                 Some("icons/history.svg"),
-                                self.repository.is_some(),
+                                history_enabled,
                             )
                             .tooltip(text_tooltip("History"))
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.toggle_history(window, cx)),
-                            ),
+                            .when(history_enabled, |button| {
+                                button.on_click(cx.listener(|view, _, window, cx| {
+                                    view.toggle_history(window, cx)
+                                }))
+                            }),
                         )
                     })
                     .child(
                         git_icon_button("refresh-git", Some("icons/refresh.svg"), !busy)
                             .tooltip(text_tooltip("Refresh · F5"))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.refresh(cx);
-                                if view.history.visible {
-                                    view.load_history(false, cx);
-                                }
-                            })),
+                            .when(!busy, |button| {
+                                button.on_click(cx.listener(|view, _, _, cx| {
+                                    if view.history.visible {
+                                        view.history.reload_after_refresh = true;
+                                    }
+                                    view.refresh(cx);
+                                }))
+                            }),
                     ),
             )
             .when(self.publish_picker, |panel| {
@@ -2007,21 +2062,22 @@ impl GitPanel {
                                     .tooltip(text_tooltip(format!(
                                         "Publish to {remote}/{branch_name}"
                                     )))
-                                    .on_click(cx.listener(
-                                        move |view, _, window, cx| {
+                                    .when(!busy, |button| {
+                                        button.on_click(cx.listener(move |view, _, window, cx| {
                                             view.push_current(Some(remote.clone()), window, cx)
-                                        },
-                                    ))
+                                        }))
+                                    })
                                 }),
                         )
-                        .child(
-                            git_control("cancel-publish", "Cancel", None, !busy).on_click(
-                                cx.listener(|view, _, _, cx| {
+                        .child(git_control("cancel-publish", "Cancel", None, !busy).when(
+                            !busy,
+                            |button| {
+                                button.on_click(cx.listener(|view, _, _, cx| {
                                     view.publish_picker = false;
                                     cx.notify();
-                                }),
-                            ),
-                        ),
+                                }))
+                            },
+                        )),
                 )
             })
             .child(if self.history.visible {
@@ -2078,7 +2134,9 @@ impl GitPanel {
                                     Some("icons/refresh.svg"),
                                     !busy,
                                 )
-                                .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
+                                .when(!busy, |button| {
+                                    button.on_click(cx.listener(|view, _, _, cx| view.refresh(cx)))
+                                }),
                             ),
                     )
                 },

@@ -93,15 +93,32 @@ impl Section {
         rows
     }
 
-    pub fn progress(&self, index: usize) -> (usize, usize) {
-        let end = self.subtree_end(index);
-        let leaves: Vec<_> = (index + 1..end)
-            .filter(|&i| i + 1 == end || self.tasks[i + 1].depth <= self.tasks[i].depth)
-            .collect();
-        (
-            leaves.iter().filter(|&&i| self.tasks[i].done).count(),
-            leaves.len(),
-        )
+    /// Computes `(done_leaves, total_leaves)` for every task in one O(N) reverse pass.
+    pub fn progress_all(&self) -> Vec<(usize, usize)> {
+        let n = self.tasks.len();
+        let mut out = vec![(0, 0); n];
+        let mut stack: Vec<(usize, usize, usize)> = Vec::with_capacity(MAX_DEPTH + 1);
+        for i in (0..n).rev() {
+            let task = &self.tasks[i];
+            let (mut child_done, mut child_total) = (0, 0);
+            while let Some(&(depth, done, total)) = stack.last() {
+                if depth > task.depth {
+                    child_done += done;
+                    child_total += total;
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+            out[i] = (child_done, child_total);
+            let (subtree_done, subtree_total) = if child_total == 0 {
+                (usize::from(task.done), 1)
+            } else {
+                (child_done, child_total)
+            };
+            stack.push((task.depth, subtree_done, subtree_total));
+        }
+        out
     }
 
     pub fn toggle(&mut self, index: usize) {
@@ -194,11 +211,24 @@ impl Section {
     }
 
     fn refresh_parents(&mut self) {
+        let mut stack: Vec<(usize, bool)> = Vec::with_capacity(MAX_DEPTH + 1);
         for index in (0..self.tasks.len()).rev() {
-            let end = self.subtree_end(index);
-            if end > index + 1 {
-                self.tasks[index].done = self.tasks[index + 1..end].iter().all(|t| t.done);
+            let depth = self.tasks[index].depth;
+            let mut has_child = false;
+            let mut all_done = true;
+            while let Some(&(child_depth, child_done)) = stack.last() {
+                if child_depth > depth {
+                    has_child = true;
+                    all_done &= child_done;
+                    stack.pop();
+                } else {
+                    break;
+                }
             }
+            if has_child {
+                self.tasks[index].done = all_done;
+            }
+            stack.push((depth, self.tasks[index].done));
         }
     }
 }
@@ -220,7 +250,7 @@ mod tests {
     fn completion_and_collapse_follow_the_tree() {
         let mut s = outline();
         s.toggle(1);
-        assert_eq!(s.progress(0), (1, 2));
+        assert_eq!(s.progress_all()[0], (1, 2));
         assert!(!s.tasks[0].done);
         s.toggle(2);
         assert!(s.tasks[0].done);
