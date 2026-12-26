@@ -4,12 +4,16 @@ use super::*;
 mod history;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use history::history_page;
 pub(crate) use history::{
-    CommitDetails, CommitPrefix, CommitSummary, commit_details, commit_file_diff, day_label,
-    history_page, inline_code,
+    CommitDetails, CommitPrefix, CommitSummary, HistoryTracking, commit_details, commit_file_diff,
+    day_label, history_page_cached, inline_code,
 };
 const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const HISTORY_PAGE_SIZE: usize = 40;
+/// Paths per Git invocation, keeping command lines well under the Windows limit.
+const PATH_BATCH: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Upstream {
@@ -31,6 +35,12 @@ pub(crate) struct Repository {
     pub(crate) index: Vec<u8>,
 }
 
+fn join_scope<T>(handle: thread::ScopedJoinHandle<'_, Result<T, String>>) -> Result<T, String> {
+    handle
+        .join()
+        .map_err(|_| GitError::ReadFailed.to_string())?
+}
+
 fn read(root: &Path, arguments: &[OsString]) -> Result<Vec<u8>, String> {
     let output = checked_output(run_git(root, arguments).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -44,12 +54,8 @@ fn read(root: &Path, arguments: &[OsString]) -> Result<Vec<u8>, String> {
 
 fn text(root: &Path, arguments: &[OsString]) -> Result<String, String> {
     String::from_utf8(read(root, arguments)?)
-        .map(|value| value.trim_end_matches(['\r', '\n']).to_owned())
+        .map(|v| v.trim_end_matches(['\r', '\n']).to_owned())
         .map_err(|_| "Git returned unreadable text.".into())
-}
-
-fn oid(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn optional_head(root: &Path) -> Result<Option<String>, String> {
@@ -66,7 +72,19 @@ fn optional_head(root: &Path) -> Result<Option<String>, String> {
     Ok(Some(value.to_owned()))
 }
 
-fn index_snapshot(root: &Path) -> Result<Vec<u8>, String> {
+fn current_branch(root: &Path) -> Result<Option<String>, String> {
+    let output = run_git(root, &args(&["symbolic-ref", "--quiet", "--short", "HEAD"]))
+        .map_err(|e| e.to_string())?;
+    Ok(output
+        .success
+        .then(|| String::from_utf8_lossy(&output.bytes).trim().to_owned()))
+}
+
+pub(super) fn read_remotes(root: &Path) -> Result<Vec<String>, String> {
+    text(root, &args(&["remote"])).map(|v| v.lines().map(str::to_owned).collect())
+}
+
+pub(super) fn index_snapshot(root: &Path) -> Result<Vec<u8>, String> {
     read(
         root,
         &args(&[
@@ -82,13 +100,6 @@ fn index_snapshot(root: &Path) -> Result<Vec<u8>, String> {
     )
 }
 
-pub(super) struct RepositoryParts {
-    head: Option<String>,
-    branch: Option<String>,
-    remotes: Vec<String>,
-    index: Vec<u8>,
-}
-
 pub(super) fn branches_and_upstreams(
     root: &Path,
 ) -> Result<(Vec<String>, HashMap<String, Upstream>), String> {
@@ -101,16 +112,12 @@ pub(super) fn branches_and_upstreams(
         ]),
     )?;
     let text = String::from_utf8(output).map_err(|_| "Git returned unreadable text.".to_owned())?;
-    let mut names = Vec::new();
-    let mut upstreams = HashMap::new();
+    let (mut names, mut upstreams) = (Vec::new(), HashMap::new());
     for line in text.lines() {
         let mut fields = line.split('\0');
-        let Some(name) = fields.next() else {
+        let Some(name) = fields.next().filter(|n| !n.is_empty()) else {
             continue;
         };
-        if name.is_empty() {
-            continue;
-        }
         names.push(name.to_owned());
         if let (Some(label), Some(remote), Some(destination), Some(tracking_ref)) =
             (fields.next(), fields.next(), fields.next(), fields.next())
@@ -131,54 +138,45 @@ pub(super) fn branches_and_upstreams(
     Ok((names, upstreams))
 }
 
-pub(super) fn read_repository_parts(root: &Path) -> Result<RepositoryParts, String> {
-    thread::scope(|scope| {
+/// Lightweight ref-only repository identity (no `index_snapshot` or `rev-list` spawns).
+fn read_branch_state(root: &Path) -> Result<Repository, String> {
+    let (head, branch, remotes, (_, mut upstreams)) = thread::scope(|scope| {
         let head = scope.spawn(|| optional_head(root));
-        let current = scope.spawn(|| {
-            run_git(root, &args(&["symbolic-ref", "--quiet", "--short", "HEAD"]))
-                .map_err(|e| e.to_string())
-        });
-        let remotes = scope.spawn(|| {
-            text(root, &args(&["remote"]))
-                .map(|value| value.lines().map(str::to_owned).collect::<Vec<_>>())
-        });
-        let index = scope.spawn(|| index_snapshot(root));
-        let head = head
-            .join()
-            .map_err(|_| GitError::ReadFailed.to_string())??;
-        let current = current
-            .join()
-            .map_err(|_| GitError::ReadFailed.to_string())??;
-        let branch = current
-            .success
-            .then(|| String::from_utf8_lossy(&current.bytes).trim().to_owned());
-        let remotes = remotes
-            .join()
-            .map_err(|_| GitError::ReadFailed.to_string())??;
-        let index = index
-            .join()
-            .map_err(|_| GitError::ReadFailed.to_string())??;
-        Ok(RepositoryParts {
-            head,
-            branch,
-            remotes,
-            index,
-        })
+        let branch = scope.spawn(|| current_branch(root));
+        let remotes = scope.spawn(|| read_remotes(root));
+        let upstreams = scope.spawn(|| branches_and_upstreams(root));
+        Ok::<_, String>((
+            join_scope(head)?,
+            join_scope(branch)?,
+            join_scope(remotes)?,
+            join_scope(upstreams)?,
+        ))
+    })?;
+    let upstream = branch.as_deref().and_then(|name| upstreams.remove(name));
+    Ok(Repository {
+        root: root.to_path_buf(),
+        branch,
+        head,
+        upstream,
+        remotes,
+        ahead: None,
+        behind: None,
+        index: Vec::new(),
     })
 }
 
-pub(super) fn finish_repository(
-    root: PathBuf,
-    parts: RepositoryParts,
-    upstreams: &mut HashMap<String, Upstream>,
-) -> Result<Repository, String> {
-    let upstream = parts
-        .branch
-        .as_deref()
-        .and_then(|branch| upstreams.remove(branch));
-    let (mut ahead, mut behind) = (None, None);
-    if parts.head.is_some()
-        && let Some(upstream) = &upstream
+#[cfg(test)]
+pub(crate) fn repository(project: &Path) -> Result<Repository, String> {
+    let project_root = fs_root(project).map_err(|e| e.to_string())?;
+    let root = repository_toplevel(&project_root).map_err(|e| e.to_string())?;
+    let (mut repo, index) = thread::scope(|scope| {
+        let state = scope.spawn(|| read_branch_state(&root));
+        let index = scope.spawn(|| index_snapshot(&root));
+        Ok::<_, String>((join_scope(state)?, join_scope(index)?))
+    })?;
+    repo.index = index;
+    if repo.head.is_some()
+        && let Some(upstream) = &repo.upstream
     {
         let output = run_git(
             &root,
@@ -194,37 +192,24 @@ pub(super) fn finish_repository(
         if output.success {
             let counts = String::from_utf8_lossy(&output.bytes);
             let mut counts = counts.split_whitespace();
-            ahead = counts.next().and_then(|value| value.parse().ok());
-            behind = counts.next().and_then(|value| value.parse().ok());
+            repo.ahead = counts.next().and_then(|v| v.parse().ok());
+            repo.behind = counts.next().and_then(|v| v.parse().ok());
         }
     }
-    Ok(Repository {
-        root,
-        branch: parts.branch,
-        head: parts.head,
-        upstream,
-        remotes: parts.remotes,
-        ahead,
-        behind,
-        index: parts.index,
-    })
+    Ok(repo)
 }
 
-pub(crate) fn repository(project: &Path) -> Result<Repository, String> {
-    let project_root = fs_root(project).map_err(|e| e.to_string())?;
-    let root = repository_toplevel(&project_root).map_err(|e| e.to_string())?;
-    let (parts, mut upstreams) = thread::scope(|scope| {
-        let parts = scope.spawn(|| read_repository_parts(&root));
-        let upstreams = scope.spawn(|| branches_and_upstreams(&root));
-        let parts = parts
-            .join()
-            .map_err(|_| GitError::ReadFailed.to_string())??;
-        let (_, upstreams) = upstreams
-            .join()
-            .map_err(|_| GitError::ReadFailed.to_string())??;
-        Ok::<_, String>((parts, upstreams))
-    })?;
-    finish_repository(root, parts, &mut upstreams)
+fn classify_write_stderr(stderr: &[u8]) -> Option<&'static str> {
+    let diagnostic = String::from_utf8_lossy(stderr);
+    if diagnostic.contains("index.lock") {
+        Some("Another Git operation is using this repository. Wait for it to finish, then retry.")
+    } else if diagnostic.contains("unable to auto-detect email")
+        || diagnostic.contains("Author identity unknown")
+    {
+        Some("Set your Git user.name and user.email, then retry the commit. Your message is kept.")
+    } else {
+        None
+    }
 }
 
 fn write(
@@ -238,29 +223,15 @@ fn write(
     if output.success && !output.truncated {
         return Ok(());
     }
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    if diagnostic.contains("unable to auto-detect email")
-        || diagnostic.contains("Author identity unknown")
-    {
-        return Err(
-            "Set your Git user.name and user.email, then retry the commit. Your message is kept."
-                .into(),
-        );
-    }
-    if diagnostic.contains("index.lock") {
-        return Err(
-            "Another Git operation is using this repository. Wait for it to finish, then retry."
-                .into(),
-        );
-    }
-    Err(recovery.to_owned())
+    Err(classify_write_stderr(&output.stderr)
+        .unwrap_or(recovery)
+        .to_owned())
 }
 
-fn scoped_path(project: &Path, path: &Path) -> Result<PathBuf, String> {
-    let root = fs_root(project).map_err(|e| e.to_string())?;
+fn scoped_path_in(root: &Path, path: &Path) -> Result<PathBuf, String> {
     let path = super::super::paths::without_windows_verbatim_prefix(path);
     let relative = if path.is_absolute() {
-        path.strip_prefix(&root)
+        path.strip_prefix(root)
             .map_err(|_| "Choose a file inside this project.")?
     } else {
         &path
@@ -279,15 +250,14 @@ fn scoped_path(project: &Path, path: &Path) -> Result<PathBuf, String> {
     }
     if !fs_root(&ancestor)
         .map_err(|e| e.to_string())?
-        .starts_with(&root)
+        .starts_with(root)
     {
         return Err("Choose a file inside this project.".into());
     }
     Ok(relative.to_path_buf())
 }
 
-/// Creates an empty repository in `project`. Offered only after a status read
-/// found no enclosing repository; rerunning on an existing one is harmless.
+/// Creates an empty repository in `project`.
 pub(crate) fn init(project: &Path) -> Result<(), String> {
     write(
         project,
@@ -301,28 +271,28 @@ pub(crate) fn stage(project: &Path, entries: &[GitEntry], staged: bool) -> Resul
     if entries.is_empty() {
         return Err("Choose a changed file first.".into());
     }
-    let mut paths = Vec::new();
+    let root = fs_root(project).map_err(|e| e.to_string())?;
+    let mut paths = Vec::with_capacity(entries.len());
     for entry in entries {
-        paths.push(scoped_path(project, &entry.path)?);
+        paths.push(scoped_path_in(&root, &entry.path)?);
         if let Some(original) = &entry.original_path {
-            paths.push(scoped_path(project, original)?);
+            paths.push(scoped_path_in(&root, original)?);
         }
     }
     paths.sort();
     paths.dedup();
     let mut arguments = if staged {
         args(&["add", "--all"])
-    } else if optional_head(project)?.is_some() {
+    } else if optional_head(&root)?.is_some() {
         args(&["restore", "--staged"])
-    }
-    // An unborn branch has no HEAD. Remove only the selected index entries.
-    else {
+    } else {
+        // An unborn branch has no HEAD. Remove only the selected index entries.
         args(&["rm", "--cached", "--force", "--ignore-unmatch"])
     };
     arguments.push("--".into());
-    arguments.extend(paths.iter().map(|path| literal(path)));
+    arguments.extend(paths.iter().map(|p| literal(p)));
     write(
-        project,
+        &root,
         &arguments,
         None,
         if staged {
@@ -333,31 +303,36 @@ pub(crate) fn stage(project: &Path, entries: &[GitEntry], staged: bool) -> Resul
     )
 }
 
-pub(crate) fn commit(
-    project: &Path,
-    expected: &Repository,
-    message: &str,
-) -> Result<String, String> {
+fn validate_commit_message(message: &str) -> Result<&str, String> {
     let message = message.trim();
     if message.is_empty() {
-        return Err("Write a commit message first.".into());
+        Err("Write a commit message first.".into())
+    } else if message.len() > 8 * 1024 {
+        Err("Keep the commit message under 8 KiB.".into())
+    } else {
+        Ok(message)
     }
-    if message.len() > 8 * 1024 {
-        return Err("Keep the commit message under 8 KiB.".into());
+}
+
+fn verify_index_unchanged(expected: &Repository, stale: &str) -> Result<(), String> {
+    let (head, index) = thread::scope(|scope| {
+        let head = scope.spawn(|| optional_head(&expected.root));
+        let index = scope.spawn(|| index_snapshot(&expected.root));
+        Ok::<_, String>((join_scope(head)?, join_scope(index)?))
+    })?;
+    if head != expected.head || index != expected.index {
+        return Err(stale.into());
     }
-    if optional_head(&expected.root)? != expected.head
-        || index_snapshot(&expected.root)? != expected.index
-    {
-        return Err(
-            "Staged changes changed since the last refresh. Review them before committing.".into(),
-        );
-    }
+    Ok(())
+}
+
+fn commit_verified(project: &Path, repo_root: &Path, message: &str) -> Result<String, String> {
     let scope = fs_root(project).map_err(|e| e.to_string())?;
-    let status = read_status(&expected.root).map_err(|e| e.to_string())?;
+    let status = read_status_light_in(repo_root, repo_root).map_err(|e| e.to_string())?;
     if status.truncated {
         return Err("Too many changed files to verify the commit. Commit from the repository root in a terminal.".into());
     }
-    if status.entries.iter().any(|entry| entry.conflicted) {
+    if status.entries.iter().any(|e| e.conflicted) {
         return Err("Resolve merge conflicts before committing.".into());
     }
     if !status.entries.iter().any(GitEntry::staged) {
@@ -366,43 +341,48 @@ pub(crate) fn commit(
     if status
         .entries
         .iter()
-        .any(|entry| entry.staged() && !entry.path.starts_with(&scope))
+        .any(|e| e.staged() && !e.path.starts_with(&scope))
     {
         return Err("Other project folders have staged changes. Open the repository root to commit them together.".into());
     }
     write(
-        &expected.root,
+        repo_root,
         &args(&["commit", "--file=-"]),
         Some(message.as_bytes().to_vec()),
         "Commit failed. Check your Git hooks or signing setup, then retry. Your message is kept.",
     )?;
-    optional_head(&expected.root)?.ok_or_else(|| {
+    optional_head(repo_root)?.ok_or_else(|| {
         "Git did not return the saved commit. Refresh history before retrying.".into()
     })
 }
 
-/// Commits with nothing staged: stages exactly the listed changes, then commits them.
-/// A failed commit leaves them staged so the next attempt commits the same set.
+pub(crate) fn commit(
+    project: &Path,
+    expected: &Repository,
+    message: &str,
+) -> Result<String, String> {
+    let message = validate_commit_message(message)?;
+    verify_index_unchanged(
+        expected,
+        "Staged changes changed since the last refresh. Review them before committing.",
+    )?;
+    commit_verified(project, &expected.root, message)
+}
+
+/// Commits with nothing staged: stages the listed changes, then commits them directly.
 pub(crate) fn commit_all(
     project: &Path,
     expected: &Repository,
     entries: &[GitEntry],
     message: &str,
 ) -> Result<String, String> {
-    let message = message.trim();
-    if message.is_empty() {
-        return Err("Write a commit message first.".into());
-    }
-    if message.len() > 8 * 1024 {
-        return Err("Keep the commit message under 8 KiB.".into());
-    }
-    if optional_head(&expected.root)? != expected.head
-        || index_snapshot(&expected.root)? != expected.index
-    {
-        return Err("Changes moved since the last refresh. Review them before committing.".into());
-    }
+    let message = validate_commit_message(message)?;
+    verify_index_unchanged(
+        expected,
+        "Changes moved since the last refresh. Review them before committing.",
+    )?;
     stage(project, entries, true)?;
-    commit(project, &repository(project)?, message)
+    commit_verified(project, &expected.root, message)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -447,7 +427,7 @@ pub(crate) fn push_plan(repository: &Repository, remote: Option<&str>) -> Result
         });
     }
     let remote = remote.ok_or("Choose a remote to publish this branch.")?;
-    if !repository.remotes.iter().any(|name| name == remote) {
+    if !repository.remotes.iter().any(|n| n == remote) {
         return Err("Choose an available Git remote.".into());
     }
     Ok(PushPlan {
@@ -459,7 +439,7 @@ pub(crate) fn push_plan(repository: &Repository, remote: Option<&str>) -> Result
 }
 
 fn verify_branch_unchanged(expected: &Repository, error: &str) -> Result<Repository, String> {
-    let current = repository(&expected.root)?;
+    let current = read_branch_state(&expected.root)?;
     if current.head != expected.head
         || current.branch != expected.branch
         || current.upstream != expected.upstream
@@ -525,7 +505,7 @@ pub(crate) fn push(plan: &PushPlan) -> Result<(), String> {
 }
 
 pub(crate) fn fetch(repository: &Repository, remote: &str) -> Result<(), String> {
-    if !repository.remotes.iter().any(|name| name == remote) {
+    if !repository.remotes.iter().any(|n| n == remote) {
         return Err("Choose an available Git remote.".into());
     }
     write(
@@ -563,8 +543,7 @@ pub(crate) fn pull_plan(repository: &Repository) -> Result<PullPlan, String> {
     })
 }
 
-/// Explicit, fast-forward-only pull. Diverged histories or conflicting local edits fail
-/// cleanly without creating merge commits or auto-stashing.
+/// Explicit, fast-forward-only pull. Diverged histories or conflicting edits fail cleanly.
 pub(crate) fn pull(plan: &PullPlan) -> Result<String, String> {
     let expected = &plan.repository;
     let current = verify_branch_unchanged(
@@ -588,43 +567,34 @@ pub(crate) fn pull(plan: &PullPlan) -> Result<String, String> {
         None,
         WRITE_TIMEOUT,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|e| e.to_string())?;
     if output.success && !output.truncated {
-        let updated = optional_head(&current.root)?;
-        if updated == expected.head {
-            return Ok("Already up to date.".into());
-        }
-        return Ok(format!("Pulled from {}.", plan.label));
+        return Ok(if optional_head(&current.root)? == expected.head {
+            "Already up to date.".into()
+        } else {
+            format!("Pulled from {}.", plan.label)
+        });
+    }
+    if let Some(msg) = classify_write_stderr(&output.stderr) {
+        return Err(msg.into());
     }
     let diagnostic = String::from_utf8_lossy(&output.stderr);
-    if diagnostic.contains("index.lock") {
-        return Err(
-            "Another Git operation is using this repository. Wait for it to finish, then retry."
-                .into(),
-        );
-    }
     if diagnostic.contains("Not possible to fast-forward")
         || diagnostic.contains("diverging branches")
     {
-        return Err(
-            "Cannot fast-forward: local and remote branches have diverged. Merge or rebase in a terminal."
-                .into(),
-        );
-    }
-    if diagnostic.contains("overwritten by merge")
+        Err("Cannot fast-forward: local and remote branches have diverged. Merge or rebase in a terminal.".into())
+    } else if diagnostic.contains("overwritten by merge")
         || diagnostic.contains("uncommitted changes")
         || diagnostic.contains("Please commit your changes")
     {
-        return Err(
+        Err(
             "Local changes would be overwritten by pull. Commit or discard them first, then retry."
                 .into(),
-        );
+        )
+    } else {
+        Err("Pull did not finish. Check authentication or your connection, then retry.".into())
     }
-    Err("Pull did not finish. Check authentication or your connection, then retry.".into())
 }
-
-/// Paths per Git invocation, keeping command lines well under the Windows limit.
-const PATH_BATCH: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
@@ -633,46 +603,49 @@ struct FileStamp {
     head: Option<String>,
 }
 
-/// Index entries and content hashes for `files`, in order. A missing file hashes to `None`.
-fn stamp(project: &Path, files: &[DiscardFile]) -> Result<FileStamp, String> {
+fn stamp_in(project: &Path, relative_paths: &[PathBuf]) -> Result<FileStamp, String> {
     let mut index = Vec::new();
-    let mut contents = Vec::with_capacity(files.len());
-    for batch in files.chunks(PATH_BATCH) {
-        let relative = batch
-            .iter()
-            .map(|file| scoped_path(project, &file.path))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut arguments = args(&["ls-files", "--stage", "-z", "--"]);
-        arguments.extend(relative.iter().map(|path| literal(path)));
-        index.extend(read(project, &arguments)?);
-        let mut present = Vec::with_capacity(relative.len());
-        let mut arguments = args(&["hash-object", "--no-filters", "--"]);
-        for path in &relative {
+    let mut contents = Vec::with_capacity(relative_paths.len());
+    for batch in relative_paths.chunks(PATH_BATCH) {
+        let mut ls_args = args(&["ls-files", "--stage", "-z", "--"]);
+        ls_args.extend(batch.iter().map(|p| literal(p)));
+        let mut present = Vec::with_capacity(batch.len());
+        let mut hash_args = args(&["hash-object", "--no-filters", "--"]);
+        for path in batch {
             match std::fs::symlink_metadata(project.join(path)) {
-                Ok(metadata) if metadata.file_type().is_file() => {
+                Ok(m) if m.file_type().is_file() => {
                     present.push(true);
-                    arguments.push(path.as_os_str().to_owned());
+                    hash_args.push(path.as_os_str().to_owned());
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => present.push(false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => present.push(false),
                 _ => return Err("Discard is only available for regular files. Handle symlinks and submodules in a terminal.".into()),
             }
         }
-        let hashes = if present.contains(&true) {
-            text(project, &arguments)?
-        } else {
-            String::new()
-        };
+        let has_present = present.contains(&true);
+        let (batch_index, hashes) = thread::scope(|scope| {
+            let ls = scope.spawn(|| read(project, &ls_args));
+            let hash = has_present.then(|| scope.spawn(|| text(project, &hash_args)));
+            Ok::<_, String>((
+                join_scope(ls)?,
+                match hash {
+                    Some(h) => join_scope(h)?,
+                    None => String::new(),
+                },
+            ))
+        })?;
+        index.extend(batch_index);
         let mut hashes = hashes.lines();
-        for present in present {
-            let hash = if present {
-                let hash = hashes
-                    .next()
-                    .ok_or("Git returned an incomplete file snapshot. Refresh and retry.")?;
-                Some(hash.to_owned())
+        for exists in present {
+            contents.push(if exists {
+                Some(
+                    hashes
+                        .next()
+                        .ok_or("Git returned an incomplete file snapshot. Refresh and retry.")?
+                        .to_owned(),
+                )
             } else {
                 None
-            };
-            contents.push(hash);
+            });
         }
     }
     Ok(FileStamp {
@@ -693,12 +666,13 @@ pub(crate) struct DiscardFile {
 pub(crate) struct DiscardPlan {
     pub(crate) project: PathBuf,
     pub(crate) files: Vec<DiscardFile>,
+    relative: Vec<PathBuf>,
     snapshot: FileStamp,
 }
 
 impl DiscardPlan {
     pub(crate) fn untracked_count(&self) -> usize {
-        self.files.iter().filter(|file| file.untracked).count()
+        self.files.iter().filter(|f| f.untracked).count()
     }
 }
 
@@ -706,59 +680,62 @@ pub(crate) fn prepare_discard(project: &Path, entries: &[GitEntry]) -> Result<Di
     if entries.is_empty() {
         return Err("Choose a changed file first.".into());
     }
-    if entries.iter().any(|entry| entry.conflicted) {
+    if entries.iter().any(|e| e.conflicted) {
         return Err("Resolve merge conflicts before discarding changes.".into());
     }
     let project = fs_root(project).map_err(|e| e.to_string())?;
-    let files = entries
-        .iter()
-        .map(|entry| {
-            Ok(DiscardFile {
-                path: project.join(scoped_path(&project, &entry.path)?),
-                untracked: entry.untracked,
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let before = stamp(&project, &files)?;
-    let current = read_status(&project).map_err(|e| e.to_string())?;
+    let (mut relative, mut files) = (
+        Vec::with_capacity(entries.len()),
+        Vec::with_capacity(entries.len()),
+    );
+    for entry in entries {
+        let rel = scoped_path_in(&project, &entry.path)?;
+        files.push(DiscardFile {
+            path: project.join(&rel),
+            untracked: entry.untracked,
+        });
+        relative.push(rel);
+    }
+    let repo_root = repository_toplevel(&project).map_err(|e| e.to_string())?;
+    let current = read_status_light_in(&project, &repo_root).map_err(|e| e.to_string())?;
     let unstaged: HashMap<&Path, bool> = current
         .entries
         .iter()
-        .filter(|candidate| candidate.unstaged() && !candidate.conflicted)
-        .map(|candidate| (candidate.path.as_path(), candidate.untracked))
+        .filter(|c| c.unstaged() && !c.conflicted)
+        .map(|c| (c.path.as_path(), c.untracked))
         .collect();
     if files
         .iter()
-        .any(|file| unstaged.get(file.path.as_path()) != Some(&file.untracked))
+        .any(|f| unstaged.get(f.path.as_path()) != Some(&f.untracked))
     {
         return Err("Git state changed since the last refresh. Refresh before discarding.".into());
     }
-    if stamp(&project, &files)? != before {
-        return Err("Files changed while preparing the discard. Refresh and retry.".into());
-    }
+    let snapshot = stamp_in(&project, &relative)?;
     Ok(DiscardPlan {
         project,
         files,
-        snapshot: before,
+        relative,
+        snapshot,
     })
 }
 
 pub(crate) fn discard(plan: &DiscardPlan) -> Result<(), String> {
-    if stamp(&plan.project, &plan.files)? != plan.snapshot {
+    if stamp_in(&plan.project, &plan.relative)? != plan.snapshot {
         return Err(
             "A file or its staged version changed. Review the new changes before discarding."
                 .into(),
         );
     }
-    let tracked = plan
+    let tracked: Vec<&PathBuf> = plan
         .files
         .iter()
-        .filter(|file| !file.untracked)
-        .map(|file| scoped_path(&plan.project, &file.path))
-        .collect::<Result<Vec<_>, _>>()?;
+        .zip(&plan.relative)
+        .filter(|(f, _)| !f.untracked)
+        .map(|(_, rel)| rel)
+        .collect();
     for batch in tracked.chunks(PATH_BATCH) {
         let mut arguments = args(&["restore", "--worktree", "--"]);
-        arguments.extend(batch.iter().map(|path| literal(path)));
+        arguments.extend(batch.iter().map(|p| literal(p)));
         write(
             &plan.project,
             &arguments,
@@ -769,8 +746,8 @@ pub(crate) fn discard(plan: &DiscardPlan) -> Result<(), String> {
     let untracked: Vec<PathBuf> = plan
         .files
         .iter()
-        .filter(|file| file.untracked)
-        .map(|file| file.path.clone())
+        .filter(|f| f.untracked)
+        .map(|f| f.path.clone())
         .collect();
     if untracked.is_empty() {
         return Ok(());

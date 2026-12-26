@@ -4,35 +4,31 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    Context, EventEmitter, FocusHandle, FontWeight, IntoElement, KeyDownEvent, ObjectFit, Render,
-    RenderImage, Task, Window, div, img, prelude::*, px, svg,
+    ClickEvent, Context, EventEmitter, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    ObjectFit, Render, RenderImage, SharedString, Task, Window, div, img, prelude::*, px,
 };
 
-use super::controls::{FocusVisible, hover_label, text_tooltip};
+use super::controls::{
+    action_button, icon_button, lazy_tooltip, pane_placeholder, segmented_option, text_tooltip,
+};
 use crate::services::project_files::{self, FileError, ImageKind};
-use crate::theme;
-use crate::theme::terminal_manager as chrome;
+use crate::theme::{self, terminal_manager as chrome};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImageViewerEvent {
     Changed,
 }
 
-struct Source {
-    project: PathBuf,
-    path: PathBuf,
-}
-
 struct LoadedImage {
     format: ImageKind,
-    width: Option<u32>,
-    height: Option<u32>,
+    dims: Option<(u32, u32)>,
     byte_len: usize,
     image: Arc<RenderImage>,
 }
 
 pub(crate) struct ImageViewer {
-    source: Source,
+    project: PathBuf,
+    path: PathBuf,
     focus: FocusHandle,
     loaded: Option<LoadedImage>,
     fit: bool,
@@ -49,14 +45,15 @@ impl ImageViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.on_release(|viewer: &mut Self, cx| {
-            if let Some(loaded) = viewer.loaded.take() {
+        cx.on_release(|v: &mut Self, cx| {
+            if let Some(loaded) = v.loaded.take() {
                 cx.drop_image(loaded.image, None);
             }
         })
         .detach();
         let mut viewer = Self {
-            source: Source { project, path },
+            project,
+            path,
             focus: cx.focus_handle(),
             loaded: None,
             fit: true,
@@ -70,11 +67,9 @@ impl ImageViewer {
     }
 
     pub(crate) fn title(&self) -> String {
-        self.source
-            .path
+        self.path
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Image".to_owned())
+            .map_or_else(|| "Image".into(), |n| n.to_string_lossy().into_owned())
     }
 
     pub(crate) fn focus(&self, window: &mut Window, _: &mut Context<Self>) {
@@ -86,7 +81,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn retarget(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.source.path = path;
+        self.path = path;
         cx.notify();
     }
 
@@ -95,47 +90,53 @@ impl ImageViewer {
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let project = self.source.project.clone();
-        let path = self.source.path.clone();
-        let svg_renderer = cx.svg_renderer();
+        let (project, path, svg_renderer) =
+            (self.project.clone(), self.path.clone(), cx.svg_renderer());
         self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
+        let gen_id = self.generation;
         self.loading = true;
         self.error = None;
         let work = cx.background_executor().spawn(async move {
-            let snapshot = project_files::load_image_file(&project, &path)?;
-            let byte_len = snapshot.bytes.len();
-            let decoded = gpui::Image::from_bytes(gpui_format(snapshot.format), snapshot.bytes)
+            let snap = project_files::load_image_file(&project, &path)?;
+            let byte_len = snap.bytes.len();
+            let fmt = match snap.format {
+                ImageKind::Png => gpui::ImageFormat::Png,
+                ImageKind::Jpeg => gpui::ImageFormat::Jpeg,
+                ImageKind::Gif => gpui::ImageFormat::Gif,
+                ImageKind::Webp => gpui::ImageFormat::Webp,
+                ImageKind::Bmp => gpui::ImageFormat::Bmp,
+                ImageKind::Tiff => gpui::ImageFormat::Tiff,
+            };
+            let image = gpui::Image::from_bytes(fmt, snap.bytes)
                 .to_image_data(svg_renderer)
                 .map_err(|_| FileError::NotImage)?;
             Ok::<_, FileError>(LoadedImage {
-                format: snapshot.format,
-                width: snapshot.width,
-                height: snapshot.height,
+                format: snap.format,
+                dims: snap.width.zip(snap.height),
                 byte_len,
-                image: decoded,
+                image,
             })
         });
         let handle = window.window_handle();
         self._load_task = Some(cx.spawn(async move |viewer, cx| {
             let result = work.await;
             let _ = handle.update(cx, |_, window, cx| {
-                let _ = viewer.update(cx, |viewer, cx| {
-                    if viewer.generation != generation {
+                let _ = viewer.update(cx, |v, cx| {
+                    if v.generation != gen_id {
                         if let Ok(stale) = result {
                             cx.drop_image(stale.image, Some(window));
                         }
                         return;
                     }
-                    viewer.loading = false;
+                    v.loading = false;
                     match result {
                         Ok(loaded) => {
-                            if let Some(previous) = viewer.loaded.replace(loaded) {
-                                cx.drop_image(previous.image, Some(window));
+                            if let Some(prev) = v.loaded.replace(loaded) {
+                                cx.drop_image(prev.image, Some(window));
                             }
-                            viewer.error = None;
+                            v.error = None;
                         }
-                        Err(error) => viewer.error = Some(error),
+                        Err(err) => v.error = Some(err),
                     }
                     cx.emit(ImageViewerEvent::Changed);
                     cx.notify();
@@ -147,66 +148,45 @@ impl ImageViewer {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus.is_focused(window) {
-            return;
-        }
-        let modifiers = event.keystroke.modifiers;
-        if modifiers.control || modifiers.alt || modifiers.platform {
+        let m = event.keystroke.modifiers;
+        if !self.focus.is_focused(window) || m.control || m.alt || m.platform {
             return;
         }
         match event.keystroke.key.as_str() {
-            "0" if self.loaded.is_some() => {
-                self.fit = true;
-                cx.notify();
+            "0" if self.loaded.is_some() => self.fit = true,
+            "1" if self.loaded.is_some() => self.fit = false,
+            "r" | "f5" => {
+                self.load(window, cx);
+                cx.stop_propagation();
+                return;
             }
-            "1" if self.loaded.is_some() => {
-                self.fit = false;
-                cx.notify();
-            }
-            "r" | "f5" => self.load(window, cx),
             _ => return,
         }
         cx.stop_propagation();
+        cx.notify();
     }
 
     fn status(&self) -> String {
-        if self.loading && self.loaded.is_none() {
-            return "Opening image…".to_owned();
-        }
         if self.loading {
-            return "Reloading image…".to_owned();
-        }
-        let Some(loaded) = &self.loaded else {
-            return "Image unavailable".to_owned();
-        };
-        let size = format_bytes(loaded.byte_len);
-        match (loaded.width, loaded.height) {
-            (Some(width), Some(height)) => {
-                format!("{} · {width} × {height} · {size}", loaded.format.label())
+            return if self.loaded.is_none() {
+                "Opening image…"
+            } else {
+                "Reloading image…"
             }
-            _ => format!("{} · {size}", loaded.format.label()),
+            .into();
         }
-    }
-}
-
-fn gpui_format(kind: ImageKind) -> gpui::ImageFormat {
-    match kind {
-        ImageKind::Png => gpui::ImageFormat::Png,
-        ImageKind::Jpeg => gpui::ImageFormat::Jpeg,
-        ImageKind::Gif => gpui::ImageFormat::Gif,
-        ImageKind::Webp => gpui::ImageFormat::Webp,
-        ImageKind::Bmp => gpui::ImageFormat::Bmp,
-        ImageKind::Tiff => gpui::ImageFormat::Tiff,
-    }
-}
-
-fn format_bytes(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        let Some(l) = &self.loaded else {
+            return "Image unavailable".into();
+        };
+        let sz = match l.byte_len {
+            b if b < 1024 => format!("{b} B"),
+            b if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.0),
+            b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+        };
+        match l.dims {
+            Some((w, h)) => format!("{} · {w} × {h} · {sz}", l.format.label()),
+            None => format!("{} · {sz}", l.format.label()),
+        }
     }
 }
 
@@ -214,14 +194,67 @@ impl EventEmitter<ImageViewerEvent> for ImageViewer {}
 
 impl Render for ImageViewer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ready = self.loaded.is_some();
-        let fit = self.fit;
+        let (ready, fit, status) = (self.loaded.is_some(), self.fit, self.status());
         let relative = self
-            .source
             .path
-            .strip_prefix(&self.source.project)
-            .unwrap_or(&self.source.path);
-        let status = self.status();
+            .strip_prefix(&self.project)
+            .unwrap_or(&self.path)
+            .to_path_buf();
+        let tip_status = status.clone();
+        let mode_btn = |id: &'static str, label: &'static str, target: bool, tip: &'static str| {
+            segmented_option(id, label, fit == target)
+                .h(px(20.0))
+                .tooltip(text_tooltip(tip))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.fit = target;
+                    cx.notify();
+                }))
+        };
+        let stage = if let Some(loaded) = &self.loaded {
+            let image = img(loaded.image.clone())
+                .id("open-image")
+                .object_fit(if fit {
+                    ObjectFit::Contain
+                } else {
+                    ObjectFit::None
+                });
+            let content = if fit {
+                image.size_full().into_any_element()
+            } else {
+                div()
+                    .id("image-actual")
+                    .size_full()
+                    .overflow_scroll()
+                    .child(image)
+                    .into_any_element()
+            };
+            div()
+                .id("image-stage")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|v, ev: &ClickEvent, window, cx| {
+                    window.focus(&v.focus);
+                    if ev.click_count() == 2 {
+                        v.fit = !v.fit;
+                        cx.notify();
+                    }
+                }))
+                .child(content)
+                .into_any_element()
+        } else {
+            pane_placeholder(if self.loading {
+                "Opening image…"
+            } else {
+                "This image could not be opened."
+            })
+            .into_any_element()
+        };
+
         div()
             .id("image-viewer")
             .key_context("ImageViewer")
@@ -235,7 +268,6 @@ impl Render for ImageViewer {
             .bg(theme::canvas())
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
-                // Slim top header aligned with the diff review bar; keeps the canvas footerless.
                 div()
                     .id("image-header")
                     .debug_selector(|| "image-header".into())
@@ -251,7 +283,7 @@ impl Render for ImageViewer {
                     .font_family(chrome::CHROME_FONT)
                     .text_color(theme::bone())
                     .child(
-                        img(crate::assets::project_icon(&self.source.path, false, false))
+                        img(crate::assets::project_icon(&self.path, false, false))
                             .size(px(16.0))
                             .flex_shrink_0(),
                     )
@@ -264,7 +296,9 @@ impl Render for ImageViewer {
                             .items_baseline()
                             .gap(px(8.0))
                             .overflow_hidden()
-                            .tooltip(text_tooltip(format!("{} · {status}", relative.display())))
+                            .tooltip(lazy_tooltip(move || {
+                                SharedString::from(format!("{} · {tip_status}", relative.display()))
+                            }))
                             .child(
                                 div()
                                     .min_w_0()
@@ -295,95 +329,22 @@ impl Render for ImageViewer {
                                 .rounded(px(5.0))
                                 .border_1()
                                 .border_color(theme::edge())
-                                .child(
-                                    mode_button("fit-image", "Fit", fit)
-                                        .tooltip(text_tooltip("Fit image to pane"))
-                                        .on_click(cx.listener(|viewer, _, _, cx| {
-                                            viewer.fit = true;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    mode_button("actual-image", "100%", !fit)
-                                        .tooltip(text_tooltip("Show image at 100%"))
-                                        .on_click(cx.listener(|viewer, _, _, cx| {
-                                            viewer.fit = false;
-                                            cx.notify();
-                                        })),
-                                ),
+                                .child(mode_btn("fit-image", "Fit", true, "Fit image to pane"))
+                                .child(mode_btn(
+                                    "actual-image",
+                                    "100%",
+                                    false,
+                                    "Show image at 100%",
+                                )),
                         )
                     })
                     .child(
-                        div()
-                            .id("reload-image")
-                            .group("reload-image")
-                            .size(px(26.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(chrome::CONTROL_RADIUS))
-                            .border_1()
-                            .border_color(gpui::rgba(0))
-                            .tab_index(0)
-                            .cursor_pointer()
+                        icon_button("reload-image", "icons/refresh.svg", 14.0, 26.0, true)
                             .tooltip(text_tooltip("Reload image"))
-                            .hover(|button| button.bg(theme::panel_hover()))
-                            .focus_visible(|button| button.border_color(theme::focus()))
-                            .on_click(cx.listener(|viewer, _, window, cx| viewer.load(window, cx)))
-                            .child(
-                                svg()
-                                    .path("icons/refresh.svg")
-                                    .size(px(14.0))
-                                    .text_color(theme::ash())
-                                    .group_hover("reload-image", |style| {
-                                        style.text_color(theme::bone())
-                                    }),
-                            ),
+                            .on_click(cx.listener(|v, _, window, cx| v.load(window, cx))),
                     ),
             )
-            .when(ready, |view| {
-                view.child(
-                    div()
-                        .id("image-stage")
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(|viewer, event: &gpui::ClickEvent, window, cx| {
-                            window.focus(&viewer.focus);
-                            if event.click_count() == 2 {
-                                viewer.fit = !viewer.fit;
-                                cx.notify();
-                            }
-                        }))
-                        .child(self.render_image()),
-                )
-            })
-            .when(!ready, |view| {
-                view.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .items_center()
-                        .p(px(chrome::CONTENT_INSET))
-                        .font_family(chrome::CHROME_FONT)
-                        .font_weight(FontWeight::NORMAL)
-                        .text_size(px(chrome::CONTROL_TEXT_SIZE))
-                        .line_height(px(chrome::CONTROL_LINE_HEIGHT))
-                        .text_color(theme::ash())
-                        .child(if self.loading {
-                            "Opening image…"
-                        } else {
-                            "This image could not be opened."
-                        }),
-                )
-            })
+            .child(stage)
             .when_some(self.error.as_ref(), |view, error| {
                 view.child(
                     div()
@@ -395,119 +356,25 @@ impl Render for ImageViewer {
                         .gap(px(chrome::GAP))
                         .bg(theme::error_wash())
                         .font_family(chrome::CHROME_FONT)
-                        .font_weight(FontWeight::NORMAL)
                         .text_size(px(chrome::CONTROL_TEXT_SIZE))
                         .line_height(px(chrome::CONTROL_LINE_HEIGHT))
                         .text_color(theme::error())
                         .child(div().flex_1().min_w_0().child(error.to_string()))
                         .child(
-                            chrome_button("retry-image")
-                                .on_click(
-                                    cx.listener(|viewer, _, window, cx| viewer.load(window, cx)),
-                                )
-                                .child("Retry"),
+                            action_button("retry-image", "Retry", true)
+                                .on_click(cx.listener(|v, _, window, cx| v.load(window, cx))),
                         )
                         .when(ready, |bar| {
                             bar.child(
-                                chrome_button("dismiss-image-error")
-                                    .on_click(cx.listener(|viewer, _, _, cx| {
-                                        viewer.error = None;
+                                action_button("dismiss-image-error", "Dismiss", true).on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        v.error = None;
                                         cx.notify();
-                                    }))
-                                    .child("Dismiss"),
+                                    }),
+                                ),
                             )
                         }),
                 )
             })
     }
-}
-
-impl ImageViewer {
-    fn render_image(&self) -> impl IntoElement {
-        let Some(loaded) = &self.loaded else {
-            return div().into_any_element();
-        };
-        let image = img(loaded.image.clone())
-            .id("open-image")
-            .object_fit(if self.fit {
-                ObjectFit::Contain
-            } else {
-                ObjectFit::None
-            })
-            .with_loading(|| {
-                div()
-                    .font_family(chrome::CHROME_FONT)
-                    .text_size(px(chrome::CONTROL_TEXT_SIZE))
-                    .text_color(theme::ash())
-                    .child("Decoding image…")
-                    .into_any_element()
-            })
-            .with_fallback(|| {
-                div()
-                    .font_family(chrome::CHROME_FONT)
-                    .text_size(px(chrome::CONTROL_TEXT_SIZE))
-                    .text_color(theme::ash())
-                    .child("This image could not be decoded.")
-                    .into_any_element()
-            });
-        if self.fit {
-            image.size_full().into_any_element()
-        } else {
-            div()
-                .id("image-actual")
-                .size_full()
-                .overflow_scroll()
-                .child(image)
-                .into_any_element()
-        }
-    }
-}
-
-fn chrome_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .tab_index(0)
-        .cursor_pointer()
-        .flex_shrink_0()
-        .h(px(chrome::CONTROL_HEIGHT))
-        .px(px(chrome::INSET))
-        .flex()
-        .items_center()
-        .rounded(px(chrome::CONTROL_RADIUS))
-        .border_1()
-        .border_color(theme::edge_soft())
-        .font_family(chrome::CHROME_FONT)
-        .font_weight(FontWeight::MEDIUM)
-        .text_size(px(chrome::CONTROL_TEXT_SIZE))
-        .line_height(px(chrome::CONTROL_LINE_HEIGHT))
-        .text_color(theme::bone())
-        .hover(|button| button.bg(theme::panel_hover()))
-        .focus_visible(|button| button.bg(theme::panel_hover()).text_color(theme::focus()))
-}
-
-fn mode_button(id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .group(id)
-        .tab_index(0)
-        .cursor_pointer()
-        .flex_shrink_0()
-        .h(px(20.0))
-        .px(px(8.0))
-        .flex()
-        .items_center()
-        .rounded(px(3.0))
-        .border_1()
-        .border_color(gpui::rgba(0))
-        .when(selected, |button| button.bg(theme::panel_hover()))
-        .font_family(chrome::CHROME_FONT)
-        .text_size(px(chrome::DETAIL_TEXT_SIZE))
-        .text_color(if selected {
-            theme::bone()
-        } else {
-            theme::ash()
-        })
-        .hover(|button| button.bg(theme::panel_hover()))
-        .focus_visible(|button| button.border_color(theme::focus()))
-        .child(hover_label(id, label))
 }

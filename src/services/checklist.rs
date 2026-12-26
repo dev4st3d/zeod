@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-const MAX_DEPTH: usize = 8;
+pub(crate) const MAX_DEPTH: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Task {
@@ -34,19 +34,12 @@ impl Checklist {
     pub(crate) fn open_count(&self) -> usize {
         self.sections
             .iter()
-            .map(|section| {
-                section
-                    .tasks
-                    .iter()
-                    .enumerate()
-                    .filter(|&(index, task)| {
-                        let is_leaf = index + 1 == section.tasks.len()
-                            || section.tasks[index + 1].depth <= task.depth;
-                        is_leaf && !task.done
-                    })
-                    .count()
+            .flat_map(|s| {
+                s.tasks.iter().enumerate().filter(|&(i, t)| {
+                    !t.done && s.tasks.get(i + 1).is_none_or(|n| n.depth <= t.depth)
+                })
             })
-            .sum()
+            .count()
     }
 }
 
@@ -72,22 +65,19 @@ impl Section {
             return self.tasks.len();
         };
         (index + 1..self.tasks.len())
-            .find(|&next| self.tasks[next].depth <= task.depth)
+            .find(|&n| self.tasks[n].depth <= task.depth)
             .unwrap_or(self.tasks.len())
     }
 
     pub fn visible(&self) -> Vec<usize> {
-        if self.collapsed {
-            return Vec::new();
-        }
         let mut rows = Vec::new();
-        let mut index = 0;
-        while index < self.tasks.len() {
-            rows.push(index);
-            index = if self.tasks[index].collapsed {
-                self.subtree_end(index)
+        let mut i = 0;
+        while !self.collapsed && i < self.tasks.len() {
+            rows.push(i);
+            i = if self.tasks[i].collapsed {
+                self.subtree_end(i)
             } else {
-                index + 1
+                i + 1
             };
         }
         rows
@@ -95,28 +85,24 @@ impl Section {
 
     /// Computes `(done_leaves, total_leaves)` for every task in one O(N) reverse pass.
     pub fn progress_all(&self) -> Vec<(usize, usize)> {
-        let n = self.tasks.len();
-        let mut out = vec![(0, 0); n];
+        let mut out = vec![(0, 0); self.tasks.len()];
         let mut stack: Vec<(usize, usize, usize)> = Vec::with_capacity(MAX_DEPTH + 1);
-        for i in (0..n).rev() {
-            let task = &self.tasks[i];
-            let (mut child_done, mut child_total) = (0, 0);
-            while let Some(&(depth, done, total)) = stack.last() {
-                if depth > task.depth {
-                    child_done += done;
-                    child_total += total;
-                    stack.pop();
-                } else {
-                    break;
-                }
+        for (i, t) in self.tasks.iter().enumerate().rev() {
+            let (mut done, mut total) = (0, 0);
+            while let Some((_, d, n)) = stack.pop_if(|(depth, _, _)| *depth > t.depth) {
+                done += d;
+                total += n;
             }
-            out[i] = (child_done, child_total);
-            let (subtree_done, subtree_total) = if child_total == 0 {
-                (usize::from(task.done), 1)
-            } else {
-                (child_done, child_total)
-            };
-            stack.push((task.depth, subtree_done, subtree_total));
+            out[i] = (done, total);
+            stack.push((
+                t.depth,
+                if total == 0 {
+                    usize::from(t.done)
+                } else {
+                    done
+                },
+                total.max(1),
+            ));
         }
         out
     }
@@ -127,9 +113,9 @@ impl Section {
         };
         let done = !task.done;
         let end = self.subtree_end(index);
-        for task in &mut self.tasks[index..end] {
-            task.done = done;
-        }
+        self.tasks[index..end]
+            .iter_mut()
+            .for_each(|t| t.done = done);
         self.refresh_parents();
     }
 
@@ -155,80 +141,76 @@ impl Section {
     }
 
     pub fn remove(&mut self, index: usize) {
-        if index >= self.tasks.len() {
-            return;
+        if index < self.tasks.len() {
+            let end = self.subtree_end(index);
+            self.tasks.drain(index..end);
+            self.refresh_parents();
         }
+    }
+
+    fn indent_anchor(&self, index: usize, outdent: bool) -> Option<(usize, usize)> {
+        let depth = self.tasks.get(index)?.depth;
         let end = self.subtree_end(index);
-        self.tasks.drain(index..end);
-        self.refresh_parents();
+        if outdent {
+            let parent =
+                (depth > 0).then(|| (0..index).rev().find(|&i| self.tasks[i].depth < depth))??;
+            Some((parent, end))
+        } else {
+            let prev = (0..index).rev().find(|&i| self.tasks[i].depth <= depth)?;
+            (self.tasks[prev].depth == depth
+                && self.tasks[index..end].iter().all(|t| t.depth < MAX_DEPTH))
+            .then_some((prev, end))
+        }
+    }
+
+    pub fn can_indent(&self, index: usize, outdent: bool) -> bool {
+        self.indent_anchor(index, outdent).is_some()
     }
 
     /// Reparent the entire subtree, keeping later siblings under their original parent.
     pub fn indent(&mut self, index: usize, outdent: bool) -> Option<usize> {
-        let depth = self.tasks.get(index)?.depth;
-        let end = self.subtree_end(index);
-        if outdent {
-            if depth == 0 {
-                return None;
-            }
-            let parent = (0..index).rev().find(|&i| self.tasks[i].depth < depth)?;
-            let destination = self.subtree_end(parent);
+        let (anchor, end) = self.indent_anchor(index, outdent)?;
+        let next = if outdent {
+            let dest = self.subtree_end(anchor);
             let mut moved: Vec<_> = self.tasks.drain(index..end).collect();
-            for task in &mut moved {
-                task.depth -= 1;
-            }
-            let index = destination - moved.len();
-            self.tasks.splice(index..index, moved);
-            self.refresh_parents();
-            Some(index)
+            moved.iter_mut().for_each(|t| t.depth -= 1);
+            let pos = dest - moved.len();
+            self.tasks.splice(pos..pos, moved);
+            pos
         } else {
-            let previous = (0..index).rev().find(|&i| self.tasks[i].depth <= depth)?;
-            if self.tasks[previous].depth != depth
-                || self.tasks[index..end].iter().any(|t| t.depth >= MAX_DEPTH)
-            {
-                return None;
-            }
-            self.tasks[previous].collapsed = false;
-            for task in &mut self.tasks[index..end] {
-                task.depth += 1;
-            }
-            self.refresh_parents();
-            Some(index)
-        }
+            self.tasks[anchor].collapsed = false;
+            self.tasks[index..end].iter_mut().for_each(|t| t.depth += 1);
+            index
+        };
+        self.refresh_parents();
+        Some(next)
     }
 
     pub fn normalize(&mut self) {
-        let mut previous = 0;
-        for (index, task) in self.tasks.iter_mut().enumerate() {
-            task.depth = if index == 0 {
+        let mut prev = 0;
+        for (i, task) in self.tasks.iter_mut().enumerate() {
+            task.depth = if i == 0 {
                 0
             } else {
-                task.depth.min(previous + 1).min(MAX_DEPTH)
+                task.depth.min(prev + 1).min(MAX_DEPTH)
             };
-            previous = task.depth;
+            prev = task.depth;
         }
         self.refresh_parents();
     }
 
     fn refresh_parents(&mut self) {
         let mut stack: Vec<(usize, bool)> = Vec::with_capacity(MAX_DEPTH + 1);
-        for index in (0..self.tasks.len()).rev() {
-            let depth = self.tasks[index].depth;
-            let mut has_child = false;
-            let mut all_done = true;
-            while let Some(&(child_depth, child_done)) = stack.last() {
-                if child_depth > depth {
-                    has_child = true;
-                    all_done &= child_done;
-                    stack.pop();
-                } else {
-                    break;
-                }
+        for task in self.tasks.iter_mut().rev() {
+            let (mut has_child, mut all_done) = (false, true);
+            while let Some((_, done)) = stack.pop_if(|(d, _)| *d > task.depth) {
+                has_child = true;
+                all_done &= done;
             }
             if has_child {
-                self.tasks[index].done = all_done;
+                task.done = all_done;
             }
-            stack.push((depth, self.tasks[index].done));
+            stack.push((task.depth, task.done));
         }
     }
 }
@@ -239,10 +221,14 @@ mod tests {
 
     fn outline() -> Section {
         let mut s = Section::new("Synthetic".into());
-        s.add("Parent".into(), None);
-        s.add("First".into(), Some(0));
-        s.add("Second".into(), Some(0));
-        s.add("Sibling".into(), None);
+        for (label, parent) in [
+            ("Parent", None),
+            ("First", Some(0)),
+            ("Second", Some(0)),
+            ("Sibling", None),
+        ] {
+            s.add(label.into(), parent);
+        }
         s
     }
 
@@ -267,11 +253,13 @@ mod tests {
         let mut s = outline();
         s.add("Grandchild".into(), Some(1));
         assert_eq!(s.indent(1, true), Some(2));
+        let pairs: Vec<_> = s
+            .tasks
+            .iter()
+            .map(|t| (t.label.as_str(), t.depth))
+            .collect();
         assert_eq!(
-            s.tasks
-                .iter()
-                .map(|t| (t.label.as_str(), t.depth))
-                .collect::<Vec<_>>(),
+            pairs,
             [
                 ("Parent", 0),
                 ("Second", 1),
@@ -283,10 +271,8 @@ mod tests {
         assert_eq!(s.indent(2, false), Some(2));
         assert_eq!(s.tasks[3].depth, 2);
         s.remove(2);
-        assert_eq!(
-            s.tasks.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(),
-            ["Parent", "Second", "Sibling"]
-        );
+        let labels: Vec<_> = s.tasks.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(labels, ["Parent", "Second", "Sibling"]);
     }
 
     #[test]
@@ -295,10 +281,8 @@ mod tests {
         s.tasks[0].depth = 99;
         s.tasks[1].depth = 99;
         s.normalize();
-        assert_eq!(s.tasks[0].depth, 0);
-        assert_eq!(s.tasks[1].depth, 1);
-        assert_eq!(s.indent(0, false), None);
-        assert_eq!(s.indent(0, true), None);
+        assert_eq!((s.tasks[0].depth, s.tasks[1].depth), (0, 1));
+        assert_eq!((s.indent(0, false), s.indent(0, true)), (None, None));
         for i in 0..MAX_DEPTH {
             s.add(format!("Level {i}"), Some(i));
         }
@@ -314,7 +298,6 @@ mod tests {
         let mut checklist = Checklist {
             sections: vec![first.clone(), second],
         };
-        // First section has 3 leaves (First, Second, Sibling); Parent derives from its children.
         assert_eq!(checklist.open_count(), 4);
         first.toggle(1);
         checklist.sections[0] = first;

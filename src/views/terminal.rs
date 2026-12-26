@@ -2,45 +2,53 @@
 
 use std::{
     ops::Range,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    AnyWindowHandle, Bounds, ClipboardItem, Context, Corner, CursorStyle, Entity, EventEmitter,
-    FocusHandle, FontWeight, IntoElement, KeyDownEvent, Keystroke, MouseButton, Pixels, Point,
-    Render, Subscription, Task, Window, anchored, deferred, div, prelude::*, px, svg,
+    AnyElement, AnyWindowHandle, Bounds, ClipboardItem, Context, Corner, CursorStyle, Div,
+    ElementId, Entity, EventEmitter, FocusHandle, IntoElement, KeyDownEvent, Keystroke,
+    MouseButton, Pixels, Point, Render, Rgba, SharedString, Stateful, Subscription, Svg, Task,
+    Window, anchored, deferred, div, prelude::*, px,
 };
 use gpui_component::{
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu},
 };
 
-use super::controls::{FocusVisible, check_mark, hover_label, menu_item, text_tooltip};
-use super::file_editor::{FileEditor, FileEditorEvent};
-use super::image_viewer::{ImageViewer, ImageViewerEvent};
-use super::terminal_manager::attention_mark;
-use crate::services::keymap::{Keymap, Shortcut};
-use crate::services::terminal::{TerminalEvent, TerminalSize, TerminalWorker};
-use crate::services::terminal_engine::TerminalEngine;
-use crate::services::terminal_grid::{self, TerminalGrid};
-use crate::services::terminal_links::ResolvedLink;
-use crate::services::terminal_shell::TerminalShell;
-use crate::services::terminal_workspace::MAX_TERMINAL_TABS;
-use crate::theme;
-use crate::theme::terminal_manager as chrome;
+use super::controls::{
+    FocusVisible, OnClickIf, action_button, check_mark, deferred_menu_item, hover_label,
+    icon_button, icon_svg, lazy_tooltip, menu_item, pane_placeholder, popup_shell, text_tooltip,
+};
+use super::{
+    file_editor::{FileEditor, FileEditorEvent},
+    image_viewer::{ImageViewer, ImageViewerEvent},
+    terminal_manager::attention_mark,
+};
+use crate::services::{
+    keymap::{Keymap, Shortcut},
+    paths::{same_path, without_windows_verbatim_prefix},
+    project_git::{DiffContent, ReviewAction, ReviewFile},
+    terminal::{TerminalEvent, TerminalSize, TerminalWorker},
+    terminal_engine::{MouseButton as EngineMouseButton, TerminalEngine},
+    terminal_grid::{self, SHAPES, TerminalGrid},
+    terminal_links::ResolvedLink,
+    terminal_shell::{self, TerminalShell},
+    terminal_workspace::{MAX_TERMINAL_TABS, sanitize_tab_title, selection_after_removal},
+};
+use crate::theme::{self, terminal_manager as chrome};
 
 mod diff;
 mod element;
-use diff::DiffView;
 mod grid;
 mod input;
 mod snap;
+
+use diff::DiffView;
 use element::{TerminalElement, TerminalGeometry, TerminalRenderCache};
 
 const OUTPUT_BATCH_INTERVAL: Duration = Duration::from_millis(8);
-const CONFIRMATION_NOTICE: Duration = Duration::from_millis(1200);
-const GUIDANCE_NOTICE: Duration = Duration::from_millis(3000);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TerminalPanelEvent {
@@ -49,9 +57,18 @@ pub(crate) enum TerminalPanelEvent {
     ContentChanged,
     FilesSaved,
     Review {
-        file: crate::services::project_git::ReviewFile,
-        action: crate::services::project_git::ReviewAction,
+        file: ReviewFile,
+        action: ReviewAction,
     },
+}
+
+/// Single-pass summary of terminal tabs for project chrome and tooltips.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TerminalSummary {
+    pub(crate) count: usize,
+    pub(crate) exited: usize,
+    pub(crate) failed: usize,
+    pub(crate) attention: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,93 +80,99 @@ enum TerminalStatus {
     Failed(String),
 }
 
-pub(super) enum TerminalSessionEvent {
-    OpenFile {
-        path: PathBuf,
-        line: Option<u32>,
-        column: Option<u32>,
-        window: AnyWindowHandle,
-    },
-    AttentionChanged,
-    MetadataChanged {
-        status_changed: bool,
-    },
+impl TerminalStatus {
+    fn is_running(&self) -> bool {
+        matches!(self, Self::Starting | Self::Running)
+    }
+
+    fn label(&self) -> SharedString {
+        match self {
+            Self::Dormant => SharedString::new_static("Ready"),
+            Self::Starting => SharedString::new_static("Starting…"),
+            Self::Running => SharedString::new_static("Running"),
+            Self::Exited(code) => format!("Exited ({code})").into(),
+            Self::Failed(_) => SharedString::new_static("Error"),
+        }
+    }
 }
 
-/// Brief feedback for clipboard actions, which otherwise succeed or fail silently.
+pub(super) enum TerminalSessionEvent {
+    OpenFile(PathBuf, Option<u32>, Option<u32>, AnyWindowHandle),
+    AttentionChanged,
+    MetadataChanged(bool),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClipboardNotice {
     Copied,
     CopiedByProgram,
     NothingSelected,
-    /// The program captures the mouse, so a plain drag selects inside it instead.
     SelectWithShift,
     NothingToPaste,
 }
 
 impl ClipboardNotice {
-    fn message(self) -> &'static str {
+    fn info(self) -> (&'static str, Duration) {
+        let (s, l) = (Duration::from_millis(1200), Duration::from_millis(3000));
         match self {
-            Self::Copied => "Copied",
-            Self::CopiedByProgram => "Copied by the program",
-            Self::NothingSelected => "Nothing selected",
-            Self::SelectWithShift => "Nothing selected · Hold Shift and drag to select text",
-            Self::NothingToPaste => "No text to paste",
-        }
-    }
-
-    fn duration(self) -> Duration {
-        match self {
-            Self::Copied | Self::CopiedByProgram => CONFIRMATION_NOTICE,
-            Self::NothingSelected | Self::SelectWithShift | Self::NothingToPaste => GUIDANCE_NOTICE,
+            Self::Copied => ("Copied", s),
+            Self::CopiedByProgram => ("Copied by the program", s),
+            Self::NothingSelected => ("Nothing selected", l),
+            Self::SelectWithShift => ("Nothing selected · Hold Shift and drag to select text", l),
+            Self::NothingToPaste => ("No text to paste", l),
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct HoveredLink {
-    pub(super) row: usize,
-    pub(super) cols: Range<usize>,
-    pub(super) resolved: ResolvedLink,
-}
+pub(super) struct HoveredLink(
+    pub(super) usize,
+    pub(super) Range<usize>,
+    pub(super) ResolvedLink,
+);
 
-struct TerminalSession {
-    workspace: PathBuf,
+#[derive(Default)]
+struct SessionRuntime {
     canonical_workspace: Option<PathBuf>,
     shell: String,
     custom_title: Option<String>,
     worker: Option<TerminalWorker>,
-    engine: TerminalEngine,
-    size: TerminalSize,
-    status: TerminalStatus,
-    generation: u64,
-    focus_handle: FocusHandle,
     is_focused: bool,
     needs_attention: bool,
     geometry: Option<TerminalGeometry>,
     render_cache: TerminalRenderCache,
     selecting: bool,
     last_select_pos: Option<(usize, usize, bool)>,
-    pressed_button: Option<crate::services::terminal_engine::MouseButton>,
+    pressed_button: Option<EngineMouseButton>,
     last_mouse_cell: Option<(usize, usize)>,
     last_hover_cell: Option<(usize, usize)>,
     last_pointer: Option<Point<Pixels>>,
     scroll_remainder_px: f32,
     ctrl_held: bool,
     hovered_link: Option<HoveredLink>,
-    link_probe_generation: u64,
-    _link_probe_task: Option<Task<()>>,
-    composition: String,
-    composition_selection: Range<usize>,
-    cursor_visible: bool,
+    link_probe_gen: u64,
+    link_probe_task: Option<Task<()>>,
+    ime_text: String,
+    ime_sel: Range<usize>,
     cursor_blinking: bool,
-    last_input_at: Instant,
     clipboard_notice: Option<ClipboardNotice>,
-    _focus_subscriptions: Option<(Subscription, Subscription)>,
-    _event_task: Option<Task<()>>,
-    _sync_task: Option<Task<()>>,
-    _cursor_task: Option<Task<()>>,
-    _notice_task: Option<Task<()>>,
+    focus_subs: Option<(Subscription, Subscription)>,
+    event_task: Option<Task<()>>,
+    sync_task: Option<Task<()>>,
+    cursor_task: Option<Task<()>>,
+    notice_task: Option<Task<()>>,
+}
+
+struct TerminalSession {
+    workspace: PathBuf,
+    engine: TerminalEngine,
+    size: TerminalSize,
+    status: TerminalStatus,
+    generation: u64,
+    focus_handle: FocusHandle,
+    cursor_visible: bool,
+    last_input_at: Instant,
+    rt: SessionRuntime,
 }
 
 impl EventEmitter<TerminalSessionEvent> for TerminalSession {}
@@ -158,52 +181,24 @@ impl TerminalSession {
     fn new(workspace: PathBuf, size: TerminalSize, cx: &mut Context<Self>) -> Self {
         Self {
             workspace,
-            canonical_workspace: None,
-            shell: String::new(),
-            custom_title: None,
-            worker: None,
             engine: new_engine(size),
             size,
             status: TerminalStatus::Dormant,
             generation: 1,
             focus_handle: cx.focus_handle(),
-            is_focused: false,
-            needs_attention: false,
-            geometry: None,
-            render_cache: TerminalRenderCache::default(),
-            selecting: false,
-            last_select_pos: None,
-            pressed_button: None,
-            last_mouse_cell: None,
-            last_hover_cell: None,
-            last_pointer: None,
-            scroll_remainder_px: 0.0,
-            ctrl_held: false,
-            hovered_link: None,
-            link_probe_generation: 0,
-            _link_probe_task: None,
-            composition: String::new(),
-            composition_selection: 0..0,
             cursor_visible: true,
-            cursor_blinking: false,
             last_input_at: Instant::now(),
-            clipboard_notice: None,
-            _focus_subscriptions: None,
-            _event_task: None,
-            _sync_task: None,
-            _cursor_task: None,
-            _notice_task: None,
+            rt: SessionRuntime::default(),
         }
     }
 
-    fn focus_handle(&self) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-
-    fn activate(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.status, TerminalStatus::Dormant) {
-            self.restart(cx);
+    fn clear_attention(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.rt.needs_attention {
+            return false;
         }
+        self.rt.needs_attention = false;
+        cx.emit(TerminalSessionEvent::AttentionChanged);
+        true
     }
 
     fn resize(&mut self, size: TerminalSize, cx: &mut Context<Self>) {
@@ -212,7 +207,7 @@ impl TerminalSession {
         }
         self.size = size;
         self.engine.resize(size.rows, size.cols);
-        if let Some(worker) = &self.worker {
+        if let Some(worker) = &self.rt.worker {
             let _ = worker.resize(size);
         }
         cx.notify();
@@ -222,10 +217,7 @@ impl TerminalSession {
         if bytes.is_empty() || !matches!(self.status, TerminalStatus::Running) {
             return;
         }
-        if self.needs_attention {
-            self.needs_attention = false;
-            cx.emit(TerminalSessionEvent::AttentionChanged);
-        }
+        self.clear_attention(cx);
         self.engine.scroll_to_bottom();
         self.engine.clear_selection();
         self.start_cursor_blink(cx);
@@ -233,99 +225,98 @@ impl TerminalSession {
         cx.notify();
     }
 
-    // Protocol replies and mouse/focus events must not reset the user's viewport.
     fn write_pty(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if bytes.is_empty() || !matches!(self.status, TerminalStatus::Running) {
             return;
         }
-        let disconnected = match &self.worker {
-            Some(worker) => matches!(
-                worker.try_write_bytes(bytes),
+        let dead = self.rt.worker.as_ref().is_none_or(|w| {
+            matches!(
+                w.try_write_bytes(bytes),
                 Err(std::sync::mpsc::TrySendError::Disconnected(()))
-            ),
-            None => true,
-        };
-        if disconnected {
+            )
+        });
+        if dead {
             self.status = TerminalStatus::Failed(
-                "The terminal is no longer accepting input. Restart it to continue.".to_owned(),
+                "The terminal is no longer accepting input. Restart it to continue.".into(),
             );
-            cx.emit(TerminalSessionEvent::MetadataChanged {
-                status_changed: true,
-            });
+            cx.emit(TerminalSessionEvent::MetadataChanged(true));
             cx.notify();
         }
     }
 
     fn pump_events(
         events: async_channel::Receiver<TerminalEvent>,
-        generation: u64,
+        gen_id: u64,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn(async move |view, cx| {
             let mut last_flush = Instant::now() - OUTPUT_BATCH_INTERVAL;
+            let mut batch = Vec::with_capacity(8);
             while let Ok(first) = events.recv().await {
-                // Deliver interactive echo with 0 ms latency when idle; pace sustained
-                // high-throughput output bursts to ~125 Hz so floods never starve UI frames.
-                let elapsed = last_flush.elapsed();
-                if elapsed < OUTPUT_BATCH_INTERVAL {
-                    cx.background_executor()
-                        .timer(OUTPUT_BATCH_INTERVAL - elapsed)
-                        .await;
+                if let Some(wait) = OUTPUT_BATCH_INTERVAL.checked_sub(last_flush.elapsed()) {
+                    cx.background_executor().timer(wait).await;
                 }
-                let mut batch = Vec::with_capacity(8);
+                batch.clear();
                 batch.push(first);
-                while batch.len() < 64 {
-                    let Ok(event) = events.try_recv() else {
-                        break;
-                    };
-                    batch.push(event);
+                while batch.len() < 64
+                    && let Ok(ev) = events.try_recv()
+                {
+                    batch.push(ev);
                 }
                 last_flush = Instant::now();
-                let keep_pumping = view
-                    .update(cx, |view, cx| {
-                        if view.generation != generation {
-                            return false;
+                let keep = view
+                    .update(cx, |v, cx| {
+                        let same = v.generation == gen_id;
+                        if same {
+                            v.apply_events(&mut batch, cx);
                         }
-                        view.apply_events(batch, cx);
-                        true
+                        same
                     })
                     .unwrap_or(false);
-                if !keep_pumping {
+                if !keep {
                     break;
                 }
             }
         })
     }
 
-    fn apply_events(&mut self, events: Vec<TerminalEvent>, cx: &mut Context<Self>) {
-        let prev_title = self.engine.title().to_owned();
-        let prev_shell = self.shell.clone();
-        let prev_status = self.status.clone();
-        let mut had_output = false;
-        for event in events {
+    fn apply_events(&mut self, events: &mut Vec<TerminalEvent>, cx: &mut Context<Self>) {
+        let prev_title_gen = self.engine.title_generation();
+        let (mut status_changed, mut shell_changed, mut had_output) = (false, false, false);
+        for event in events.drain(..) {
             match event {
-                TerminalEvent::Started { shell, .. } => {
-                    self.shell = shell;
+                TerminalEvent::Started { shell } => {
+                    shell_changed |= self.rt.shell != shell;
+                    self.rt.shell = shell;
+                    status_changed |= self.status != TerminalStatus::Running;
                     self.status = TerminalStatus::Running;
                 }
                 TerminalEvent::Output(bytes) => {
                     had_output = true;
                     let replies = self.engine.feed(&bytes);
+                    if let Some(worker) = &self.rt.worker {
+                        worker.recycle_buffer(bytes);
+                    }
                     self.write_pty(replies, cx);
-                    if self.engine.take_bell() && !self.is_focused && !self.needs_attention {
-                        self.needs_attention = true;
+                    if self.engine.take_bell() && !self.rt.is_focused && !self.rt.needs_attention {
+                        self.rt.needs_attention = true;
                         cx.emit(TerminalSessionEvent::AttentionChanged);
                     }
                 }
                 TerminalEvent::Exited { code } => {
-                    self.status = TerminalStatus::Exited(code);
-                    self.worker = None;
+                    let next = TerminalStatus::Exited(code);
+                    status_changed |= self.status != next;
+                    self.status = next;
+                    self.rt.worker = None;
                 }
-                TerminalEvent::Error { summary } => {
-                    if !matches!(self.status, TerminalStatus::Exited(_)) {
-                        self.status = TerminalStatus::Failed(summary);
-                    }
+                TerminalEvent::Error { summary }
+                    if !matches!(self.status, TerminalStatus::Exited(_)) =>
+                {
+                    let next = TerminalStatus::Failed(summary);
+                    status_changed |= self.status != next;
+                    self.status = next;
                 }
+                TerminalEvent::Error { .. } => {}
             }
         }
         if had_output {
@@ -333,18 +324,14 @@ impl TerminalSession {
         }
         self.publish_program_copy(cx);
         self.schedule_sync_timeout(cx);
-        let status_changed = self.status != prev_status;
-        if status_changed || self.shell != prev_shell || self.engine.title() != prev_title {
-            cx.emit(TerminalSessionEvent::MetadataChanged { status_changed });
+        if status_changed || shell_changed || self.engine.title_generation() != prev_title_gen {
+            cx.emit(TerminalSessionEvent::MetadataChanged(status_changed));
         }
-        // Skip redrawing while buffered inside DEC synchronized output unless status changed.
         if status_changed || self.engine.sync_deadline().is_none() {
             cx.notify();
         }
     }
 
-    /// Hands text a program copied (OSC 52) to the system clipboard, visibly,
-    /// so a program can never change the clipboard unnoticed.
     fn publish_program_copy(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.engine.take_clipboard() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -353,11 +340,11 @@ impl TerminalSession {
     }
 
     fn show_clipboard_notice(&mut self, notice: ClipboardNotice, cx: &mut Context<Self>) {
-        self.clipboard_notice = Some(notice);
-        self._notice_task = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(notice.duration()).await;
-            let _ = view.update(cx, |view, cx| {
-                view.clipboard_notice = None;
+        self.rt.clipboard_notice = Some(notice);
+        self.rt.notice_task = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(notice.info().1).await;
+            let _ = view.update(cx, |v, cx| {
+                v.rt.clipboard_notice = None;
                 cx.notify();
             });
         }));
@@ -365,23 +352,23 @@ impl TerminalSession {
     }
 
     fn schedule_sync_timeout(&mut self, cx: &mut Context<Self>) {
-        self._sync_task.take();
+        self.rt.sync_task = None;
         let Some(deadline) = self.engine.sync_deadline() else {
             return;
         };
-        let generation = self.generation;
-        self._sync_task = Some(cx.spawn(async move |view, cx| {
+        let gen_id = self.generation;
+        self.rt.sync_task = Some(cx.spawn(async move |view, cx| {
             cx.background_executor()
                 .timer(deadline.saturating_duration_since(Instant::now()))
                 .await;
-            let _ = view.update(cx, |view, cx| {
-                if view.generation != generation {
+            let _ = view.update(cx, |v, cx| {
+                if v.generation != gen_id {
                     return;
                 }
-                let replies = view.engine.flush_sync_timeout(Instant::now());
-                view.write_pty(replies, cx);
-                view.publish_program_copy(cx);
-                view.schedule_sync_timeout(cx);
+                let replies = v.engine.flush_sync_timeout(Instant::now());
+                v.write_pty(replies, cx);
+                v.publish_program_copy(cx);
+                v.schedule_sync_timeout(cx);
                 cx.notify();
             });
         }));
@@ -390,39 +377,26 @@ impl TerminalSession {
     fn restart(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1).max(1);
         let shell = TerminalShell::global(cx).program.clone();
-        self.worker = Some(TerminalWorker::spawn_with_shell(
-            self.workspace.clone(),
-            self.size,
-            shell,
-        ));
+        let worker = TerminalWorker::spawn_with_shell(self.workspace.clone(), self.size, shell);
+        self.rt.event_task = Some(Self::pump_events(worker.events(), self.generation, cx));
+        self.rt.worker = Some(worker);
         self.engine = new_engine(self.size);
-        self.render_cache.invalidate();
-        self._sync_task.take();
-        if self.needs_attention {
-            self.needs_attention = false;
-            cx.emit(TerminalSessionEvent::AttentionChanged);
-        }
+        self.rt.render_cache.invalidate();
+        self.clear_attention(cx);
         self.clear_hovered_link();
-        self.composition.clear();
-        self.composition_selection = 0..0;
-        self.selecting = false;
-        self.last_select_pos = None;
-        self.pressed_button = None;
-        self.clipboard_notice = None;
-        self._notice_task = None;
+        self.rt.ime_text.clear();
+        self.rt.ime_sel = 0..0;
+        self.rt.selecting = false;
+        self.rt.last_select_pos = None;
+        self.rt.pressed_button = None;
+        self.rt.clipboard_notice = None;
+        self.rt.sync_task = None;
+        self.rt.notice_task = None;
         self.status = TerminalStatus::Starting;
-        if let Some(worker) = &self.worker {
-            self._event_task = Some(Self::pump_events(worker.events(), self.generation, cx));
-        }
-        cx.emit(TerminalSessionEvent::MetadataChanged {
-            status_changed: true,
-        });
+        cx.emit(TerminalSessionEvent::MetadataChanged(true));
         cx.notify();
     }
 
-    /// Copies the terminal's own selection and clears it, so a following Ctrl+C
-    /// interrupts. Without a selection the clipboard is left alone: a program
-    /// that captures the mouse has usually just copied its own selection.
     fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(text) = self.engine.selected_text() else {
             return false;
@@ -441,9 +415,9 @@ fn new_engine(size: TerminalSize) -> TerminalEngine {
 }
 
 fn apply_engine_appearance(engine: &mut TerminalEngine) {
-    let rgb = |color: gpui::Rgba| {
-        let color = u32::from(color);
-        ((color >> 24) as u8, (color >> 16) as u8, (color >> 8) as u8)
+    let rgb = |c: Rgba| {
+        let c = u32::from(c);
+        ((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8)
     };
     engine.set_default_colors(rgb(theme::bone_dim()), rgb(theme::canvas()));
 }
@@ -453,88 +427,62 @@ enum FileTab {
     Image(Entity<ImageViewer>),
 }
 
-enum TabContent {
-    Terminal(Entity<TerminalSession>),
-    File {
-        path: PathBuf,
-        tab: FileTab,
-    },
-    Diff {
-        title: String,
-        view: Entity<DiffView>,
-    },
+macro_rules! dispatch_file_tab {
+    ($self:expr, $e:ident => $body:expr) => {
+        match $self {
+            FileTab::Editor($e) => $body,
+            FileTab::Image($e) => $body,
+        }
+    };
 }
 
 impl FileTab {
     fn editor(&self) -> Option<&Entity<FileEditor>> {
         match self {
-            Self::Editor(editor) => Some(editor),
+            Self::Editor(e) => Some(e),
             Self::Image(_) => None,
         }
     }
 
-    fn title(&self, cx: &gpui::App) -> String {
-        match self {
-            Self::Editor(editor) => editor.read(cx).title(),
-            Self::Image(viewer) => viewer.read(cx).title(),
-        }
-    }
-
-    fn is_busy(&self, cx: &gpui::App) -> bool {
-        match self {
-            Self::Editor(editor) => editor.read(cx).is_busy(),
-            Self::Image(viewer) => viewer.read(cx).is_busy(),
-        }
-    }
-
-    fn is_dirty(&self, cx: &gpui::App) -> bool {
-        match self {
-            Self::Editor(editor) => editor.read(cx).is_dirty(),
-            Self::Image(_) => false,
-        }
-    }
-
-    fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
-        match self {
-            Self::Editor(editor) => editor.update(cx, |editor, cx| editor.focus(window, cx)),
-            Self::Image(viewer) => viewer.update(cx, |viewer, cx| viewer.focus(window, cx)),
-        }
-    }
-
-    fn notify(&self, cx: &mut gpui::App) {
-        match self {
-            Self::Editor(editor) => editor.update(cx, |_, cx| cx.notify()),
-            Self::Image(viewer) => viewer.update(cx, |_, cx| cx.notify()),
-        }
-    }
-
-    fn retarget(&self, path: PathBuf, cx: &mut gpui::App) {
-        match self {
-            Self::Editor(editor) => editor.update(cx, |editor, cx| editor.retarget(path, cx)),
-            Self::Image(viewer) => viewer.update(cx, |viewer, cx| viewer.retarget(path, cx)),
-        }
-    }
-
-    fn reload_clean(&self, window: &mut Window, cx: &mut gpui::App) {
-        match self {
-            Self::Editor(editor) => editor.update(cx, |editor, cx| editor.reload_clean(window, cx)),
-            Self::Image(viewer) => viewer.update(cx, |viewer, cx| viewer.reload_clean(window, cx)),
-        }
-    }
-
-    fn to_any_view(&self) -> gpui::AnyView {
-        match self {
-            Self::Editor(editor) => editor.clone().into(),
-            Self::Image(viewer) => viewer.clone().into(),
-        }
+    fn is_blocked(&self, allow_dirty: bool, cx: &gpui::App) -> bool {
+        let busy = dispatch_file_tab!(self, v => v.read(cx).is_busy());
+        busy || (!allow_dirty && self.editor().is_some_and(|e| e.read(cx).is_dirty()))
     }
 }
 
+enum TabContent {
+    Terminal(Entity<TerminalSession>),
+    File {
+        path: PathBuf,
+        path_display: SharedString,
+        tab: FileTab,
+    },
+    Diff {
+        title: SharedString,
+        view: Entity<DiffView>,
+    },
+}
+
 impl TabContent {
+    fn terminal(&self) -> Option<&Entity<TerminalSession>> {
+        match self {
+            Self::Terminal(s) => Some(s),
+            _ => None,
+        }
+    }
+
     fn editor(&self) -> Option<&Entity<FileEditor>> {
         match self {
             Self::File { tab, .. } => tab.editor(),
-            Self::Terminal(_) | Self::Diff { .. } => None,
+            _ => None,
+        }
+    }
+
+    fn view(&self) -> gpui::AnyView {
+        match self {
+            Self::Terminal(s) => s.clone().into(),
+            Self::File { tab, .. } => dispatch_file_tab!(tab, v => v.clone().into()),
+            Self::Diff { view, .. } => view.clone().into(),
         }
     }
 }
@@ -542,14 +490,21 @@ impl TabContent {
 struct WorkspaceTab {
     id: u64,
     content: TabContent,
-    _subscription: Subscription,
-    _session_subscription: Option<Subscription>,
+    _sub: Subscription,
 }
 
-struct TabRename {
-    id: u64,
-    input: Entity<InputState>,
-    _subscription: Subscription,
+struct TabRename(u64, Entity<InputState>, #[allow(dead_code)] Subscription);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DropdownKind {
+    TabList = 0,
+    LayoutMenu = 1,
+}
+
+pub(super) struct DropdownState {
+    pub(super) open: bool,
+    pub(super) focus: FocusHandle,
+    pub(super) bounds: Option<Bounds<Pixels>>,
 }
 
 pub(crate) struct TerminalView {
@@ -562,75 +517,83 @@ pub(crate) struct TerminalView {
     close_pending: bool,
     files_locked: bool,
     rename: Option<TabRename>,
-    tab_list_open: bool,
-    tab_list_focus: FocusHandle,
-    tab_list_bounds: Option<Bounds<Pixels>>,
-    grid: TerminalGrid,
-    /// Tab shown in each grid cell, row by row. `None` is an empty pane; tabs
-    /// in no cell keep running and stay reachable from the tab strip.
-    cells: Vec<Option<u64>>,
-    /// A divider moved since the layout was last reported for saving.
-    grid_resized: bool,
-    /// One title-bar focus handle per cell, so keyboard moves can follow a pane.
-    pane_focus: Vec<FocusHandle>,
-    /// A tab dragged over the pane area, with the drop it would make.
-    snap: Option<snap::SnapDrag>,
-    layout_menu_open: bool,
-    layout_menu_focus: FocusHandle,
+    dropdowns: [DropdownState; 2],
     layout_menu_selected: usize,
-    layout_menu_bounds: Option<Bounds<Pixels>>,
+    grid: TerminalGrid,
+    cells: Vec<Option<u64>>,
+    grid_resized: bool,
+    pane_focus: Vec<FocusHandle>,
+    snap: Option<snap::SnapDrag>,
 }
 
 impl TerminalView {
+    fn next_tab_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn terminals(&self) -> impl Iterator<Item = (u64, &Entity<TerminalSession>)> {
+        self.tabs
+            .iter()
+            .filter_map(|t| t.content.terminal().map(|s| (t.id, s)))
+    }
+
+    fn editors(&self) -> impl Iterator<Item = (u64, &Entity<FileEditor>)> {
+        self.tabs
+            .iter()
+            .filter_map(|t| t.content.editor().map(|e| (t.id, e)))
+    }
+
+    fn is_protected_editor(tab: &WorkspaceTab, cx: &gpui::App) -> bool {
+        tab.content.editor().is_some_and(|e| {
+            let e = e.read(cx);
+            e.is_dirty() || e.is_saving()
+        })
+    }
+
     fn subscribe_session(
         session: &Entity<TerminalSession>,
         cx: &mut Context<Self>,
     ) -> Subscription {
-        cx.subscribe(
-            session,
-            |_, _, event: &TerminalSessionEvent, cx| match event {
-                TerminalSessionEvent::OpenFile {
-                    path,
-                    line,
-                    column,
-                    window,
-                } => {
-                    let path = path.clone();
-                    let (line, column, window) = (*line, *column, *window);
-                    let weak = cx.weak_entity();
-                    cx.defer(move |cx| {
-                        let _ = window.update(cx, |_, window, cx| {
-                            let _ = weak.update(cx, |view, cx| {
-                                view.open_file_at(path, line, column, window, cx)
-                            });
-                        });
+        cx.subscribe(session, |_, _, ev: &TerminalSessionEvent, cx| match ev {
+            TerminalSessionEvent::OpenFile(path, line, col, win) => {
+                let (path, line, col, win) = (path.clone(), *line, *col, *win);
+                let weak = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = win.update(cx, |_, w, cx| {
+                        let _ = weak.update(cx, |v, cx| v.open_file_at(path, line, col, w, cx));
                     });
-                }
-                TerminalSessionEvent::AttentionChanged => {
+                });
+            }
+            TerminalSessionEvent::AttentionChanged => {
+                cx.emit(TerminalPanelEvent::ContentChanged);
+                cx.notify();
+            }
+            TerminalSessionEvent::MetadataChanged(changed) => {
+                if *changed {
                     cx.emit(TerminalPanelEvent::ContentChanged);
-                    cx.notify();
                 }
-                TerminalSessionEvent::MetadataChanged { status_changed } => {
-                    if *status_changed {
-                        cx.emit(TerminalPanelEvent::ContentChanged);
-                    }
-                    cx.notify();
-                }
-            },
-        )
+                cx.notify();
+            }
+        })
     }
 
     pub(crate) fn new(workspace: PathBuf, cx: &mut Context<Self>) -> Self {
-        let size = TerminalSize::default();
-        let session = cx.new(|cx| TerminalSession::new(workspace.clone(), size, cx));
-        let session_subscription = Self::subscribe_session(&session, cx);
+        let session =
+            cx.new(|cx| TerminalSession::new(workspace.clone(), TerminalSize::default(), cx));
+        let sub = Self::subscribe_session(&session, cx);
+        let dd = |cx: &mut Context<Self>| DropdownState {
+            open: false,
+            focus: cx.focus_handle(),
+            bounds: None,
+        };
         Self {
             workspace,
             tabs: vec![WorkspaceTab {
                 id: 1,
                 content: TabContent::Terminal(session),
-                _subscription: session_subscription,
-                _session_subscription: None,
+                _sub: sub,
             }],
             active: 0,
             last_terminal_id: Some(1),
@@ -639,9 +602,8 @@ impl TerminalView {
             close_pending: false,
             files_locked: false,
             rename: None,
-            tab_list_open: false,
-            tab_list_focus: cx.focus_handle(),
-            tab_list_bounds: None,
+            dropdowns: [dd(cx), dd(cx)],
+            layout_menu_selected: 0,
             grid: TerminalGrid::default(),
             cells: vec![Some(1)],
             grid_resized: false,
@@ -649,53 +611,44 @@ impl TerminalView {
                 .map(|_| cx.focus_handle())
                 .collect(),
             snap: None,
-            layout_menu_open: false,
-            layout_menu_focus: cx.focus_handle(),
-            layout_menu_selected: 0,
-            layout_menu_bounds: None,
         }
+    }
+
+    fn invalidate_tabs(&mut self, recolor: bool, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            match &tab.content {
+                TabContent::Terminal(s) => s.update(cx, |s, cx| {
+                    if recolor {
+                        apply_engine_appearance(&mut s.engine);
+                    }
+                    s.rt.render_cache.invalidate();
+                    cx.notify();
+                }),
+                TabContent::File { tab, .. } => {
+                    dispatch_file_tab!(tab, v => v.update(cx, |_, cx| cx.notify()))
+                }
+                TabContent::Diff { view, .. } => view.update(cx, |_, cx| cx.notify()),
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn apply_appearance(&mut self, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            match &tab.content {
-                TabContent::Terminal(session) => session.update(cx, |session, cx| {
-                    // Recolor the existing screen and protocol defaults without replacing its PTY or state.
-                    apply_engine_appearance(&mut session.engine);
-                    session.render_cache.invalidate();
-                    cx.notify();
-                }),
-                TabContent::File { tab, .. } => tab.notify(cx),
-                TabContent::Diff { view, .. } => view.update(cx, |_, cx| cx.notify()),
-            }
-        }
-        cx.notify();
+        self.invalidate_tabs(true, cx);
     }
 
-    /// Repaint every terminal and editor so the new font metrics apply immediately.
     pub(crate) fn apply_terminal_font(&mut self, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            match &tab.content {
-                TabContent::Terminal(session) => session.update(cx, |session, cx| {
-                    session.render_cache.invalidate();
-                    cx.notify();
-                }),
-                TabContent::File { tab, .. } => tab.notify(cx),
-                TabContent::Diff { view, .. } => view.update(cx, |_, cx| cx.notify()),
-            }
-        }
-        cx.notify();
+        self.invalidate_tabs(false, cx);
     }
 
     pub(crate) fn restore_layout(&mut self, count: usize, active: usize, cx: &mut Context<Self>) {
         let count = count.min(MAX_TERMINAL_TABS);
         let mut retained = 0;
-        self.tabs.retain(|tab| {
-            if matches!(tab.content, TabContent::Terminal(_)) {
+        self.tabs.retain(|t| {
+            t.content.terminal().is_none() || {
                 retained += 1;
-                return retained <= count;
+                retained <= count
             }
-            true
         });
         while self.terminal_count() < count {
             self.push_tab(cx);
@@ -704,244 +657,193 @@ impl TerminalView {
             .tabs
             .iter()
             .enumerate()
-            .filter(|(_, tab)| matches!(tab.content, TabContent::Terminal(_)))
+            .filter(|(_, t)| t.content.terminal().is_some())
             .nth(active.min(count.saturating_sub(1)))
-            .map_or(0, |(index, _)| index);
+            .map_or(0, |(i, _)| i);
         self.last_terminal_id = self
             .tabs
             .get(self.active)
-            .filter(|tab| matches!(tab.content, TabContent::Terminal(_)))
-            .map(|tab| tab.id);
+            .filter(|t| t.content.terminal().is_some())
+            .map(|t| t.id);
         self.sync_cells();
         cx.notify();
     }
 
     pub(crate) fn terminal_count(&self) -> usize {
-        self.tabs
-            .iter()
-            .filter(|tab| matches!(tab.content, TabContent::Terminal(_)))
-            .count()
+        self.terminals().count()
     }
 
     pub(crate) fn layout_snapshot(&self) -> (usize, usize) {
-        let terminals = self
-            .tabs
-            .iter()
-            .filter(|tab| matches!(tab.content, TabContent::Terminal(_)));
-        let active = terminals
-            .clone()
-            .position(|tab| Some(tab.id) == self.last_terminal_id)
-            .unwrap_or(0);
-        (terminals.count(), active)
+        let (mut count, mut active) = (0, 0);
+        for (id, _) in self.terminals() {
+            if Some(id) == self.last_terminal_id {
+                active = count;
+            }
+            count += 1;
+        }
+        (count, active)
     }
 
     pub(crate) fn tab_titles_snapshot(&self, cx: &gpui::App) -> Vec<Option<String>> {
-        self.tabs
-            .iter()
-            .filter_map(|tab| match &tab.content {
-                TabContent::Terminal(session) => Some(session.read(cx).custom_title.clone()),
-                TabContent::File { .. } | TabContent::Diff { .. } => None,
-            })
+        self.terminals()
+            .map(|(_, s)| s.read(cx).rt.custom_title.clone())
             .collect()
     }
 
     pub(crate) fn restore_tab_titles(&mut self, titles: &[Option<String>], cx: &mut Context<Self>) {
-        let sessions = self
-            .tabs
-            .iter()
-            .filter_map(|tab| match &tab.content {
-                TabContent::Terminal(session) => Some(session.clone()),
-                TabContent::File { .. } | TabContent::Diff { .. } => None,
-            })
-            .collect::<Vec<_>>();
-        for (session, title) in sessions.into_iter().zip(titles.iter()) {
+        let sessions: Vec<_> = self.terminals().map(|(_, s)| s.clone()).collect();
+        for (s, title) in sessions.into_iter().zip(titles) {
             if let Some(title) = title {
-                session.update(cx, |session, _| session.custom_title = Some(title.clone()));
+                s.update(cx, |s, _| s.rt.custom_title = Some(title.clone()));
             }
         }
         cx.notify();
     }
 
-    pub(crate) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self
-            .tabs
-            .get(self.active)
-            .filter(|tab| matches!(tab.content, TabContent::Terminal(_)))
+    pub(crate) fn focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(t) = self.tabs.get(self.active)
+            && t.content.terminal().is_some()
         {
-            self.last_terminal_id = Some(tab.id);
+            self.last_terminal_id = Some(t.id);
         }
         self.activate(cx);
-        match self.tabs.get(self.active).map(|tab| &tab.content) {
-            Some(TabContent::Terminal(session)) => window.focus(&session.read(cx).focus_handle()),
-            Some(TabContent::File { tab, .. }) => tab.focus(window, cx),
-            Some(TabContent::Diff { view, .. }) => window.focus(&view.read(cx).focus),
-            None => window.focus(&self.fallback_focus),
+        match self.tabs.get(self.active).map(|t| &t.content) {
+            Some(TabContent::Terminal(s)) => w.focus(&s.read(cx).focus_handle),
+            Some(TabContent::File { tab, .. }) => {
+                dispatch_file_tab!(tab, v => v.update(cx, |v, cx| v.focus(w, cx)))
+            }
+            Some(TabContent::Diff { view, .. }) => w.focus(&view.read(cx).focus),
+            None => w.focus(&self.fallback_focus),
         }
     }
 
     pub(crate) fn has_running_sessions(&self, cx: &gpui::App) -> bool {
-        self.tabs.iter().any(|tab| match &tab.content {
-            TabContent::Terminal(session) => matches!(
-                session.read(cx).status,
-                TerminalStatus::Starting | TerminalStatus::Running
-            ),
-            TabContent::File { .. } | TabContent::Diff { .. } => false,
-        })
+        self.terminals()
+            .any(|(_, s)| s.read(cx).status.is_running())
     }
 
-    /// Counts of `(exited, failed)` terminals in this project.
-    pub(crate) fn stopped_terminal_counts(&self, cx: &gpui::App) -> (usize, usize) {
-        let mut exited = 0;
-        let mut failed = 0;
-        for tab in &self.tabs {
-            if let TabContent::Terminal(session) = &tab.content {
-                match session.read(cx).status {
-                    TerminalStatus::Exited(_) => exited += 1,
-                    TerminalStatus::Failed(_) => failed += 1,
-                    TerminalStatus::Dormant
-                    | TerminalStatus::Starting
-                    | TerminalStatus::Running => {}
-                }
+    pub(crate) fn terminal_summary(&self, cx: &gpui::App) -> TerminalSummary {
+        let mut sum = TerminalSummary::default();
+        for (_, session) in self.terminals() {
+            let s = session.read(cx);
+            sum.count += 1;
+            sum.attention += usize::from(s.rt.needs_attention);
+            match s.status {
+                TerminalStatus::Exited(_) => sum.exited += 1,
+                TerminalStatus::Failed(_) => sum.failed += 1,
+                _ => {}
             }
         }
-        (exited, failed)
-    }
-
-    /// Count of unfocused terminals waiting for attention (after ringing the bell).
-    pub(crate) fn attention_terminal_count(&self, cx: &gpui::App) -> usize {
-        self.tabs
-            .iter()
-            .filter(|tab| match &tab.content {
-                TabContent::Terminal(session) => session.read(cx).needs_attention,
-                TabContent::File { .. } | TabContent::Diff { .. } => false,
-            })
-            .count()
+        sum
     }
 
     pub(crate) fn has_dirty_files(&self, cx: &gpui::App) -> bool {
-        self.tabs
-            .iter()
-            .filter_map(|tab| tab.content.editor())
-            .any(|editor| editor.read(cx).is_dirty())
+        self.editors().any(|(_, e)| e.read(cx).is_dirty())
     }
 
     pub(crate) fn has_saving_files(&self, cx: &gpui::App) -> bool {
-        self.tabs
-            .iter()
-            .filter_map(|tab| tab.content.editor())
-            .any(|editor| editor.read(cx).is_saving())
+        self.editors().any(|(_, e)| e.read(cx).is_saving())
     }
 
     pub(crate) fn paths_busy(&self, paths: &[PathBuf], deleting: bool, cx: &gpui::App) -> bool {
-        self.tabs.iter().any(|tab| match &tab.content {
-            TabContent::File { path, tab }
-                if paths.iter().any(|parent| path.starts_with(parent)) =>
-            {
-                tab.is_busy(cx) || (deleting && tab.is_dirty(cx))
-            }
-            _ => false,
+        self.tabs.iter().any(|t| {
+            matches!(&t.content, TabContent::File { path, tab, .. }
+                if paths.iter().any(|p| path.starts_with(p)) && tab.is_blocked(!deleting, cx))
         })
     }
 
-    pub(crate) fn begin_file_change(&mut self, allow_dirty: bool, cx: &mut Context<Self>) -> bool {
-        if self.files_locked
-            || self.tabs.iter().any(|tab| match &tab.content {
-                TabContent::File { tab, .. } => {
-                    tab.is_busy(cx) || (!allow_dirty && tab.is_dirty(cx))
-                }
-                TabContent::Terminal(_) | TabContent::Diff { .. } => false,
-            })
-        {
-            return false;
-        }
-        self.files_locked = true;
+    fn set_file_lock(&mut self, locked: bool, cx: &mut Context<Self>) {
+        self.files_locked = locked;
         for tab in &self.tabs {
             if let TabContent::Diff { view, .. } = &tab.content {
-                view.update(cx, |view, cx| view.set_operation_busy(true, cx));
-            }
-            if let Some(editor) = tab.content.editor() {
-                editor.update(cx, |editor, cx| editor.lock_saves(true, cx));
+                view.update(cx, |v, cx| v.set_operation_busy(locked, cx));
+            } else if let Some(ed) = tab.content.editor() {
+                ed.update(cx, |e, cx| e.lock_saves(locked, cx));
             }
         }
+    }
+
+    pub(crate) fn begin_file_change(&mut self, allow_dirty: bool, cx: &mut Context<Self>) -> bool {
+        let blocked = self.files_locked
+            || self.tabs.iter().any(|t| {
+                matches!(&t.content, TabContent::File { tab, .. } if tab.is_blocked(allow_dirty, cx))
+            });
+        if blocked {
+            return false;
+        }
+        self.set_file_lock(true, cx);
         true
     }
 
     pub(crate) fn end_file_change(&mut self, cx: &mut Context<Self>) {
-        self.files_locked = false;
-        for tab in &self.tabs {
-            if let TabContent::Diff { view, .. } = &tab.content {
-                view.update(cx, |view, cx| view.set_operation_busy(false, cx));
-            }
-            if let Some(editor) = tab.content.editor() {
-                editor.update(cx, |editor, cx| editor.lock_saves(false, cx));
-            }
-        }
+        self.set_file_lock(false, cx);
         cx.notify();
     }
 
     pub(crate) fn files_moved(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
         for tab in &mut self.tabs {
-            if let TabContent::File { path, tab } = &mut tab.content {
-                for (from, to) in moves {
-                    if let Ok(relative) = path.strip_prefix(from) {
-                        *path = to.join(relative);
-                        tab.retarget(path.clone(), cx);
-                        break;
-                    }
-                }
+            let TabContent::File {
+                path,
+                path_display,
+                tab,
+            } = &mut tab.content
+            else {
+                continue;
+            };
+            let moved = moves
+                .iter()
+                .find_map(|(f, t)| path.strip_prefix(f).ok().map(|r| t.join(r)));
+            if let Some(next) = moved {
+                *path = next;
+                *path_display = path.to_string_lossy().into_owned().into();
+                dispatch_file_tab!(tab, v => v.update(cx, |v, cx| v.retarget(path.clone(), cx)));
             }
         }
         cx.notify();
     }
 
-    pub(crate) fn reload_clean_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let stale_diffs: Vec<_> = self
+    pub(crate) fn reload_clean_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let diffs: Vec<_> = self
             .tabs
             .iter()
-            .filter(|tab| matches!(tab.content, TabContent::Diff { .. }))
-            .map(|tab| tab.id)
+            .filter_map(|t| matches!(t.content, TabContent::Diff { .. }).then_some(t.id))
             .collect();
-        for id in stale_diffs {
-            self.remove_tab(id, window, cx);
+        for id in diffs {
+            self.remove_tab(id, w, cx);
         }
         for tab in &self.tabs {
             if let TabContent::File { tab, .. } = &tab.content {
-                tab.reload_clean(window, cx);
+                dispatch_file_tab!(tab, v => v.update(cx, |v, cx| v.reload_clean(w, cx)));
             }
         }
     }
 
-    pub(crate) fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let editors = self
-            .tabs
-            .iter()
-            .filter_map(|tab| tab.content.editor())
-            .cloned()
-            .collect::<Vec<_>>();
-        for editor in editors {
-            if editor.read(cx).is_dirty() && !editor.read(cx).is_saving() {
-                editor.update(cx, |editor, cx| editor.save(window, cx));
-            }
-        }
-    }
-
-    pub(crate) fn focus_dirty_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self
-            .tabs
-            .iter()
-            .find(|tab| {
-                tab.content
-                    .editor()
-                    .is_some_and(|editor| editor.read(cx).is_dirty())
+    pub(crate) fn save_all(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let dirty: Vec<_> = self
+            .editors()
+            .filter(|(_, e)| {
+                let e = e.read(cx);
+                e.is_dirty() && !e.is_saving()
             })
-            .map(|tab| tab.id);
-        if let Some(id) = id {
-            self.select_tab(id, window, cx);
+            .map(|(_, e)| e.clone())
+            .collect();
+        for ed in dirty {
+            ed.update(cx, |e, cx| e.save(w, cx));
         }
     }
 
-    pub(crate) fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_file_at(path, None, None, window, cx);
+    pub(crate) fn focus_dirty_file(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let dirty_id = self
+            .editors()
+            .find(|(_, e)| e.read(cx).is_dirty())
+            .map(|(id, _)| id);
+        if let Some(id) = dirty_id {
+            self.select_tab(id, w, cx);
+        }
+    }
+
+    pub(crate) fn open_file(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_file_at(path, None, None, w, cx);
     }
 
     pub(crate) fn open_file_at(
@@ -949,224 +851,194 @@ impl TerminalView {
         path: PathBuf,
         line: Option<u32>,
         column: Option<u32>,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.files_locked {
             return;
         }
-        let path = if path.is_absolute() {
+        let abs = if path.is_absolute() {
             path
         } else {
             self.workspace.join(path)
         };
-        let path = crate::services::paths::without_windows_verbatim_prefix(&path);
-        if let Some((id, editor)) = self.tabs.iter().find_map(|tab| match &tab.content {
-            TabContent::File {
-                path: existing,
-                tab: file_tab,
-            } if same_file_path(existing, &path) => Some((tab.id, file_tab.editor().cloned())),
+        let path = without_windows_verbatim_prefix(&abs);
+        if let Some((id, ed)) = self.tabs.iter().find_map(|t| match &t.content {
+            TabContent::File { path: p, tab, .. } if same_path(p, &path) => {
+                Some((t.id, tab.editor().cloned()))
+            }
             _ => None,
         }) {
-            self.select_tab(id, window, cx);
-            if let (Some(line), Some(editor)) = (line, editor) {
-                editor.update(cx, |editor, cx| {
-                    editor.reveal_position(line, column, window, cx)
-                });
+            self.select_tab(id, w, cx);
+            if let (Some(line), Some(ed)) = (line, ed) {
+                ed.update(cx, |e, cx| e.reveal_position(line, column, w, cx));
             }
             return;
         }
         let project = self.workspace.clone();
         let tab = if crate::services::project_files::is_image_path(&path) {
-            FileTab::Image(cx.new(|cx| ImageViewer::open(project, path.clone(), window, cx)))
+            FileTab::Image(cx.new(|cx| ImageViewer::open(project, path.clone(), w, cx)))
         } else {
-            let editor = cx.new(|cx| FileEditor::open(project, path.clone(), window, cx));
+            let ed = cx.new(|cx| FileEditor::open(project, path.clone(), w, cx));
             if let Some(line) = line {
-                editor.update(cx, |editor, cx| {
-                    editor.reveal_position(line, column, window, cx)
-                });
+                ed.update(cx, |e, cx| e.reveal_position(line, column, w, cx));
             }
-            FileTab::Editor(editor)
+            FileTab::Editor(ed)
         };
-        self.push_file(path, tab, window, cx);
+        let id = self.next_tab_id();
+        let sub = match &tab {
+            FileTab::Editor(ed) => cx.subscribe_in(ed, w, move |v, _, ev, w, cx| match ev {
+                FileEditorEvent::CloseReady => v.remove_tab(id, w, cx),
+                ev => {
+                    if matches!(ev, FileEditorEvent::Saved) {
+                        cx.emit(TerminalPanelEvent::FilesSaved);
+                    }
+                    cx.emit(TerminalPanelEvent::ContentChanged);
+                    cx.notify();
+                }
+            }),
+            FileTab::Image(img) => {
+                cx.subscribe_in(img, w, |_, _, ImageViewerEvent::Changed, _, cx| {
+                    cx.emit(TerminalPanelEvent::ContentChanged);
+                    cx.notify();
+                })
+            }
+        };
+        let path_display: SharedString = path.to_string_lossy().into_owned().into();
+        let content = TabContent::File {
+            path,
+            path_display,
+            tab,
+        };
+        self.tabs.push(WorkspaceTab {
+            id,
+            content,
+            _sub: sub,
+        });
+        self.select_tab(id, w, cx);
     }
 
     pub(crate) fn open_diff(
         &mut self,
-        file: crate::services::project_git::ReviewFile,
-        content: crate::services::project_git::DiffContent,
+        file: ReviewFile,
+        content: DiffContent,
         activate: bool,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let title = file
+        let title: SharedString = file
             .commit
             .as_ref()
-            .map(|commit| commit.summary.subject.clone())
-            .unwrap_or_else(|| {
-                file.path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            });
+            .map_or_else(
+                || {
+                    file.path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                },
+                |c| c.summary.subject.clone(),
+            )
+            .into();
         if let Some(tab) = self
             .tabs
             .iter_mut()
-            .find(|tab| matches!(tab.content, TabContent::Diff { .. }))
+            .find(|t| matches!(t.content, TabContent::Diff { .. }))
         {
             if let TabContent::Diff { title: label, view } = &mut tab.content {
                 *label = title;
-                view.update(cx, |view, cx| {
-                    view.update_snapshot(file, content, cx);
-                    view.set_operation_busy(self.files_locked, cx);
+                view.update(cx, |v, cx| {
+                    v.update_snapshot(file, content, cx);
+                    v.set_operation_busy(self.files_locked, cx);
                 });
             }
             let id = tab.id;
-            if activate {
-                self.select_tab(id, window, cx);
+            if !activate || !self.select_tab(id, w, cx) {
+                cx.notify();
             }
-            cx.notify();
             return;
         }
         if !activate {
             return;
         }
         let view = cx.new(|cx| DiffView::new(self.workspace.clone(), file, content, cx));
-        view.update(cx, |view, cx| {
-            view.set_operation_busy(self.files_locked, cx)
-        });
-        let subscription = cx.subscribe_in(
-            &view,
-            window,
-            |pane, diff, event: &diff::DiffEvent, window, cx| {
-                let file = diff.read(cx).file.clone();
-                match event {
-                    diff::DiffEvent::OpenFile => pane.open_file(file.path, window, cx),
-                    diff::DiffEvent::Review(action) => cx.emit(TerminalPanelEvent::Review {
+        view.update(cx, |v, cx| v.set_operation_busy(self.files_locked, cx));
+        let sub = cx.subscribe_in(&view, w, |pane, diff, ev: &diff::DiffEvent, w, cx| {
+            let file = diff.read(cx).file.clone();
+            match ev {
+                diff::DiffEvent::OpenFile => pane.open_file(file.path, w, cx),
+                diff::DiffEvent::Review(action) => {
+                    cx.emit(TerminalPanelEvent::Review {
                         file,
                         action: action.clone(),
-                    }),
+                    });
                 }
-            },
-        );
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+            }
+        });
+        let id = self.next_tab_id();
         self.tabs.push(WorkspaceTab {
             id,
             content: TabContent::Diff { title, view },
-            _subscription: subscription,
-            _session_subscription: None,
+            _sub: sub,
         });
-        self.select_tab(id, window, cx);
+        self.select_tab(id, w, cx);
     }
 
-    fn push_file(
-        &mut self,
-        path: PathBuf,
-        tab: FileTab,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        let subscription = match &tab {
-            FileTab::Editor(editor) => cx.subscribe_in(
-                editor,
-                window,
-                move |view, _, event, window, cx| match event {
-                    FileEditorEvent::Changed => {
-                        cx.emit(TerminalPanelEvent::ContentChanged);
-                        cx.notify();
-                    }
-                    FileEditorEvent::Saved => {
-                        cx.emit(TerminalPanelEvent::FilesSaved);
-                        cx.emit(TerminalPanelEvent::ContentChanged);
-                        cx.notify();
-                    }
-                    FileEditorEvent::CloseReady => view.remove_tab(id, window, cx),
-                },
-            ),
-            FileTab::Image(viewer) => {
-                cx.subscribe_in(viewer, window, move |_, _, event, _, cx| match event {
-                    ImageViewerEvent::Changed => {
-                        cx.emit(TerminalPanelEvent::ContentChanged);
-                        cx.notify();
-                    }
-                })
-            }
-        };
-        self.tabs.push(WorkspaceTab {
-            id,
-            content: TabContent::File { path, tab },
-            _subscription: subscription,
-            _session_subscription: None,
-        });
-        self.select_tab(id, window, cx);
-    }
-
-    pub(crate) fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_active_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get(self.active) {
-            self.close_tab(tab.id, window, cx);
+            self.close_tab(tab.id, w, cx);
         }
     }
 
-    pub(crate) fn cycle_tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn cycle_tab(&mut self, reverse: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.is_empty() {
             return;
         }
-        // With several panes the shortcut walks the panes in reading order.
         if !self.grid.is_single()
             && let Some(next) = terminal_grid::cycle(&self.cells, self.focused_cell(), reverse)
             && let Some(id) = self.cells[next]
         {
-            self.select_tab(id, window, cx);
+            self.select_tab(id, w, cx);
             return;
         }
-        let index = next_tab_index(self.active, self.tabs.len(), reverse);
-        self.select_tab(self.tabs[index].id, window, cx);
+        let len = self.tabs.len();
+        let idx = (self.active + if reverse { len - 1 } else { 1 }) % len;
+        self.select_tab(self.tabs[idx].id, w, cx);
     }
 
-    /// Start the shell of every terminal that is on screen, not just the focused one.
     pub(crate) fn activate(&mut self, cx: &mut Context<Self>) {
-        let sessions = self
+        let sessions: Vec<_> = self
             .tabs
             .iter()
             .enumerate()
-            .filter(|(index, tab)| *index == self.active || self.is_shown(tab.id))
-            .filter_map(|(_, tab)| match &tab.content {
-                TabContent::Terminal(session) => Some(session.clone()),
-                TabContent::File { .. } | TabContent::Diff { .. } => None,
-            })
-            .collect::<Vec<_>>();
-        for session in sessions {
-            session.update(cx, |session, cx| session.activate(cx));
+            .filter(|(i, t)| *i == self.active || self.is_shown(t.id))
+            .filter_map(|(_, t)| t.content.terminal().cloned())
+            .collect();
+        for s in sessions {
+            s.update(cx, |s, cx| {
+                if matches!(s.status, TerminalStatus::Dormant) {
+                    s.restart(cx);
+                }
+            });
         }
     }
 
-    /// Create a terminal tab without selecting it; `None` once the tab limit is reached.
     fn spawn_terminal(&mut self, cx: &mut Context<Self>) -> Option<u64> {
         if self.terminal_count() >= MAX_TERMINAL_TABS {
             return None;
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        let workspace = self.workspace.clone();
+        let id = self.next_tab_id();
         let size = self
-            .tabs
-            .iter()
-            .find_map(|tab| match &tab.content {
-                TabContent::Terminal(session) => Some(session.read(cx).size),
-                TabContent::File { .. } | TabContent::Diff { .. } => None,
-            })
-            .unwrap_or_default();
-        let session = cx.new(|cx| TerminalSession::new(workspace, size, cx));
-        let session_subscription = Self::subscribe_session(&session, cx);
+            .terminals()
+            .next()
+            .map_or_else(TerminalSize::default, |(_, s)| s.read(cx).size);
+        let ws = self.workspace.clone();
+        let session = cx.new(|cx| TerminalSession::new(ws, size, cx));
+        let sub = Self::subscribe_session(&session, cx);
         self.tabs.push(WorkspaceTab {
             id,
             content: TabContent::Terminal(session),
-            _subscription: session_subscription,
-            _session_subscription: None,
+            _sub: sub,
         });
         Some(id)
     }
@@ -1181,66 +1053,71 @@ impl TerminalView {
         true
     }
 
-    pub(crate) fn add_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.push_tab(cx) {
-            return;
+    pub(crate) fn add_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.push_tab(cx) {
+            self.focus(w, cx);
+            cx.emit(TerminalPanelEvent::LayoutChanged);
+            cx.notify();
         }
-        self.focus(window, cx);
-        cx.emit(TerminalPanelEvent::LayoutChanged);
-        cx.notify();
     }
 
-    fn select_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
-            return;
+    fn select_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+            return false;
         };
-        let was_active = self.active == index;
-        let prev_terminal = self.last_terminal_id;
-        let prev_shown = self.is_shown(id);
-        // The focused pane is looked up through the outgoing tab, so show first.
+        let (was_active, prev_term, prev_shown) =
+            (self.active == idx, self.last_terminal_id, self.is_shown(id));
         self.show_tab(id);
-        self.active = index;
-        if matches!(self.tabs[index].content, TabContent::Terminal(_)) {
+        self.active = idx;
+        if self.tabs[idx].content.terminal().is_some() {
             self.last_terminal_id = Some(id);
         }
-        self.focus(window, cx);
+        self.focus(w, cx);
         if was_active && prev_shown {
-            return;
+            return false;
         }
-        if self.last_terminal_id != prev_terminal || !prev_shown {
-            cx.emit(TerminalPanelEvent::LayoutChanged);
-        }
-        cx.emit(TerminalPanelEvent::ContentChanged);
+        cx.emit(if self.last_terminal_id != prev_term || !prev_shown {
+            TerminalPanelEvent::LayoutChanged
+        } else {
+            TerminalPanelEvent::ContentChanged
+        });
         cx.notify();
+        true
     }
 
-    fn confirm_action(
+    #[allow(clippy::too_many_arguments)]
+    fn confirm_if(
         &mut self,
+        ask: bool,
         title: &str,
         detail: &str,
         confirm_label: &str,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
-        on_confirm: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        action: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        if !ask {
+            action(self, w, cx);
+            return;
+        }
         self.close_pending = true;
-        let answer = window.prompt(
+        let answer = w.prompt(
             gpui::PromptLevel::Warning,
             title,
             Some(detail),
             &["Cancel", confirm_label],
             cx,
         );
-        let handle = window.window_handle();
+        let handle = w.window_handle();
         cx.spawn(async move |view, cx| {
-            let confirmed = answer.await.ok() == Some(1);
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.close_pending = false;
-                    if confirmed {
-                        on_confirm(view, window, cx);
+            let ok = answer.await.ok() == Some(1);
+            let _ = handle.update(cx, |_, w, cx| {
+                let _ = view.update(cx, |v, cx| {
+                    v.close_pending = false;
+                    if ok {
+                        action(v, w, cx);
                     } else {
-                        view.focus(window, cx);
+                        v.focus(w, cx);
                     }
                     cx.notify();
                 });
@@ -1249,69 +1126,63 @@ impl TerminalView {
         .detach();
     }
 
-    fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_pending {
-            return;
-        }
-        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+    fn close_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = (!self.close_pending)
+            .then(|| self.tabs.iter().find(|t| t.id == id))
+            .flatten()
+        else {
             return;
         };
-        if let Some(editor) = tab.content.editor().cloned() {
-            editor.update(cx, |editor, cx| editor.request_close(window, cx));
+        if let Some(ed) = tab.content.editor().cloned() {
+            ed.update(cx, |e, cx| e.request_close(w, cx));
             return;
         }
-        let running = match &tab.content {
-            TabContent::Terminal(session) => matches!(
-                session.read(cx).status,
-                TerminalStatus::Starting | TerminalStatus::Running
-            ),
-            TabContent::File { .. } | TabContent::Diff { .. } => false,
-        };
-        if !running {
-            self.remove_tab(id, window, cx);
-            return;
-        }
-        self.confirm_action(
+        let running = tab
+            .content
+            .terminal()
+            .is_some_and(|s| s.read(cx).status.is_running());
+        self.confirm_if(
+            running,
             "Close this terminal?",
             "The shell and any commands running in this terminal will stop.",
             "Close terminal",
-            window,
+            w,
             cx,
-            move |view, window, cx| view.remove_tab(id, window, cx),
+            move |v, w, cx| v.remove_tab(id, w, cx),
         );
     }
 
-    fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rename.as_ref().is_some_and(|rename| rename.id == id) {
+    fn finish_tab_change(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.sync_cells();
+        self.focus(w, cx);
+        cx.emit(TerminalPanelEvent::LayoutChanged);
+        cx.notify();
+    }
+
+    fn remove_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
+        if self.rename.as_ref().is_some_and(|r| r.0 == id) {
             self.rename = None;
         }
-        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
-        let vacated = self.cells.iter().position(|cell| *cell == Some(id));
-        self.tabs.remove(index);
+        let vacated = self.cells.iter().position(|c| *c == Some(id));
+        self.tabs.remove(idx);
         if self.last_terminal_id == Some(id) {
-            self.last_terminal_id = self
-                .tabs
-                .iter()
-                .find(|tab| matches!(tab.content, TabContent::Terminal(_)))
-                .map(|tab| tab.id);
+            let next = self.terminals().next().map(|(id, _)| id);
+            self.last_terminal_id = next;
         }
         if self.tabs.is_empty() {
             self.active = 0;
             self.cells.fill(None);
-            cx.emit(TerminalPanelEvent::LayoutChanged);
-            cx.emit(TerminalPanelEvent::ContentChanged);
             cx.emit(TerminalPanelEvent::CloseRequested);
             cx.notify();
             return;
         }
-        self.active = active_index_after_close(self.active, index, self.tabs.len());
+        self.active = selection_after_removal(self.active, idx, self.tabs.len());
         if let Some(slot) = vacated {
             self.cells[slot] = None;
         }
-        // The closed pane hands its place to the new active tab unless that tab
-        // is already on screen; any other gap fills from the hidden tabs.
         let active_id = self.tabs[self.active].id;
         if !self.is_shown(active_id) {
             let slot = vacated
@@ -1319,402 +1190,425 @@ impl TerminalView {
                 .unwrap_or(0);
             self.cells[slot] = Some(active_id);
         }
-        self.sync_cells();
-        self.focus(window, cx);
-        cx.emit(TerminalPanelEvent::LayoutChanged);
-        cx.emit(TerminalPanelEvent::ContentChanged);
-        cx.notify();
+        self.finish_tab_change(w, cx);
     }
 
-    fn begin_rename_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self
-            .tabs
-            .iter()
+    fn begin_rename_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self
+            .terminals()
             .enumerate()
-            .filter(|(_, tab)| matches!(tab.content, TabContent::Terminal(_)))
-            .enumerate()
-            .find_map(|(terminal_index, (_, tab))| {
-                if tab.id != id {
-                    return None;
-                }
-                let TabContent::Terminal(session) = &tab.content else {
-                    return None;
-                };
-                let session = session.read(cx);
-                let label = session.custom_title.clone().unwrap_or_else(|| {
-                    let title = session.engine.title().trim();
-                    terminal_tab_title(
-                        if title.is_empty() {
-                            &session.shell
-                        } else {
-                            title
-                        },
-                        terminal_index + 1,
-                    )
-                });
-                Some(label)
-            });
-        let Some(current) = current else {
+            .find(|(_, (t, _))| *t == id)
+            .map(|(i, (_, s))| {
+                let s = s.read(cx);
+                s.rt.custom_title
+                    .clone()
+                    .unwrap_or_else(|| tab_label(s.engine.title(), &s.rt.shell, i + 1))
+            })
+        else {
             return;
         };
         let input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("Tab name");
-            input.set_value(current, window, cx);
-            input.focus(window, cx);
-            input
+            let mut inp = InputState::new(w, cx).placeholder("Tab name");
+            inp.set_value(current, w, cx);
+            inp.focus(w, cx);
+            inp
         });
-        let subscription = cx.subscribe_in(
-            &input,
-            window,
-            |view, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => view.commit_rename_tab(window, cx),
-                InputEvent::Blur => view.cancel_rename_tab(window, cx),
-                _ => {}
-            },
-        );
-        self.rename = Some(TabRename {
-            id,
-            input,
-            _subscription: subscription,
+        let sub = cx.subscribe_in(&input, w, |v, _, ev: &InputEvent, w, cx| match ev {
+            InputEvent::PressEnter { .. } => v.finish_rename(true, w, cx),
+            InputEvent::Blur => v.finish_rename(false, w, cx),
+            _ => {}
         });
+        self.rename = Some(TabRename(id, input, sub));
         cx.notify();
     }
 
-    fn commit_rename_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(rename) = self.rename.take() else {
+    fn finish_rename(&mut self, commit: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(TabRename(id, input, _)) = self.rename.take() else {
             return;
         };
-        let raw = rename.input.read(cx).value().trim().to_owned();
-        let next = (!raw.is_empty() && !raw.chars().any(char::is_control))
-            .then(|| raw.chars().take(64).collect::<String>());
-        if let Some(tab) = self.tabs.iter().find(|tab| tab.id == rename.id)
-            && let TabContent::Terminal(session) = &tab.content
-        {
-            session.update(cx, |session, _| session.custom_title = next);
+        if commit && let Some((_, s)) = self.terminals().find(|(tid, _)| *tid == id) {
+            let next = sanitize_tab_title(&input.read(cx).value());
+            s.update(cx, |s, _| s.rt.custom_title = next);
             cx.emit(TerminalPanelEvent::LayoutChanged);
         }
-        self.focus(window, cx);
+        self.focus(w, cx);
         cx.notify();
     }
 
-    fn cancel_rename_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rename.take().is_some() {
-            self.focus(window, cx);
-            cx.notify();
-        }
-    }
-
-    fn request_restart_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_pending {
-            return;
-        }
-        let Some(session) = self.tabs.iter().find_map(|tab| match &tab.content {
-            TabContent::Terminal(session) if tab.id == id => Some(session.clone()),
-            _ => None,
-        }) else {
+    fn request_restart_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = (!self.close_pending)
+            .then(|| {
+                self.terminals()
+                    .find(|(t, _)| *t == id)
+                    .map(|(_, s)| s.clone())
+            })
+            .flatten()
+        else {
             return;
         };
-        let running = matches!(
-            session.read(cx).status,
-            TerminalStatus::Starting | TerminalStatus::Running
-        );
-        if !running {
-            session.update(cx, |session, cx| session.restart(cx));
-            self.select_tab(id, window, cx);
-            return;
-        }
-        self.confirm_action(
+        let running = session.read(cx).status.is_running();
+        self.confirm_if(
+            running,
             "Restart this terminal?",
             "The shell and any commands running in this terminal will stop.",
             "Restart terminal",
-            window,
+            w,
             cx,
-            move |view, window, cx| {
-                session.update(cx, |session, cx| session.restart(cx));
-                view.select_tab(id, window, cx);
+            move |v, w, cx| {
+                session.update(cx, |s, cx| s.restart(cx));
+                v.select_tab(id, w, cx);
             },
         );
     }
 
-    fn close_other_tabs(&mut self, keep_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_pending || self.tabs.len() <= 1 {
+    fn close_other_tabs(&mut self, keep_id: u64, w: &mut Window, cx: &mut Context<Self>) {
+        if self.close_pending || self.tabs.len() <= 1 || !self.tabs.iter().any(|t| t.id == keep_id)
+        {
             return;
         }
-        if !self.tabs.iter().any(|tab| tab.id == keep_id) {
-            return;
-        }
-        let dirty_id = self.tabs.iter().find_map(|tab| {
-            (tab.id != keep_id
-                && tab.content.editor().is_some_and(|editor| {
-                    editor.read(cx).is_dirty() || editor.read(cx).is_saving()
-                }))
-            .then_some(tab.id)
-        });
-        if let Some(dirty_id) = dirty_id {
-            self.select_tab(dirty_id, window, cx);
-            self.close_tab(dirty_id, window, cx);
-            return;
-        }
-        let running_count = self
+        if let Some(dirty_id) = self
             .tabs
             .iter()
-            .filter(|tab| {
-                tab.id != keep_id
-                    && matches!(
-                        &tab.content,
-                        TabContent::Terminal(session)
-                            if matches!(
-                                session.read(cx).status,
-                                TerminalStatus::Starting | TerminalStatus::Running
-                            )
-                    )
-            })
-            .count();
-        if running_count == 0 {
-            self.remove_other_tabs(keep_id, window, cx);
+            .find(|t| t.id != keep_id && Self::is_protected_editor(t, cx))
+            .map(|t| t.id)
+        {
+            self.select_tab(dirty_id, w, cx);
+            self.close_tab(dirty_id, w, cx);
             return;
         }
-        let other_count = self.tabs.len() - 1;
-        let title = format!(
-            "Close {other_count} other tab{}?",
-            if other_count == 1 { "" } else { "s" }
-        );
-        self.confirm_action(
+        let running = self
+            .terminals()
+            .any(|(id, s)| id != keep_id && s.read(cx).status.is_running());
+        let n = self.tabs.len() - 1;
+        let title = format!("Close {n} other tab{}?", if n == 1 { "" } else { "s" });
+        self.confirm_if(
+            running,
             &title,
             "Running shells and commands in those tabs will stop.",
             "Close other tabs",
-            window,
+            w,
             cx,
-            move |view, window, cx| view.remove_other_tabs(keep_id, window, cx),
+            move |v, w, cx| v.remove_other_tabs(keep_id, w, cx),
         );
     }
 
-    fn remove_other_tabs(&mut self, keep_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .rename
-            .as_ref()
-            .is_some_and(|rename| rename.id != keep_id)
-        {
+    fn remove_other_tabs(&mut self, keep_id: u64, w: &mut Window, cx: &mut Context<Self>) {
+        if self.rename.as_ref().is_some_and(|r| r.0 != keep_id) {
             self.rename = None;
         }
-        self.tabs.retain(|tab| {
-            tab.id == keep_id
-                || tab
-                    .content
-                    .editor()
-                    .is_some_and(|editor| editor.read(cx).is_dirty() || editor.read(cx).is_saving())
-        });
-        self.active = self
-            .tabs
-            .iter()
-            .position(|tab| tab.id == keep_id)
-            .unwrap_or(0);
-        self.last_terminal_id = self
-            .tabs
-            .iter()
-            .find(|tab| tab.id == keep_id && matches!(tab.content, TabContent::Terminal(_)))
-            .or_else(|| {
-                self.tabs
+        self.tabs
+            .retain(|t| t.id == keep_id || Self::is_protected_editor(t, cx));
+        self.active = self.tabs.iter().position(|t| t.id == keep_id).unwrap_or(0);
+        let next = self
+            .terminals()
+            .find(|(id, _)| *id == keep_id)
+            .or_else(|| self.terminals().next())
+            .map(|(id, _)| id);
+        self.last_terminal_id = next;
+        self.finish_tab_change(w, cx);
+    }
+
+    pub(super) fn set_dropdown_open(
+        &mut self,
+        kind: DropdownKind,
+        open: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let idx = kind as usize;
+        self.dropdowns[idx].open = open;
+        if open {
+            if kind == DropdownKind::LayoutMenu {
+                self.layout_menu_selected = SHAPES
                     .iter()
-                    .find(|tab| matches!(tab.content, TabContent::Terminal(_)))
-            })
-            .map(|tab| tab.id);
-        self.sync_cells();
-        self.focus(window, cx);
-        cx.emit(TerminalPanelEvent::LayoutChanged);
-        cx.emit(TerminalPanelEvent::ContentChanged);
+                    .position(|s| *s == self.grid.shape())
+                    .unwrap_or(0);
+            }
+            self.dropdowns[1 - idx].open = false;
+            w.focus(&self.dropdowns[idx].focus);
+        } else if self.dropdowns[idx].focus.is_focused(w) {
+            self.focus(w, cx);
+        }
         cx.notify();
     }
-}
 
-fn same_file_path(left: &Path, right: &Path) -> bool {
-    crate::services::paths::same_path(left, right)
-}
+    pub(super) fn dropdown_host(
+        &self,
+        kind: DropdownKind,
+        trigger: impl IntoElement,
+        menu: impl FnOnce(&Self, &mut Context<Self>) -> AnyElement,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let idx = kind as usize;
+        div()
+            .relative()
+            .flex_shrink_0()
+            .on_children_prepainted(cx.processor(move |v, b: Vec<Bounds<Pixels>>, _, _| {
+                v.dropdowns[idx].bounds = b.first().copied();
+            }))
+            .child(trigger)
+            .when(self.dropdowns[idx].open, |w| {
+                let popup = anchored()
+                    .anchor(Corner::TopRight)
+                    .snap_to_window()
+                    .child(menu(self, cx));
+                let pos = div()
+                    .absolute()
+                    .top(px(chrome::TAB_LIST_BUTTON + chrome::MENU_GAP));
+                w.child(pos.right_0().child(deferred(popup).with_priority(1)))
+            })
+    }
 
-impl TerminalStatus {
-    fn label(&self) -> String {
-        match self {
-            Self::Dormant => "Ready".to_owned(),
-            Self::Starting => "Starting…".to_owned(),
-            Self::Running => "Running".to_owned(),
-            Self::Exited(code) => format!("Exited ({code})"),
-            Self::Failed(_) => "Error".to_owned(),
-        }
+    pub(super) fn dropdown_menu(
+        &self,
+        id: &'static str,
+        kind: DropdownKind,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let idx = kind as usize;
+        let el = popup_shell(width)
+            .id(id)
+            .track_focus(&self.dropdowns[idx].focus);
+        let el = el.tab_group().occlude().font_family(chrome::CHROME_FONT);
+        let el = el
+            .text_size(px(chrome::CONTROL_TEXT_SIZE))
+            .line_height(px(chrome::CONTROL_LINE_HEIGHT));
+        el.text_color(theme::bone())
+            .border_color(theme::edge_hard())
+            .on_mouse_down_out(cx.listener(move |v, e: &gpui::MouseDownEvent, w, cx| {
+                if !v.dropdowns[idx]
+                    .bounds
+                    .is_some_and(|b| b.contains(&e.position))
+                {
+                    v.set_dropdown_open(kind, false, w, cx);
+                }
+            }))
     }
 }
 
-fn next_tab_index(active: usize, count: usize, reverse: bool) -> usize {
-    if count == 0 {
-        return 0;
-    }
-    if reverse {
-        (active + count - 1) % count
+pub(super) fn flex_fill() -> Div {
+    div().flex_1().min_w_0().min_h_0()
+}
+
+pub(super) fn fill_layer() -> Div {
+    div().absolute().top_0().left_0().size_full()
+}
+
+pub(super) fn trunc(child: impl IntoElement) -> Div {
+    div().flex_1().min_w_0().truncate().child(child)
+}
+
+pub(super) fn chrome_pill() -> Div {
+    let el = div()
+        .flex()
+        .items_center()
+        .border_1()
+        .border_color(theme::edge_hard());
+    let el = el
+        .rounded(px(chrome::CONTROL_RADIUS))
+        .bg(theme::panel_lift());
+    el.font_family(chrome::CHROME_FONT)
+        .text_color(theme::bone())
+}
+
+pub(super) fn status_badge(text: SharedString, color: Rgba) -> Div {
+    let el = div().flex_shrink_0().font_family(theme::mono());
+    el.text_size(px(chrome::DETAIL_TEXT_SIZE))
+        .text_color(color)
+        .child(text)
+}
+
+pub(super) fn tab_surface(id: impl Into<ElementId>, active: bool, shown: bool) -> Stateful<Div> {
+    let border = if active {
+        theme::focus()
+    } else if shown {
+        theme::edge_hard()
     } else {
-        (active + 1) % count
-    }
+        gpui::rgba(0)
+    };
+    let fg = if active || shown {
+        theme::bone()
+    } else {
+        theme::ash()
+    };
+    let el = div()
+        .id(id)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .border_b_2()
+        .tab_index(0);
+    el.border_color(border)
+        .text_color(fg)
+        .focus_visible(|e| e.text_color(theme::focus()))
 }
 
-fn active_index_after_close(active: usize, removed: usize, remaining: usize) -> usize {
-    if removed < active {
-        active - 1
+pub(super) fn popup_trigger(id: impl Into<ElementId>, open: bool) -> Stateful<Div> {
+    let bg = if open {
+        theme::selection()
     } else {
-        active.min(remaining.saturating_sub(1))
-    }
+        gpui::rgba(0)
+    };
+    let el = div()
+        .id(id)
+        .size(px(chrome::TAB_LIST_BUTTON))
+        .flex()
+        .items_center()
+        .justify_center();
+    let el = el
+        .rounded(px(chrome::CONTROL_RADIUS))
+        .border_1()
+        .border_color(gpui::rgba(0))
+        .bg(bg);
+    el.tab_index(0)
+        .cursor_pointer()
+        .hover(|b| b.bg(theme::panel_hover()))
+        .focus_visible(|b| b.border_color(theme::focus()))
 }
+
+pub(super) fn option_row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
+    let el = div()
+        .id(id)
+        .h(px(chrome::OPTION_ROW_HEIGHT))
+        .flex()
+        .items_center();
+    let el = el
+        .gap(px(chrome::COMPACT_GAP))
+        .rounded(px(chrome::CONTROL_RADIUS));
+    el.border_1()
+        .border_color(gpui::rgba(0))
+        .when(selected, |r| r.bg(theme::selection()))
+        .cursor_pointer()
+        .when(!selected, |r| r.hover(|r| r.bg(theme::panel_hover())))
+}
+
+pub(super) fn close_btn(
+    id: impl Into<ElementId>,
+    size: f32,
+    hover_group: Option<&'static str>,
+    visible: bool,
+) -> Stateful<Div> {
+    let el = div()
+        .id(id)
+        .size(px(size))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center();
+    el.rounded(px(chrome::CONTROL_RADIUS))
+        .when(!visible, |b| b.invisible())
+        .when_some(hover_group, |b, g| b.group_hover(g, |b| b.visible()))
+        .cursor_pointer()
+        .hover(|b| b.bg(theme::panel_hover()))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+pub(super) fn close_x(group: &'static str, color: Rgba, hover: Rgba) -> Svg {
+    icon_svg("icons/close.svg", 12.0, color).group_hover(group, move |s| s.text_color(hover))
+}
+
+const CSI_KEYS: &[(&str, u8, u8)] = &[
+    ("up", 0, b'A'),
+    ("down", 0, b'B'),
+    ("right", 0, b'C'),
+    ("left", 0, b'D'),
+    ("home", b'[', b'H'),
+    ("end", b'[', b'F'),
+    ("f1", b'O', b'P'),
+    ("f2", b'O', b'Q'),
+    ("f3", b'O', b'R'),
+    ("f4", b'O', b'S'),
+];
+const TILDE_KEYS: &[(&str, u8)] = &[
+    ("insert", 2),
+    ("delete", 3),
+    ("pageup", 5),
+    ("pagedown", 6),
+    ("f5", 15),
+    ("f6", 17),
+    ("f7", 18),
+    ("f8", 19),
+    ("f9", 20),
+    ("f10", 21),
+    ("f11", 23),
+    ("f12", 24),
+];
 
 #[cfg(test)]
-fn terminal_key_bytes(keystroke: &Keystroke, application_cursor: bool) -> Option<Vec<u8>> {
-    terminal_key_bytes_for_keymap(keystroke, application_cursor, &Keymap::default())
+fn terminal_key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
+    terminal_key_bytes_for_keymap(keystroke, app_cursor, &Keymap::default())
 }
 
 fn terminal_key_bytes_for_keymap(
     keystroke: &Keystroke,
-    application_cursor: bool,
+    app_cursor: bool,
     keymap: &Keymap,
 ) -> Option<Vec<u8>> {
-    let modifiers = keystroke.modifiers;
-    // Active workbench shortcuts and Shift+F6 belong to the manager, not the PTY.
-    if (keystroke.key == "f6"
-        && modifiers.shift
-        && !modifiers.control
-        && !modifiers.alt
-        && !modifiers.platform)
+    let m = keystroke.modifiers;
+    if (keystroke.key == "f6" && m.shift && !m.control && !m.alt && !m.platform)
         || keymap.matches_workbench_shortcut(keystroke)
+        || m.platform
     {
         return None;
     }
-    if modifiers.platform {
-        return None;
-    }
-    let modifier = 1
-        + u8::from(modifiers.shift)
-        + 2 * u8::from(modifiers.alt)
-        + 4 * u8::from(modifiers.control);
-    if modifier > 1 {
-        let cursor = match keystroke.key.as_str() {
-            "up" => Some('A'),
-            "down" => Some('B'),
-            "right" => Some('C'),
-            "left" => Some('D'),
-            "home" => Some('H'),
-            "end" => Some('F'),
-            "f1" => Some('P'),
-            "f2" => Some('Q'),
-            "f3" => Some('R'),
-            "f4" => Some('S'),
-            _ => None,
-        };
-        if let Some(cursor) = cursor {
-            return Some(format!("\x1b[1;{modifier}{cursor}").into_bytes());
+    let modifier = 1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.control);
+    let with_alt = |seq: &[u8]| {
+        let mut out = Vec::with_capacity(seq.len() + usize::from(m.alt));
+        if m.alt {
+            out.push(0x1b);
         }
-        let tilde = match keystroke.key.as_str() {
-            "insert" => Some(2_u8),
-            "delete" => Some(3),
-            "pageup" => Some(5),
-            "pagedown" => Some(6),
-            "f5" => Some(15),
-            "f6" => Some(17),
-            "f7" => Some(18),
-            "f8" => Some(19),
-            "f9" => Some(20),
-            "f10" => Some(21),
-            "f11" => Some(23),
-            "f12" => Some(24),
-            _ => None,
+        out.extend_from_slice(seq);
+        out
+    };
+    let key = keystroke.key.as_str();
+    if let Some(&(_, prefix, ch)) = CSI_KEYS.iter().find(|&&(k, _, _)| k == key) {
+        let p = if prefix == 0 {
+            if app_cursor { b'O' } else { b'[' }
+        } else {
+            prefix
         };
-        if let Some(code) = tilde {
-            return Some(format!("\x1b[{code};{modifier}~").into_bytes());
-        }
+        return Some(if modifier > 1 {
+            format!("\x1b[1;{modifier}{}", ch as char).into_bytes()
+        } else {
+            vec![0x1b, p, ch]
+        });
     }
-
-    let named = match keystroke.key.as_str() {
-        "space" if modifiers.control => Some(b"\0".as_slice()),
-        "space" => Some(b" ".as_slice()),
-        "enter" => Some(b"\r".as_slice()),
-        "backspace" => Some(b"\x7f".as_slice()),
-        "tab" if modifiers.shift => Some(b"\x1b[Z".as_slice()),
-        "tab" => Some(b"\t".as_slice()),
-        "escape" => Some(b"\x1b".as_slice()),
-        "up" if application_cursor => Some(b"\x1bOA".as_slice()),
-        "down" if application_cursor => Some(b"\x1bOB".as_slice()),
-        "right" if application_cursor => Some(b"\x1bOC".as_slice()),
-        "left" if application_cursor => Some(b"\x1bOD".as_slice()),
-        "up" => Some(b"\x1b[A".as_slice()),
-        "down" => Some(b"\x1b[B".as_slice()),
-        "right" => Some(b"\x1b[C".as_slice()),
-        "left" => Some(b"\x1b[D".as_slice()),
-        "home" => Some(b"\x1b[H".as_slice()),
-        "end" => Some(b"\x1b[F".as_slice()),
-        "delete" => Some(b"\x1b[3~".as_slice()),
-        "insert" => Some(b"\x1b[2~".as_slice()),
-        "pageup" => Some(b"\x1b[5~".as_slice()),
-        "pagedown" => Some(b"\x1b[6~".as_slice()),
-        "f1" => Some(b"\x1bOP".as_slice()),
-        "f2" => Some(b"\x1bOQ".as_slice()),
-        "f3" => Some(b"\x1bOR".as_slice()),
-        "f4" => Some(b"\x1bOS".as_slice()),
-        "f5" => Some(b"\x1b[15~".as_slice()),
-        "f6" => Some(b"\x1b[17~".as_slice()),
-        "f7" => Some(b"\x1b[18~".as_slice()),
-        "f8" => Some(b"\x1b[19~".as_slice()),
-        "f9" => Some(b"\x1b[20~".as_slice()),
-        "f10" => Some(b"\x1b[21~".as_slice()),
-        "f11" => Some(b"\x1b[23~".as_slice()),
-        "f12" => Some(b"\x1b[24~".as_slice()),
+    if let Some(&(_, n)) = TILDE_KEYS.iter().find(|&&(k, _)| k == key) {
+        return Some(if modifier > 1 {
+            format!("\x1b[{n};{modifier}~").into_bytes()
+        } else {
+            format!("\x1b[{n}~").into_bytes()
+        });
+    }
+    let lit: Option<&[u8]> = match key {
+        "space" => Some(if m.control { b"\0" } else { b" " }),
+        "enter" => Some(b"\r"),
+        "backspace" => Some(b"\x7f"),
+        "tab" => Some(if m.shift { b"\x1b[Z" } else { b"\t" }),
+        "escape" => Some(b"\x1b"),
         _ => None,
     };
-    if let Some(named) = named {
-        let mut bytes = Vec::with_capacity(named.len() + usize::from(modifiers.alt));
-        if modifiers.alt {
-            bytes.push(0x1b);
-        }
-        bytes.extend_from_slice(named);
-        return Some(bytes);
+    if let Some(seq) = lit {
+        return Some(with_alt(seq));
     }
-
-    if modifiers.control && !modifiers.platform {
-        let bytes = keystroke.key.as_bytes();
-        if bytes.len() == 1 {
-            let byte = bytes[0].to_ascii_lowercase();
-            let control = if byte.is_ascii_lowercase() {
-                Some(byte - b'a' + 1)
-            } else {
-                match byte {
-                    b'[' => Some(0x1b),
-                    b'\\' => Some(0x1c),
-                    b']' => Some(0x1d),
-                    b'^' => Some(0x1e),
-                    b'_' => Some(0x1f),
-                    _ => None,
-                }
-            };
-            if let Some(control) = control {
-                return Some(if modifiers.alt {
-                    vec![0x1b, control]
-                } else {
-                    vec![control]
-                });
-            }
-        }
-        return None;
+    if m.control {
+        let [b] = *keystroke.key.as_bytes() else {
+            return None;
+        };
+        let ctrl = match b.to_ascii_lowercase() {
+            b'a'..=b'z' => b - b'a' + 1,
+            b'['..=b'_' => b - 0x40,
+            _ => return None,
+        };
+        return Some(with_alt(&[ctrl]));
     }
     if let Some(text) = keystroke.key_char.as_ref() {
-        let mut bytes = Vec::with_capacity(text.len() + usize::from(modifiers.alt));
-        if modifiers.alt {
-            bytes.push(0x1b);
-        }
-        bytes.extend_from_slice(text.as_bytes());
-        return Some(bytes);
+        return Some(with_alt(text.as_bytes()));
     }
-    // Windows often omits `key_char` for Alt+key chords; fall back to ASCII key name.
-    if modifiers.alt && keystroke.key.len() == 1 && keystroke.key.is_ascii() {
-        let byte = keystroke.key.as_bytes()[0];
-        let byte = if modifiers.shift {
-            byte.to_ascii_uppercase()
-        } else {
-            byte
-        };
-        return Some(vec![0x1b, byte]);
+    if m.alt && keystroke.key.len() == 1 && keystroke.key.is_ascii() {
+        let b = keystroke.key.as_bytes()[0];
+        return Some(vec![0x1b, if m.shift { b.to_ascii_uppercase() } else { b }]);
     }
     None
 }
@@ -1726,197 +1620,103 @@ impl Render for TerminalSession {
             self.status,
             TerminalStatus::Exited(_) | TerminalStatus::Failed(_)
         );
-        let status = match &self.status {
-            TerminalStatus::Failed(summary) => summary.clone(),
+        let status: SharedString = match &self.status {
+            TerminalStatus::Failed(s) => s.clone().into(),
             status => status.label(),
         };
-        div()
+        let cursor = if self.rt.ctrl_held && self.rt.hovered_link.is_some() {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::IBeam
+        };
+        let out = div()
+            .id("terminal-output")
+            .track_focus(&self.focus_handle)
+            .tab_index(0);
+        let out = out.flex_1().min_h_0().overflow_hidden().relative();
+        let out = out.p(px(chrome::INSET)).bg(theme::canvas()).cursor(cursor);
+        let output = out
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .child(TerminalElement {
+                session: cx.entity(),
+            })
+            .when_some(self.rt.clipboard_notice, |out, notice| {
+                let t = chrome_pill().absolute().top(px(chrome::SMALL_GAP));
+                let t = t
+                    .right(px(chrome::SMALL_GAP))
+                    .max_w(px(chrome::TOOLTIP_MAX_WIDTH));
+                let t = t.px(px(chrome::INSET)).py(px(chrome::SMALL_GAP));
+                let t = t.text_size(px(chrome::CHROME_TEXT_SIZE));
+                let t = t.line_height(px(chrome::CHROME_LINE_HEIGHT));
+                out.child(t.truncate().child(notice.info().0))
+            });
+        let bar_h = px(chrome::CONTROL_HEIGHT + chrome::SMALL_GAP * 2.0);
+        let root = div()
             .id("terminal-session")
             .size_full()
             .min_h_0()
             .flex()
-            .flex_col()
-            .bg(theme::canvas())
-            .child(
-                div()
-                    .id("terminal-output")
-                    .track_focus(&self.focus_handle)
-                    .tab_index(0)
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .p(px(chrome::INSET))
-                    .bg(theme::canvas())
-                    .cursor(if self.ctrl_held && self.hovered_link.is_some() {
-                        CursorStyle::PointingHand
-                    } else {
-                        CursorStyle::IBeam
-                    })
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-                    .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
-                    .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
-                    .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
-                    .on_key_down(cx.listener(Self::on_key_down))
-                    .on_scroll_wheel(cx.listener(Self::on_scroll))
-                    .relative()
-                    .child(TerminalElement {
-                        session: cx.entity(),
-                    })
-                    .when_some(self.clipboard_notice, |output, notice| {
-                        // Top-right keeps the prompt and status lines that
-                        // terminal programs draw at the bottom readable.
-                        output.child(
-                            div()
-                                .absolute()
-                                .top(px(chrome::SMALL_GAP))
-                                .right(px(chrome::SMALL_GAP))
-                                .max_w(px(chrome::TOOLTIP_MAX_WIDTH))
-                                .px(px(chrome::INSET))
-                                .py(px(chrome::SMALL_GAP))
-                                .rounded(px(chrome::CONTROL_RADIUS))
-                                .bg(theme::panel_lift())
-                                .border_1()
-                                .border_color(theme::edge_hard())
-                                .font_family(chrome::CHROME_FONT)
-                                .text_size(px(chrome::CHROME_TEXT_SIZE))
-                                .line_height(px(chrome::CHROME_LINE_HEIGHT))
-                                .text_color(theme::bone())
-                                .truncate()
-                                .child(notice.message()),
-                        )
-                    }),
-            )
-            .when(
-                restartable || matches!(self.status, TerminalStatus::Starting),
-                |panel| {
-                    panel.child(
-                        div()
-                            .h(px(chrome::CONTROL_HEIGHT + chrome::SMALL_GAP * 2.0))
-                            .px(px(chrome::CONTENT_INSET))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(chrome::GAP))
-                            .border_t_1()
-                            .border_color(theme::edge_soft())
-                            .bg(theme::floor())
-                            .font_family(theme::mono())
-                            .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                            .text_color(theme::ash())
-                            .child(div().flex_1().min_w_0().truncate().child(status))
-                            .when(restartable, |bar| {
-                                bar.child(
-                                    div()
-                                        .id("restart-terminal")
-                                        .flex_shrink_0()
-                                        .tab_index(0)
-                                        .cursor_pointer()
-                                        .h(px(chrome::CONTROL_HEIGHT))
-                                        .px(px(chrome::INSET))
-                                        .flex()
-                                        .items_center()
-                                        .rounded(px(chrome::CONTROL_RADIUS))
-                                        .border_1()
-                                        .border_color(theme::edge_soft())
-                                        .font_family(chrome::CHROME_FONT)
-                                        .text_size(px(chrome::CHROME_TEXT_SIZE))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::bone())
-                                        .hover(|button| button.bg(theme::panel_hover()))
-                                        .focus_visible(|button| {
-                                            button
-                                                .bg(theme::panel_hover())
-                                                .text_color(theme::focus())
-                                        })
-                                        .on_click(cx.listener(|session, _, window, cx| {
-                                            session.restart(cx);
-                                            window.focus(&session.focus_handle);
-                                        }))
-                                        .child("Restart terminal"),
-                                )
-                            }),
-                    )
-                },
-            )
+            .flex_col();
+        root.bg(theme::canvas()).child(output).when(
+            restartable || matches!(self.status, TerminalStatus::Starting),
+            |panel| {
+                let bar = div().h(bar_h).px(px(chrome::CONTENT_INSET)).flex_shrink_0();
+                let bar = bar.flex().items_center().gap(px(chrome::GAP));
+                let bar = bar
+                    .border_t_1()
+                    .border_color(theme::edge_soft())
+                    .bg(theme::floor());
+                let bar = bar
+                    .font_family(theme::mono())
+                    .text_size(px(chrome::DETAIL_TEXT_SIZE));
+                panel.child(bar.text_color(theme::ash()).child(trunc(status)).when(
+                    restartable,
+                    |bar| {
+                        let btn = action_button("restart-terminal", "Restart terminal", true);
+                        bar.child(btn.on_click(cx.listener(|s, _, w, cx| {
+                            s.restart(cx);
+                            w.focus(&s.focus_handle);
+                        })))
+                    },
+                ))
+            },
+        )
     }
 }
 
 impl TerminalView {
-    fn set_tab_list_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.tab_list_open = open;
-        if open {
-            self.layout_menu_open = false;
-            window.focus(&self.tab_list_focus);
-        } else if self.tab_list_focus.is_focused(window) {
-            self.focus(window, cx);
-        }
-        cx.notify();
-    }
-
-    /// Overflow list of every open tab: choose one, or close it in place.
     fn tab_list(&self, entries: Vec<TabEntry>, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.tab_list_open;
-        let active_id = self.tabs.get(self.active).map(|tab| tab.id);
-        div()
-            .relative()
-            .flex_shrink_0()
-            .on_children_prepainted(cx.processor(|view, bounds: Vec<Bounds<Pixels>>, _, _| {
-                view.tab_list_bounds = bounds.first().copied();
-            }))
-            .child(
-                div()
-                    .id("tab-list")
-                    .group("tab-list")
-                    .size(px(chrome::TAB_LIST_BUTTON))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(chrome::CONTROL_RADIUS))
-                    .border_1()
-                    .border_color(gpui::rgba(0))
-                    .bg(if open {
-                        theme::selection()
-                    } else {
-                        gpui::rgba(0)
-                    })
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .hover(|button| button.bg(theme::panel_hover()))
-                    .focus_visible(|button| button.border_color(theme::focus()))
-                    .tooltip(text_tooltip(format!("Open tabs · {}", entries.len())))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.set_tab_list_open(!view.tab_list_open, window, cx)
-                    }))
-                    .child(
-                        svg()
-                            .path(if open {
-                                "icons/chevron-up.svg"
-                            } else {
-                                "icons/chevron-down.svg"
-                            })
-                            .size(px(chrome::ICON_SIZE))
-                            .text_color(if open { theme::bone() } else { theme::ash() })
-                            .group_hover("tab-list", |icon| icon.text_color(theme::bone())),
-                    ),
-            )
-            .when(open, |wrapper| {
-                // A zero-width anchor at the trigger's right edge right-aligns the popup.
-                wrapper.child(
-                    div()
-                        .absolute()
-                        .top(px(chrome::TAB_LIST_BUTTON + chrome::MENU_GAP))
-                        .right_0()
-                        .child(
-                            deferred(
-                                anchored()
-                                    .anchor(Corner::TopRight)
-                                    .snap_to_window()
-                                    .child(self.tab_list_menu(entries, active_id, cx)),
-                            )
-                            .with_priority(1),
-                        ),
-                )
-            })
+        let open = self.dropdowns[DropdownKind::TabList as usize].open;
+        let (count, active_id) = (entries.len(), self.tabs.get(self.active).map(|t| t.id));
+        let icon = if open {
+            "icons/chevron-up.svg"
+        } else {
+            "icons/chevron-down.svg"
+        };
+        let trigger = icon_button(
+            "tab-list",
+            icon,
+            chrome::ICON_SIZE,
+            chrome::TAB_LIST_BUTTON,
+            true,
+        )
+        .when(open, |b| b.bg(theme::selection()))
+        .tooltip(lazy_tooltip(move || format!("Open tabs · {count}").into()))
+        .on_click(cx.listener(|v, _, w, cx| {
+            let next = !v.dropdowns[DropdownKind::TabList as usize].open;
+            v.set_dropdown_open(DropdownKind::TabList, next, w, cx);
+        }));
+        self.dropdown_host(
+            DropdownKind::TabList,
+            trigger,
+            move |v, cx| v.tab_list_menu(entries, active_id, cx).into_any_element(),
+            cx,
+        )
     }
 
     fn tab_list_menu(
@@ -1925,123 +1725,47 @@ impl TerminalView {
         active_id: Option<u64>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
-            .id("tab-list-menu")
-            .track_focus(&self.tab_list_focus)
-            .tab_group()
-            .occlude()
-            .w(px(chrome::TAB_LIST_MENU_WIDTH))
-            .max_h(px(chrome::MENU_MAX_HEIGHT))
+        let menu = self.dropdown_menu(
+            "tab-list-menu",
+            DropdownKind::TabList,
+            chrome::TAB_LIST_MENU_WIDTH,
+            cx,
+        );
+        menu.max_h(px(chrome::MENU_MAX_HEIGHT))
             .overflow_y_scroll()
-            .p(px(chrome::MENU_INSET))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .font_family(chrome::CHROME_FONT)
-            .text_size(px(chrome::CONTROL_TEXT_SIZE))
-            .line_height(px(chrome::CONTROL_LINE_HEIGHT))
-            .text_color(theme::bone())
-            .bg(theme::panel_lift())
-            .border_1()
-            .border_color(theme::edge_hard())
-            .rounded(px(chrome::CONTROL_RADIUS))
-            .on_mouse_down_out(
-                cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                    // The trigger toggles on its own; closing here would reopen it.
-                    if view
-                        .tab_list_bounds
-                        .is_some_and(|bounds| bounds.contains(&event.position))
-                    {
-                        return;
-                    }
-                    view.set_tab_list_open(false, window, cx);
-                }),
-            )
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                if e.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    view.set_tab_list_open(false, window, cx);
+                    v.set_dropdown_open(DropdownKind::TabList, false, w, cx);
                 }
             }))
             .children(entries.into_iter().map(|entry| {
-                let id = entry.id;
-                let current = active_id == Some(id);
-                div()
-                    .id(("tab-list-item", id))
+                let (id, cur) = (entry.id, active_id == Some(entry.id));
+                let ic = if cur { theme::focus() } else { theme::ash() };
+                let row = option_row(("tab-list-item", id), cur)
                     .group("tab-list-item")
-                    .h(px(chrome::OPTION_ROW_HEIGHT))
-                    .w_full()
-                    .pl(px(chrome::COMPACT_GAP))
-                    .pr(px(4.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(chrome::COMPACT_GAP))
-                    .rounded(px(chrome::CONTROL_RADIUS))
-                    .border_1()
-                    .border_color(gpui::rgba(0))
-                    .bg(if current {
-                        theme::selection()
-                    } else {
-                        gpui::rgba(0)
-                    })
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .hover(move |row| {
-                        row.bg(if current {
-                            theme::selection()
-                        } else {
-                            theme::panel_hover()
-                        })
-                    })
-                    .focus_visible(|row| row.border_color(theme::focus()))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.tab_list_open = false;
-                        view.select_tab(id, window, cx);
+                    .w_full();
+                let row = row.pl(px(chrome::COMPACT_GAP)).pr(px(4.0)).tab_index(0);
+                let close = close_btn(("tab-list-close", id), 22.0, None, true)
+                    .tooltip(text_tooltip("Close tab"))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        cx.stop_propagation();
+                        v.close_tab(id, w, cx);
+                        if v.tabs.len() <= 1 {
+                            v.set_dropdown_open(DropdownKind::TabList, false, w, cx);
+                        }
                     }))
-                    .child(
-                        svg()
-                            .path(entry.icon)
-                            .size(px(chrome::ICON_SIZE))
-                            .flex_shrink_0()
-                            .text_color(if current {
-                                theme::focus()
-                            } else {
-                                theme::ash()
-                            }),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(entry.label))
-                    .when(entry.attention, |row| row.child(attention_mark()))
-                    .when(current, |row| row.child(check_mark()))
-                    .child(
-                        div()
-                            .id(("tab-list-close", id))
-                            .size(px(22.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(chrome::CONTROL_RADIUS))
-                            .cursor_pointer()
-                            .hover(|button| button.bg(theme::panel_hover()))
-                            .tooltip(text_tooltip("Close tab"))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                cx.stop_propagation();
-                                view.close_tab(id, window, cx);
-                                if view.tabs.len() <= 1 {
-                                    view.set_tab_list_open(false, window, cx);
-                                }
-                            }))
-                            .child(
-                                svg()
-                                    .path("icons/close.svg")
-                                    .size(px(12.0))
-                                    .text_color(theme::smoke())
-                                    .group_hover("tab-list-item", |icon| {
-                                        icon.text_color(theme::ash())
-                                    }),
-                            ),
-                    )
+                    .child(close_x("tab-list-item", theme::smoke(), theme::ash()));
+                row.focus_visible(|r| r.border_color(theme::focus()))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.dropdowns[DropdownKind::TabList as usize].open = false;
+                        v.select_tab(id, w, cx);
+                    }))
+                    .child(icon_svg(entry.icon, chrome::ICON_SIZE, ic))
+                    .child(trunc(entry.label))
+                    .when(entry.attention, |r| r.child(attention_mark()))
+                    .when(cur, |r| r.child(check_mark()))
+                    .child(close)
             }))
     }
 }
@@ -2054,579 +1778,432 @@ enum TabMenuKind {
 }
 
 #[derive(Clone)]
+pub(super) enum TabTooltip {
+    Terminal(SharedString, SharedString, bool),
+    File(SharedString),
+    Diff(SharedString),
+}
+
+impl TabTooltip {
+    pub(super) fn format(&self, suffix: Option<&'static str>) -> SharedString {
+        let mut out = match self {
+            Self::Terminal(title, status, attention) => {
+                let tail = if *attention {
+                    " · Needs attention"
+                } else {
+                    ""
+                };
+                format!("{title} · {status}{tail}")
+            }
+            Self::File(path) if suffix.is_none() => return path.clone(),
+            Self::File(path) => path.to_string(),
+            Self::Diff(title) => format!("{title} · Read-only diff"),
+        };
+        if let Some(extra) = suffix {
+            out.push_str(" · ");
+            out.push_str(extra);
+        }
+        out.into()
+    }
+}
+
+#[derive(Clone)]
 struct TabEntry {
     id: u64,
-    label: String,
-    tooltip: String,
+    label: SharedString,
+    tooltip: TabTooltip,
     icon: &'static str,
-    status: Option<(String, gpui::Rgba)>,
-    /// On screen in one of several grid panes.
+    status: Option<(SharedString, Rgba)>,
     shown: bool,
-    /// Unfocused terminal rang the bell.
     attention: bool,
     kind: TabMenuKind,
 }
 
 impl EventEmitter<TerminalPanelEvent> for TerminalView {}
 
-impl TabContent {
-    fn view(&self) -> gpui::AnyView {
-        match self {
-            Self::Terminal(session) => session.clone().into(),
-            Self::File { tab, .. } => tab.to_any_view(),
-            Self::Diff { view, .. } => view.clone().into(),
-        }
-    }
-}
-
 impl Render for TerminalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_content: Option<gpui::AnyView> =
-            self.tabs.get(self.active).map(|tab| tab.content.view());
-        let mut terminal_index = 0;
-        let entries = self
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_content = self.tabs.get(self.active).map(|t| t.content.view());
+        let (mut term_idx, single_pane) = (0, self.grid.is_single());
+        let entries: Vec<TabEntry> = self
             .tabs
             .iter()
-            .map(|tab| {
-                let (label, tooltip, icon, status, attention, kind) = match &tab.content {
-                    TabContent::Terminal(session) => {
-                        terminal_index += 1;
-                        let session = session.read(cx);
-                        let title = session.engine.title().trim();
-                        let label = session.custom_title.clone().unwrap_or_else(|| {
-                            terminal_tab_title(
-                                if title.is_empty() {
-                                    &session.shell
-                                } else {
-                                    title
-                                },
-                                terminal_index,
-                            )
-                        });
-                        let status_color = match session.status {
-                            TerminalStatus::Starting => theme::working(),
-                            TerminalStatus::Failed(_) => theme::error(),
-                            TerminalStatus::Dormant
-                            | TerminalStatus::Running
-                            | TerminalStatus::Exited(_) => theme::ash(),
-                        };
-                        let mut tooltip = format!(
-                            "{} · {}",
-                            if session.custom_title.is_some() || title.is_empty() {
-                                &label
-                            } else {
-                                title
-                            },
-                            session.status.label()
-                        );
-                        if session.needs_attention {
-                            tooltip.push_str(" · Needs attention");
-                        }
-                        (
-                            label,
-                            tooltip,
-                            "icons/terminal.svg",
-                            matches!(
-                                session.status,
-                                TerminalStatus::Failed(_) | TerminalStatus::Exited(_)
-                            )
-                            .then(|| (session.status.label(), status_color)),
-                            session.needs_attention,
-                            TabMenuKind::Terminal,
-                        )
-                    }
-                    TabContent::File { path, tab } => {
-                        let label = tab.title(cx);
-                        let icon = match tab {
-                            FileTab::Image(_) => "icons/image.svg",
-                            FileTab::Editor(_) => "icons/file-code.svg",
-                        };
-                        (
-                            label,
-                            path.to_string_lossy().into_owned(),
-                            icon,
-                            tab.is_dirty(cx).then(|| ("●".to_owned(), theme::ash())),
-                            false,
-                            TabMenuKind::File(path.clone()),
-                        )
-                    }
-                    TabContent::Diff { title, .. } => (
-                        title.clone(),
-                        format!("{title} · Read-only diff"),
-                        "icons/diff.svg",
-                        None,
-                        false,
-                        TabMenuKind::Diff,
-                    ),
-                };
-                TabEntry {
-                    id: tab.id,
-                    label,
-                    tooltip,
-                    icon,
-                    status,
-                    shown: !self.grid.is_single() && self.is_shown(tab.id),
-                    attention,
-                    kind,
-                }
-            })
-            .collect::<Vec<_>>();
+            .map(|t| self.build_tab_entry(t, &mut term_idx, single_pane, cx))
+            .collect();
         let can_close_others = self.tabs.len() > 1;
-        let tabs = entries
+        let close_hint = Keymap::global(cx).hint(Shortcut::CloseTerminal);
+        let tabs: Vec<_> = entries
             .iter()
             .enumerate()
-            .map(|(index, entry)| {
-                let rename_input = self
+            .map(|(i, e)| {
+                let rename = self
                     .rename
                     .as_ref()
-                    .filter(|rename| rename.id == entry.id)
-                    .map(|rename| rename.input.clone());
+                    .filter(|r| r.0 == e.id)
+                    .map(|r| r.1.clone());
                 workspace_tab(
-                    entry.clone(),
-                    index == self.active,
+                    e,
+                    i == self.active,
                     can_close_others,
-                    rename_input,
+                    rename,
+                    &close_hint,
                     cx,
                 )
                 .into_any_element()
             })
-            .collect::<Vec<_>>();
-        let panes =
-            (!self.grid.is_single() && !self.tabs.is_empty()).then(|| self.pane_grid(&entries, cx));
+            .collect();
+        let panes = (!single_pane && !self.tabs.is_empty()).then(|| self.pane_grid(&entries, cx));
         let layout_picker = self.layout_picker(cx);
-        // One host takes snap drags whether the tab is shown alone or among panes.
         let body = (!self.tabs.is_empty()).then(|| {
             let content = match (panes, active_content) {
                 (Some(panes), _) => panes,
-                (None, Some(content)) => div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(content)
-                    .into_any_element(),
+                (None, Some(c)) => flex_fill().child(c).into_any_element(),
                 (None, None) => div().flex_1().into_any_element(),
             };
             self.snap_host(content, cx)
         });
-
-        let can_add_terminal = self.terminal_count() < MAX_TERMINAL_TABS;
-        let new_terminal_tooltip = if can_add_terminal {
-            format!(
-                "New terminal · {}",
-                Keymap::global(cx).hint(Shortcut::NewTerminal)
-            )
-        } else {
-            "This project has eight terminal tabs".to_owned()
-        };
-
-        div()
+        let can_add = self.terminal_count() < MAX_TERMINAL_TABS;
+        let new_hint = Keymap::global(cx).hint(Shortcut::NewTerminal);
+        let strip = div()
+            .id("terminal-tabs")
+            .flex_initial()
+            .min_w_0()
+            .h_full()
+            .overflow_x_scroll();
+        let new_btn = icon_button(
+            "new-terminal",
+            "icons/plus.svg",
+            14.0,
+            chrome::TAB_LIST_BUTTON,
+            can_add,
+        )
+        .debug_selector(|| "new-terminal".into())
+        .tooltip(lazy_tooltip(move || {
+            if can_add {
+                format!("New terminal · {new_hint}").into()
+            } else {
+                "This project has eight terminal tabs".into()
+            }
+        }))
+        .on_click_if(can_add, cx.listener(|v, _, w, cx| v.add_tab(w, cx)));
+        let hdr = div()
+            .h(px(chrome::HEADER_HEIGHT))
+            .pr(px(8.0))
+            .flex_shrink_0();
+        let hdr = hdr.flex().items_center().gap(px(chrome::SMALL_GAP));
+        let hdr = hdr
+            .bg(theme::floor())
+            .border_b_1()
+            .border_color(theme::edge_soft());
+        let root = div()
             .id("workspace-terminal")
             .size_full()
             .min_h_0()
             .flex()
-            .flex_col()
-            .bg(theme::canvas())
+            .flex_col();
+        root.bg(theme::canvas())
             .child(
-                div()
-                    .h(px(chrome::HEADER_HEIGHT))
-                    .pr(px(8.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(chrome::SMALL_GAP))
-                    .bg(theme::floor())
-                    .border_b_1()
-                    .border_color(theme::edge_soft())
-                    .child(
-                        div()
-                            .id("terminal-tabs")
-                            .flex_initial()
-                            .min_w_0()
-                            .h_full()
-                            .overflow_x_scroll()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .children(tabs),
-                    )
-                    .child(
-                        div()
-                            .id("new-terminal")
-                            .group("new-terminal")
-                            .debug_selector(|| "new-terminal".into())
-                            .size(px(chrome::TAB_LIST_BUTTON))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(chrome::CONTROL_RADIUS))
-                            .border_1()
-                            .border_color(gpui::rgba(0))
-                            .tooltip(text_tooltip(new_terminal_tooltip))
-                            .when(!can_add_terminal, |button| button.opacity(0.45))
-                            .when(can_add_terminal, |button| {
-                                button
-                                    .tab_index(0)
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(theme::panel_hover()))
-                                    .active(|style| style.bg(theme::selection()))
-                                    .focus_visible(|style| style.border_color(theme::focus()))
-                                    .on_click(
-                                        cx.listener(|view, _, window, cx| view.add_tab(window, cx)),
-                                    )
-                            })
-                            .child(
-                                svg()
-                                    .path("icons/plus.svg")
-                                    .size(px(14.0))
-                                    .text_color(if can_add_terminal {
-                                        theme::ash()
-                                    } else {
-                                        theme::smoke()
-                                    })
-                                    .when(can_add_terminal, |icon| {
-                                        icon.group_hover("new-terminal", |style| {
-                                            style.text_color(theme::bone())
-                                        })
-                                    }),
-                            ),
-                    )
+                hdr.child(strip.flex().items_center().children(tabs))
+                    .child(new_btn)
                     .child(div().flex_1())
                     .child(layout_picker)
-                    .when(entries.len() > 1, |header| {
-                        header.child(self.tab_list(entries, cx))
-                    }),
+                    .when(entries.len() > 1, |h| h.child(self.tab_list(entries, cx))),
             )
-            .when_some(body, |panel, body| panel.child(body))
-            .when(self.tabs.is_empty(), |panel| {
-                panel.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(theme::ash())
-                        .child("Open a file or create a terminal"),
-                )
+            .when_some(body, |p, body| p.child(body))
+            .when(self.tabs.is_empty(), |p| {
+                p.child(pane_placeholder("Open a file or create a terminal"))
             })
     }
 }
 
-fn terminal_tab_title(title: &str, index: usize) -> String {
-    let path = title.trim_matches('"');
-    let basename = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    let shell = match basename.to_ascii_lowercase().as_str() {
-        "cmd" | "cmd.exe" => Some("CMD"),
-        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => Some("PowerShell"),
-        "bash" | "bash.exe" => Some("Bash"),
-        _ => None,
-    };
-    if let Some(shell) = shell {
-        return if index > 1 {
-            format!("{shell} {index}")
-        } else {
-            shell.to_owned()
+impl TerminalView {
+    fn build_tab_entry(
+        &self,
+        tab: &WorkspaceTab,
+        term_idx: &mut usize,
+        single_pane: bool,
+        cx: &gpui::App,
+    ) -> TabEntry {
+        let (label, tooltip, icon, status, attention, kind) = match &tab.content {
+            TabContent::Terminal(session) => {
+                *term_idx += 1;
+                let s = session.read(cx);
+                let osc = s.engine.title().trim();
+                let label: SharedString =
+                    s.rt.custom_title
+                        .clone()
+                        .unwrap_or_else(|| tab_label(osc, &s.rt.shell, *term_idx))
+                        .into();
+                let status_label = s.status.label();
+                let color = match s.status {
+                    TerminalStatus::Starting => theme::working(),
+                    TerminalStatus::Failed(_) => theme::error(),
+                    _ => theme::ash(),
+                };
+                let title: SharedString = if s.rt.custom_title.is_some() || osc.is_empty() {
+                    label.clone()
+                } else {
+                    osc.to_owned().into()
+                };
+                let badge = matches!(
+                    s.status,
+                    TerminalStatus::Failed(_) | TerminalStatus::Exited(_)
+                )
+                .then_some((status_label.clone(), color));
+                let tip = TabTooltip::Terminal(title, status_label, s.rt.needs_attention);
+                (
+                    label,
+                    tip,
+                    "icons/terminal.svg",
+                    badge,
+                    s.rt.needs_attention,
+                    TabMenuKind::Terminal,
+                )
+            }
+            TabContent::File {
+                path,
+                path_display,
+                tab,
+            } => {
+                let icon = match tab {
+                    FileTab::Image(_) => "icons/image.svg",
+                    FileTab::Editor(_) => "icons/file-code.svg",
+                };
+                let dirty = tab
+                    .editor()
+                    .is_some_and(|e| e.read(cx).is_dirty())
+                    .then_some((SharedString::new_static("●"), theme::ash()));
+                let label = dispatch_file_tab!(tab, v => v.read(cx).title()).into();
+                let tip = TabTooltip::File(path_display.clone());
+                (
+                    label,
+                    tip,
+                    icon,
+                    dirty,
+                    false,
+                    TabMenuKind::File(path.clone()),
+                )
+            }
+            TabContent::Diff { title, .. } => (
+                title.clone(),
+                TabTooltip::Diff(title.clone()),
+                "icons/diff.svg",
+                None,
+                false,
+                TabMenuKind::Diff,
+            ),
         };
+        TabEntry {
+            id: tab.id,
+            label,
+            tooltip,
+            icon,
+            status,
+            shown: !single_pane && self.is_shown(tab.id),
+            attention,
+            kind,
+        }
     }
-    let absolute = Path::new(path).is_absolute()
-        || path.starts_with("\\\\")
-        || path.as_bytes().get(1) == Some(&b':');
-    if absolute && path.to_ascii_lowercase().ends_with(".exe") {
-        return path.rsplit(['\\', '/']).next().unwrap_or(path).to_owned();
+}
+
+fn tab_label(osc_title: &str, shell: &str, index: usize) -> String {
+    let raw = osc_title.trim().trim_matches('"');
+    let is_exe = raw.len() > 4 && raw[raw.len() - 4..].eq_ignore_ascii_case(".exe");
+    if !raw.is_empty() && !is_exe {
+        return raw.to_owned();
     }
-    if title.is_empty() {
-        format!("Terminal {index}")
+    let name = terminal_shell::tab_title(if raw.is_empty() { shell } else { raw });
+    if index > 1 {
+        format!("{name} {index}")
     } else {
-        title.to_owned()
+        name
     }
 }
 
 fn workspace_tab(
-    entry: TabEntry,
+    entry: &TabEntry,
     selected: bool,
     can_close_others: bool,
     rename_input: Option<Entity<InputState>>,
+    close_hint: &SharedString,
     cx: &mut Context<TerminalView>,
 ) -> impl IntoElement {
-    let TabEntry {
-        id,
-        label,
-        tooltip,
-        icon,
-        status,
-        shown,
-        attention,
-        kind,
-    } = entry;
-    let select_id = id;
-    let close_id = id;
-    let is_terminal = matches!(kind, TabMenuKind::Terminal);
-    let dirty = status.as_ref().is_some_and(|(label, _)| label == "●");
-    let drag = grid::PaneDrag::new(id, &label, icon);
-    let owner = cx.weak_entity();
-    let menu_kind = kind;
-    let tab = div()
-        .id(("terminal-tab", id))
+    let id = entry.id;
+    let is_terminal = matches!(entry.kind, TabMenuKind::Terminal);
+    let dirty = entry
+        .status
+        .as_ref()
+        .is_some_and(|(l, _)| l.as_ref() == "●");
+    let (owner, menu_kind, tip, shown, close_hint) = (
+        cx.entity(),
+        entry.kind.clone(),
+        entry.tooltip.clone(),
+        entry.shown,
+        close_hint.clone(),
+    );
+    let ic = if selected {
+        theme::focus()
+    } else {
+        theme::ash()
+    };
+    let icon = icon_svg(entry.icon, chrome::ICON_SIZE, ic).when(!selected, |i| {
+        i.group_hover("workspace-tab", |s| s.text_color(theme::bone()))
+    });
+    let renaming = rename_input.is_some();
+    let label = match rename_input {
+        Some(input) => div()
+            .min_w(px(72.0))
+            .flex_1()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                if e.keystroke.key == "escape" {
+                    v.finish_rename(false, w, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(Input::new(&input).h(px(24.0)).text_size(px(12.0)))
+            .into_any_element(),
+        None => trunc(hover_label("workspace-tab", entry.label.clone())).into_any_element(),
+    };
+    let close_icon = if dirty {
+        div()
+            .size(px(8.0))
+            .rounded_full()
+            .bg(theme::ash())
+            .into_any_element()
+    } else {
+        close_x("tab-close", theme::ash(), theme::bone()).into_any_element()
+    };
+    let close = close_btn(
+        ("close-terminal-tab", id),
+        22.0,
+        Some("workspace-tab"),
+        selected || dirty,
+    )
+    .group("tab-close")
+    .tab_index(0)
+    .focus_visible(|b| {
+        b.visible()
+            .bg(theme::panel_hover())
+            .text_color(theme::focus())
+    })
+    .on_click(cx.listener(move |v, _, w, cx| {
+        cx.stop_propagation();
+        v.close_tab(id, w, cx);
+    }))
+    .tooltip(lazy_tooltip(move || {
+        format!("Close tab · {close_hint}").into()
+    }))
+    .child(close_icon);
+    let base = tab_surface(("terminal-tab", id), selected, shown)
         .group("workspace-tab")
-        .debug_selector(move || format!("terminal-tab-{id}"))
-        .h_full()
+        .h_full();
+    let base = base
         .max_w(px(chrome::TAB_MAX_WIDTH))
-        .min_w(px(chrome::TAB_MIN_WIDTH))
+        .min_w(px(chrome::TAB_MIN_WIDTH));
+    let base = base
         .pl(px(chrome::TAB_INSET))
         .pr(px(chrome::SMALL_GAP))
-        .pt(px(2.0))
-        .flex_shrink_0()
-        .flex()
-        .flex_row()
-        .items_center()
+        .pt(px(2.0));
+    let base = base
         .gap(px(chrome::COMPACT_GAP))
-        .font_family(chrome::CHROME_FONT)
         .text_size(px(12.0))
-        .line_height(px(chrome::CHROME_LINE_HEIGHT))
-        .bg(if selected {
-            theme::canvas()
-        } else {
-            gpui::rgba(0x0000_0000)
-        })
-        .border_b_2()
-        // A tab on screen keeps a quiet underline, so it reads without relying on color alone.
-        .border_color(if selected {
-            theme::focus()
-        } else if shown {
-            theme::edge_hard()
-        } else {
-            gpui::rgba(0x00000000)
-        })
-        .text_color(if selected || shown {
-            theme::bone()
-        } else {
-            theme::ash()
-        })
-        .tab_index(0)
-        .cursor_pointer()
-        .when(!selected, |tab| {
-            tab.hover(|tab| tab.bg(theme::panel_hover()))
-        })
-        .focus_visible(|tab| tab.text_color(theme::focus()))
-        .tooltip(text_tooltip(if shown && !selected {
-            format!("{tooltip} · In a pane")
-        } else {
-            tooltip
+        .cursor_pointer();
+    let tab = base
+        .debug_selector(move || format!("terminal-tab-{id}"))
+        .when(selected, |t| t.bg(theme::canvas()))
+        .when(!selected, |t| t.hover(|t| t.bg(theme::panel_hover())))
+        .tooltip(lazy_tooltip(move || {
+            tip.format((shown && !selected).then_some("In a pane"))
         }))
-        .when(rename_input.is_none(), |tab| {
-            tab.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+        .when(!renaming, |t| {
+            let drag = grid::PaneDrag(id, entry.label.clone(), entry.icon);
+            t.on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
         })
         .on_mouse_down(
             MouseButton::Middle,
-            cx.listener(move |view, _, window, cx| {
+            cx.listener(move |v, _, w, cx| {
                 cx.stop_propagation();
-                view.close_tab(close_id, window, cx);
+                v.close_tab(id, w, cx);
             }),
         )
-        .on_click(
-            cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
-                if is_terminal && event.click_count() == 2 {
-                    view.select_tab(select_id, window, cx);
-                    view.begin_rename_tab(select_id, window, cx);
-                } else {
-                    view.select_tab(select_id, window, cx);
-                }
-            }),
-        )
-        .child(
-            svg()
-                .path(icon)
-                .size(px(chrome::ICON_SIZE))
-                .flex_shrink_0()
-                .text_color(if selected {
-                    theme::focus()
-                } else {
-                    theme::ash()
-                })
-                .when(!selected, |icon| {
-                    icon.group_hover("workspace-tab", |style| style.text_color(theme::bone()))
-                }),
-        )
-        .child(match rename_input {
-            Some(input) => div()
-                .min_w(px(72.0))
-                .flex_1()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        view.cancel_rename_tab(window, cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(
-                    Input::new(&input)
-                        .h(px(24.0))
-                        .font_family(chrome::CHROME_FONT)
-                        .text_size(px(12.0)),
-                )
-                .into_any_element(),
-            None => div()
-                .min_w_0()
-                .flex_1()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .font_family(chrome::CHROME_FONT)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::NORMAL)
-                .child(hover_label("workspace-tab", label))
-                .into_any_element(),
-        })
-        .when(attention, |tab| tab.child(attention_mark()))
+        .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
+            v.select_tab(id, w, cx);
+            if is_terminal && e.click_count() == 2 {
+                v.begin_rename_tab(id, w, cx);
+            }
+        }))
+        .child(icon)
+        .child(label)
+        .when(entry.attention, |t| t.child(attention_mark()))
         .when_some(
-            status.filter(|(label, _)| label != "●"),
-            |tab, (status, color)| {
-                tab.child(
-                    div()
-                        .flex_shrink_0()
-                        .max_w(px(70.0))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .font_family(theme::mono())
-                        .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(color)
-                        .child(status),
-                )
-            },
+            entry.status.as_ref().filter(|(l, _)| l.as_ref() != "●"),
+            |t, (s, c)| t.child(status_badge(s.clone(), *c).max_w(px(70.0)).truncate()),
         )
-        .child(
-            div()
-                .id(("close-terminal-tab", id))
-                .size(px(22.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(chrome::CONTROL_RADIUS))
-                .font_family(chrome::CHROME_FONT)
-                .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if selected {
-                    theme::ash()
-                } else {
-                    theme::smoke()
-                })
-                // Inactive close buttons stay quiet until hover or focus; unsaved dots stay visible.
-                .when(!selected && !dirty, |button| button.invisible())
-                .group_hover("workspace-tab", |button| button.visible())
-                .tab_index(0)
-                .cursor_pointer()
-                .group("tab-close")
-                .hover(|button| button.bg(theme::panel_hover()))
-                .focus_visible(|button| {
-                    button
-                        .visible()
-                        .bg(theme::panel_hover())
-                        .text_color(theme::focus())
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    cx.stop_propagation();
-                    view.close_tab(close_id, window, cx)
-                }))
-                .tooltip(text_tooltip(format!(
-                    "Close tab · {}",
-                    Keymap::global(cx).hint(Shortcut::CloseTerminal)
-                )))
-                .child(if dirty {
-                    div()
-                        .size(px(8.0))
-                        .rounded_full()
-                        .bg(theme::ash())
-                        .into_any_element()
-                } else {
-                    svg()
-                        .path("icons/close.svg")
-                        .size(px(12.0))
-                        .text_color(theme::ash())
-                        .group_hover("tab-close", |style| style.text_color(theme::bone()))
-                        .into_any_element()
-                }),
-        );
-    div()
+        .child(close);
+    let wrap = div()
         .id(("workspace-tab-wrap", id))
         .h_full()
         .flex()
-        .flex_shrink_0()
-        .child(tab.context_menu(move |menu, _, _| {
-            tab_context_menu(menu, owner.clone(), id, menu_kind.clone(), can_close_others)
-        }))
+        .flex_shrink_0();
+    wrap.child(tab.context_menu(move |menu, _, _| {
+        tab_context_menu(menu, &owner, id, menu_kind.clone(), can_close_others)
+    }))
 }
 
 fn tab_context_menu(
     mut menu: PopupMenu,
-    owner: gpui::WeakEntity<TerminalView>,
+    owner: &Entity<TerminalView>,
     id: u64,
     kind: TabMenuKind,
     can_close_others: bool,
 ) -> PopupMenu {
     match kind {
         TabMenuKind::Terminal => {
-            let rename_owner = owner.clone();
-            let restart_owner = owner.clone();
             menu = menu
-                .item(
-                    menu_item("Rename tab…", None).on_click(move |_, window, cx| {
-                        let owner = rename_owner.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = owner.update(cx, |view, cx| {
-                                view.select_tab(id, window, cx);
-                                view.begin_rename_tab(id, window, cx);
-                            });
-                        });
-                    }),
-                )
-                .item(
-                    menu_item("Restart terminal", None).on_click(move |_, window, cx| {
-                        let owner = restart_owner.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = owner
-                                .update(cx, |view, cx| view.request_restart_tab(id, window, cx));
-                        });
-                    }),
-                )
+                .item(deferred_menu_item(
+                    "Rename tab…",
+                    None,
+                    owner,
+                    move |v, w, cx| {
+                        v.select_tab(id, w, cx);
+                        v.begin_rename_tab(id, w, cx);
+                    },
+                ))
+                .item(deferred_menu_item(
+                    "Restart terminal",
+                    None,
+                    owner,
+                    move |v, w, cx| v.request_restart_tab(id, w, cx),
+                ))
                 .separator();
         }
         TabMenuKind::File(path) => {
-            let reveal_path = path.clone();
+            let reveal = path.clone();
             menu = menu
                 .item(
                     menu_item("Reveal in File Explorer", None)
-                        .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
+                        .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
                 )
                 .item(menu_item("Copy path", None).on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(
-                        path.to_string_lossy().into_owned(),
-                    ))
+                    let s = path.to_string_lossy().into_owned();
+                    cx.write_to_clipboard(ClipboardItem::new_string(s));
                 }))
                 .separator();
         }
         TabMenuKind::Diff => {}
     }
-    let close_owner = owner.clone();
-    menu.item(menu_item("Close tab", None).on_click(move |_, window, cx| {
-        let owner = close_owner.clone();
-        window.defer(cx, move |window, cx| {
-            let _ = owner.update(cx, |view, cx| view.close_tab(id, window, cx));
-        });
-    }))
+    menu.item(deferred_menu_item(
+        "Close tab",
+        None,
+        owner,
+        move |v, w, cx| v.close_tab(id, w, cx),
+    ))
     .item(
-        menu_item("Close other tabs", None)
-            .disabled(!can_close_others)
-            .on_click(move |_, window, cx| {
-                let owner = owner.clone();
-                window.defer(cx, move |window, cx| {
-                    let _ = owner.update(cx, |view, cx| view.close_other_tabs(id, window, cx));
-                });
-            }),
+        deferred_menu_item("Close other tabs", None, owner, move |v, w, cx| {
+            v.close_other_tabs(id, w, cx)
+        })
+        .disabled(!can_close_others),
     )
 }
 
@@ -2661,27 +2238,21 @@ mod tests {
             control: true,
             ..Default::default()
         };
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
         assert_eq!(terminal_key_bytes(&key("tab", None, ctrl), false), None);
         assert_eq!(terminal_key_bytes(&key("", Some(""), ctrl), false), None);
         assert_eq!(
             terminal_key_bytes(&key("f6", None, Modifiers::default()), false),
             None
         );
-        assert_eq!(
-            terminal_key_bytes(
-                &key(
-                    "f6",
-                    None,
-                    Modifiers {
-                        shift: true,
-                        ..Default::default()
-                    }
-                ),
-                false
-            ),
-            None
-        );
-
+        assert_eq!(terminal_key_bytes(&key("f6", None, shift), false), None);
         assert_eq!(
             terminal_key_bytes(&key("c", None, ctrl), false),
             Some(vec![3])
@@ -2691,17 +2262,7 @@ mod tests {
             Some(vec![9])
         );
         assert_eq!(
-            terminal_key_bytes(
-                &key(
-                    "tab",
-                    Some("\t"),
-                    Modifiers {
-                        shift: true,
-                        ..Default::default()
-                    }
-                ),
-                false
-            ),
+            terminal_key_bytes(&key("tab", Some("\t"), shift), false),
             Some(b"\x1b[Z".to_vec())
         );
         assert_eq!(
@@ -2717,31 +2278,11 @@ mod tests {
             Some(b"\x1b[1;5D".to_vec())
         );
         assert_eq!(
-            terminal_key_bytes(
-                &key(
-                    "x",
-                    Some("x"),
-                    Modifiers {
-                        alt: true,
-                        ..Default::default()
-                    }
-                ),
-                false
-            ),
+            terminal_key_bytes(&key("x", Some("x"), alt), false),
             Some(b"\x1bx".to_vec())
         );
         assert_eq!(
-            terminal_key_bytes(
-                &key(
-                    "enter",
-                    None,
-                    Modifiers {
-                        alt: true,
-                        ..Default::default()
-                    }
-                ),
-                false
-            ),
+            terminal_key_bytes(&key("enter", None, alt), false),
             Some(b"\x1b\r".to_vec())
         );
     }

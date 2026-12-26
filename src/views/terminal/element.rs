@@ -1,20 +1,26 @@
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use gpui::{
-    App, Bounds, ContentMask, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
-    FontStyle, FontWeight, GlobalElementId, HighlightStyle, InspectorElementId, IntoElement,
-    LayoutId, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Rgba, ShapedLine,
+    App, Bounds, ContentMask, DispatchPhase, Element, ElementId, ElementInputHandler, Entity, Font,
+    FontStyle, FontWeight, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Rgba, ShapedLine, SharedString,
     StrikethroughStyle, Style, TextRun, TextStyle, UnderlineStyle, Window, fill, point, px,
     relative, size,
 };
 
 use super::TerminalSession;
-use crate::services::terminal::TerminalSize;
-use crate::services::terminal_engine::{
-    TerminalColor, TerminalCursorShape, cell_flags, xterm_color,
+use crate::services::{
+    terminal::TerminalSize,
+    terminal_engine::{
+        CursorInfo, SelectionSnapshot, TerminalColor, TerminalCursorShape, TerminalEngine,
+        cell_flags, xterm_color,
+    },
+    terminal_font::TerminalFont,
 };
-use crate::services::terminal_font::TerminalFont;
 use crate::theme;
+
+const STYLE_MASK: u8 =
+    cell_flags::BOLD | cell_flags::ITALIC | cell_flags::UNDERLINE | cell_flags::STRIKETHROUGH;
 
 pub(super) struct TerminalElement {
     pub(super) session: Entity<TerminalSession>,
@@ -29,21 +35,16 @@ pub(super) struct TerminalGeometry {
 }
 
 impl TerminalGeometry {
-    pub(super) fn cell_at(
-        &self,
-        position: Point<Pixels>,
-        terminal_size: TerminalSize,
-    ) -> (usize, usize, bool) {
-        let x = (position.x - self.bounds.left()) / self.cell_width;
-        let y = (position.y - self.bounds.top()) / self.cell_height;
-        let col = (x.floor() as isize)
-            .clamp(0, isize::try_from(terminal_size.cols - 1).unwrap_or(0))
-            as usize;
-        let row = (y.floor() as isize)
-            .clamp(0, isize::try_from(terminal_size.rows - 1).unwrap_or(0))
-            as usize;
-        let right_half = x >= f32::from(terminal_size.cols) || (x > 0.0 && x.fract() >= 0.5);
-        (row, col, right_half)
+    pub(super) fn cell_at(&self, pos: Point<Pixels>, sz: TerminalSize) -> (usize, usize, bool) {
+        let x = (pos.x - self.bounds.left()) / self.cell_width;
+        let y = (pos.y - self.bounds.top()) / self.cell_height;
+        let col = (x.floor() as i32).clamp(0, i32::from(sz.cols) - 1) as usize;
+        let row = (y.floor() as i32).clamp(0, i32::from(sz.rows) - 1) as usize;
+        (
+            row,
+            col,
+            x >= f32::from(sz.cols) || (x > 0.0 && x.fract() >= 0.5),
+        )
     }
 
     fn terminal_size(&self) -> TerminalSize {
@@ -55,7 +56,6 @@ impl TerminalGeometry {
         )
     }
 
-    /// True when the grid dimensions changed (ignoring cursor movement).
     fn same_grid_layout(&self, other: &Self) -> bool {
         self.bounds.size == other.bounds.size
             && self.cell_width == other.cell_width
@@ -64,72 +64,162 @@ impl TerminalGeometry {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct FontMetricsKey {
-    family: gpui::SharedString,
-    size_bits: u32,
-    line_height_bits: u32,
-    rem_bits: u32,
-}
+struct FontMetricsKey(SharedString, u32, u32, u32);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FrameKey(
+    u64,
+    bool,
+    bool,
+    Option<(usize, usize)>,
+    Option<(usize, usize, usize)>,
+    usize,
+    usize,
+);
 
 #[derive(Clone, Copy)]
-struct BgSpan {
-    start_col: usize,
-    len_cols: usize,
-    color: Rgba,
-}
-
-struct ShapedSegment {
-    start_col: usize,
-    line: ShapedLine,
-    baseline_adjust: Pixels,
-}
+struct BgSpan(usize, usize, Rgba);
+struct ShapedSegment(usize, ShapedLine, Pixels);
 
 #[derive(Clone)]
-struct CachedRow {
-    hash: u64,
-    backgrounds: Arc<[BgSpan]>,
-    segments: Arc<[ShapedSegment]>,
-}
+struct CachedRow(u64, Arc<[BgSpan]>, Arc<[ShapedSegment]>);
 
 impl CachedRow {
     fn empty() -> Self {
-        Self {
-            hash: 0,
-            backgrounds: Arc::from([]),
-            segments: Arc::from([]),
-        }
+        Self(0, Arc::from([]), Arc::from([]))
     }
 }
 
-/// Per-session cache for font metrics and shaped visible rows.
-/// Unchanged rows skip shaping and background merging completely.
+#[derive(Clone, Copy)]
+struct RowMetrics<'a>(&'a [Font; 4], Pixels, Pixels, Pixels, Pixels);
+
+/// Reusable scratch buffers kept across row shapes so shaping stays allocation-light.
+#[derive(Default)]
+struct ShapeScratch {
+    bgs: Vec<BgSpan>,
+    segs: Vec<ShapedSegment>,
+    mono_text: String,
+    mono_runs: Vec<(RunStyleKey, usize)>,
+    text_runs: Vec<TextRun>,
+    cluster: String,
+    start_col: usize,
+    pending_spaces: usize,
+}
+
+impl ShapeScratch {
+    fn push_run(&mut self, key: RunStyleKey, len: usize) {
+        if let Some((k, n)) = self.mono_runs.last_mut()
+            && *k == key
+        {
+            *n += len;
+        } else {
+            self.mono_runs.push((key, len));
+        }
+    }
+
+    fn push_cell(&mut self, col: usize, ch: char, key: RunStyleKey) {
+        if self.mono_text.is_empty() {
+            self.start_col = col;
+            self.pending_spaces = 0;
+        } else if self.pending_spaces > 0 {
+            let n = self.pending_spaces;
+            self.mono_text.extend(std::iter::repeat_n(' ', n));
+            self.push_run(RunStyleKey(key.0, 0, false), n);
+            self.pending_spaces = 0;
+        }
+        self.mono_text.push(ch);
+        self.push_run(key, ch.len_utf8());
+    }
+
+    fn flush_mono(&mut self, m: RowMetrics<'_>, window: &mut Window) {
+        self.pending_spaces = 0;
+        if self.mono_text.is_empty() {
+            self.mono_runs.clear();
+            return;
+        }
+        self.text_runs.clear();
+        self.text_runs
+            .extend(self.mono_runs.drain(..).map(|(k, n)| k.to_run(m.0, n)));
+        let shaped = window.text_system().shape_line(
+            SharedString::new(self.mono_text.as_str()),
+            m.1,
+            &self.text_runs,
+            Some(m.2),
+        );
+        self.mono_text.clear();
+        self.segs
+            .push(ShapedSegment(self.start_col, shaped, px(0.0)));
+    }
+}
+
+/// Per-session cache for font metrics, 4 prebuilt font variants, and shaped visible rows.
+/// Idle frames hit `frame_key` in O(1) with zero cell reads, zero hashing, and zero allocations.
 #[derive(Default)]
 pub(super) struct TerminalRenderCache {
     font_key: Option<FontMetricsKey>,
+    fonts: Option<[Font; 4]>,
     appearance: Option<theme::Appearance>,
     cell_width: Pixels,
     cell_height: Pixels,
     baseline: Pixels,
+    frame_key: Option<FrameKey>,
+    block_in_selection: bool,
     rows: Vec<CachedRow>,
+    rows_snapshot: Option<Arc<[CachedRow]>>,
+    scratch: ShapeScratch,
 }
 
 impl TerminalRenderCache {
-    pub(super) fn invalidate(&mut self) {
+    fn clear_rows(&mut self) {
         self.rows.clear();
+        self.rows_snapshot = None;
+        self.frame_key = None;
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.clear_rows();
         self.appearance = None;
     }
-}
 
-struct PaintedRow {
-    row: usize,
-    backgrounds: Arc<[BgSpan]>,
-    segments: Arc<[ShapedSegment]>,
+    fn sync_metrics(
+        &mut self,
+        font: &TerminalFont,
+        rem_size: Pixels,
+        font_size: Pixels,
+        appearance: theme::Appearance,
+        window: &mut Window,
+    ) {
+        let key = FontMetricsKey(
+            font.family.clone(),
+            font.size.to_bits(),
+            font.line_height.to_bits(),
+            f32::from(rem_size).to_bits(),
+        );
+        if self.font_key.as_ref() != Some(&key) {
+            let fonts = build_fonts(&font.family);
+            let run = plain_run(1, fonts[0].clone(), theme::bone());
+            let m = window
+                .text_system()
+                .shape_line("M".into(), font_size, &[run], None);
+            // Whole-pixel advance avoids hairline seams between adjacent background runs.
+            self.cell_width = m.width.round().max(px(1.0));
+            self.cell_height = px(font.line_height_px()).max(m.ascent + m.descent).ceil();
+            self.baseline = (self.cell_height + m.ascent - m.descent) / 2.0;
+            self.fonts = Some(fonts);
+            self.font_key = Some(key);
+            self.clear_rows();
+        }
+        if self.appearance != Some(appearance) {
+            self.appearance = Some(appearance);
+            self.clear_rows();
+        }
+    }
 }
 
 pub(super) struct PrepaintState {
     geometry: TerminalGeometry,
-    rows: Vec<PaintedRow>,
-    cursor: Vec<PaintQuad>,
+    rows: Arc<[CachedRow]>,
+    cursor: [Option<PaintQuad>; 4],
     composition: Option<(Point<Pixels>, ShapedLine)>,
     cursor_blinking: bool,
 }
@@ -148,6 +238,7 @@ impl Element for TerminalElement {
     fn id(&self) -> Option<ElementId> {
         Some("terminal-grid".into())
     }
+
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
     }
@@ -159,9 +250,10 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        let mut style = Style::default();
-        style.size.width = relative(1.0).into();
-        style.size.height = relative(1.0).into();
+        let style = Style {
+            size: size(relative(1.0).into(), relative(1.0).into()),
+            ..Default::default()
+        };
         (window.request_layout(style, [], cx), ())
     }
 
@@ -174,235 +266,109 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> PrepaintState {
-        let font = TerminalFont::global(cx);
-        let font_family = font.family.clone();
-        let row_height = font.line_height_px();
+        let font = TerminalFont::global(cx).clone();
         let rem_size = window.rem_size();
         let font_size = theme::text_size(font.size).to_pixels(rem_size);
         let appearance = theme::appearance();
-        let font_key = FontMetricsKey {
-            family: font_family.clone(),
-            size_bits: font.size.to_bits(),
-            line_height_bits: font.line_height.to_bits(),
-            rem_bits: f32::from(rem_size).to_bits(),
-        };
-        let default_style = TextStyle {
-            font_family,
-            font_size: font_size.into(),
-            ..TextStyle::default()
-        };
 
-        let (
-            cell_width,
-            cell_height,
-            baseline,
-            cursor_info,
-            visible_rows,
-            rows_out,
-            composition,
-            focused,
-            cursor_visible,
-            block_in_selection,
-        ) = self.session.update(cx, |session, _| {
-            let cache = &mut session.render_cache;
-            if cache.font_key.as_ref() != Some(&font_key) {
-                let metrics = window.text_system().shape_line(
-                    "M".into(),
-                    font_size,
-                    &[default_style.to_run(1)],
-                    None,
-                );
-                // Whole-pixel advance avoids hairline seams between adjacent background runs.
-                cache.cell_width = metrics.width.round().max(px(1.0));
-                cache.cell_height = px(row_height).max(metrics.ascent + metrics.descent).ceil();
-                cache.baseline = (cache.cell_height + metrics.ascent - metrics.descent) / 2.0;
-                cache.font_key = Some(font_key);
-                cache.rows.clear();
-            }
-            if cache.appearance != Some(appearance) {
-                cache.appearance = Some(appearance);
-                cache.rows.clear();
-            }
-
-            let cell_width = cache.cell_width;
-            let cell_height = cache.cell_height;
-            let baseline = cache.baseline;
-
-            let (engine_rows, engine_cols) = session.engine.visible_dims();
-            let max_rows = (f32::from(bounds.size.height) / f32::from(cell_height))
-                .ceil()
-                .max(0.0) as usize;
-            let max_cols = (f32::from(bounds.size.width) / f32::from(cell_width))
-                .ceil()
-                .max(0.0) as usize;
-            let visible_rows = engine_rows.min(max_rows);
-            let visible_cols = engine_cols.min(max_cols);
-
-            let cursor_info = session.engine.cursor_info();
-            let focused = session.focus_handle.is_focused(window);
-            let cursor_visible = !cursor_info.blinking || session.cursor_visible;
-            let block_cursor =
-                if focused && cursor_visible && cursor_info.shape == TerminalCursorShape::Block {
-                    cursor_info.cell
-                } else {
-                    None
-                };
-            let hovered_link = session
-                .ctrl_held
-                .then_some(session.hovered_link.as_ref())
+        self.session.update(cx, |s, _| {
+            let cache = &mut s.rt.render_cache;
+            cache.sync_metrics(&font, rem_size, font_size, appearance, window);
+            let fonts = cache.fonts.as_ref().expect("font variants initialized");
+            let m = RowMetrics(
+                fonts,
+                font_size,
+                cache.cell_width,
+                cache.cell_height,
+                cache.baseline,
+            );
+            let (erows, ecols) = s.engine.visible_dims();
+            let vrows = visible_count(bounds.size.height, m.3, erows);
+            let vcols = visible_count(bounds.size.width, m.2, ecols);
+            let cinfo = s.engine.cursor_info();
+            let focused = s.focus_handle.is_focused(window);
+            let cvis = !cinfo.blinking || s.cursor_visible;
+            let block = (focused && cvis && cinfo.shape == TerminalCursorShape::Block)
+                .then_some(cinfo.cell)
                 .flatten();
-
-            cache.rows.resize_with(visible_rows, CachedRow::empty);
-            let mut rows_out = Vec::with_capacity(visible_rows);
-            let mut block_in_selection = false;
-
-            for row in 0..visible_rows {
-                let block_col = block_cursor.and_then(|(r, c)| (r == row).then_some(c));
-                let hover_cols =
-                    hovered_link.and_then(|link| (link.row == row).then_some(&link.cols));
-                let row_hash = session
-                    .engine
-                    .row_hash(row, visible_cols, block_col, hover_cols)
-                    ^ 1; // ensure non-zero hash distinguishes from empty sentinel
-
-                if cache.rows[row].hash != row_hash {
-                    let (backgrounds, segments, cursor_selected) = shape_terminal_row(
-                        &session.engine,
-                        row,
-                        visible_cols,
-                        block_col,
-                        hover_cols,
-                        &default_style,
-                        font_size,
-                        cell_width,
-                        cell_height,
-                        baseline,
-                        window,
-                    );
-                    if cursor_selected {
-                        block_in_selection = true;
-                    }
-                    cache.rows[row] = CachedRow {
-                        hash: row_hash,
-                        backgrounds,
-                        segments,
-                    };
-                } else if let Some(col) = block_col {
-                    // Quick check for block cursor inside a selected cell when row hit cache.
-                    session
-                        .engine
-                        .for_each_row_cell(row, col + 1, |c, _, _, _, _, _, sel| {
-                            if c == col && sel {
-                                block_in_selection = true;
-                            }
-                        });
-                }
-
-                let cached = &cache.rows[row];
-                if !cached.backgrounds.is_empty() || !cached.segments.is_empty() {
-                    rows_out.push(PaintedRow {
-                        row,
-                        backgrounds: Arc::clone(&cached.backgrounds),
-                        segments: Arc::clone(&cached.segments),
-                    });
-                }
-            }
-
-            let composition = if focused && !session.composition.is_empty() {
-                let text = session.composition.replace(['\n', '\r'], " ");
-                let style = default_style.clone().highlight(HighlightStyle {
-                    color: Some(theme::bone().into()),
-                    background_color: Some(theme::panel_lift().into()),
-                    underline: Some(UnderlineStyle {
-                        thickness: px(1.0),
-                        color: Some(theme::focus().into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                });
-                let shaped = window.text_system().shape_line(
-                    text.clone().into(),
-                    font_size,
-                    &[style.to_run(text.len())],
-                    None,
-                );
-                let cursor_cell = cursor_info.cell.unwrap_or((0, 0));
-                let max_x = (bounds.right() - shaped.width).max(bounds.left());
-                let x = (bounds.left() + cell_width * cursor_cell.1).min(max_x);
-                let line_baseline = (cell_height + shaped.ascent - shaped.descent) / 2.0;
-                let y = bounds.top() + cell_height * cursor_cell.0 + (baseline - line_baseline);
-                Some((point(x, y), shaped))
+            let hover =
+                s.rt.ctrl_held
+                    .then_some(s.rt.hovered_link.as_ref())
+                    .flatten();
+            let hkey = hover.map(|l| (l.0, l.1.start, l.1.end));
+            let fkey = FrameKey(
+                s.engine.content_generation(),
+                focused,
+                cvis,
+                block,
+                hkey,
+                vrows,
+                vcols,
+            );
+            let rows = if cache.frame_key == Some(fkey)
+                && let Some(snap) = &cache.rows_snapshot
+            {
+                Arc::clone(snap)
             } else {
-                None
+                let mut changed = cache.rows.len() != vrows;
+                cache.rows.resize_with(vrows, CachedRow::empty);
+                let sel = s.engine.selection_snapshot();
+                cache.block_in_selection =
+                    block.is_some_and(|(r, c)| s.engine.is_cell_selected(sel, r, c));
+                for row in 0..vrows {
+                    let bcol = block.and_then(|(r, c)| (r == row).then_some(c));
+                    let hcols = hover.and_then(|l| (l.0 == row).then_some(&l.1));
+                    let hash = s.engine.row_hash(row, vcols, sel, bcol, hcols) ^ 1;
+                    if cache.rows[row].0 != hash {
+                        changed = true;
+                        let (bgs, segs) = shape_terminal_row(
+                            &s.engine,
+                            row,
+                            vcols,
+                            sel,
+                            bcol,
+                            hcols,
+                            m,
+                            &mut cache.scratch,
+                            window,
+                        );
+                        cache.rows[row] = CachedRow(hash, bgs, segs);
+                    }
+                }
+                cache.frame_key = Some(fkey);
+                match &cache.rows_snapshot {
+                    Some(snap) if !changed => Arc::clone(snap),
+                    _ => {
+                        let arc: Arc<[CachedRow]> = Arc::from(cache.rows.as_slice());
+                        cache.rows_snapshot = Some(Arc::clone(&arc));
+                        arc
+                    }
+                }
             };
 
-            (
-                cell_width,
-                cell_height,
-                baseline,
-                cursor_info,
-                visible_rows,
-                rows_out,
+            let cell = cinfo.cell.unwrap_or((0, 0));
+            let cw = m.2 * if cinfo.wide { 2.0 } else { 1.0 };
+            let cbounds = rect(
+                bounds.left() + m.2 * cell.1,
+                bounds.top() + m.3 * cell.0,
+                cw,
+                m.3,
+            );
+            let composition = (focused && !s.rt.ime_text.is_empty())
+                .then(|| shape_composition(&s.rt.ime_text, bounds, cell, m, window));
+            PrepaintState {
+                geometry: TerminalGeometry {
+                    bounds,
+                    cell_width: m.2,
+                    cell_height: m.3,
+                    cursor_bounds: cbounds,
+                },
+                rows,
+                cursor: build_cursor_quads(cinfo, cbounds, focused, cvis, cache.block_in_selection),
                 composition,
-                focused,
-                cursor_visible,
-                block_in_selection,
-            )
-        });
-
-        let _ = (baseline, visible_rows);
-        let cursor_cell = cursor_info.cell.unwrap_or((0, 0));
-        let cursor_width = if cursor_info.wide {
-            cell_width * 2.0
-        } else {
-            cell_width
-        };
-        let cursor_bounds = Bounds::new(
-            point(
-                bounds.left() + cell_width * cursor_cell.1,
-                bounds.top() + cell_height * cursor_cell.0,
-            ),
-            size(cursor_width, cell_height),
-        );
-        let geometry = TerminalGeometry {
-            bounds,
-            cell_width,
-            cell_height,
-            cursor_bounds,
-        };
-
-        let mut cursor = Vec::new();
-        if cursor_info.cell.is_some() && (!focused || cursor_visible) {
-            if focused {
-                match cursor_info.shape {
-                    TerminalCursorShape::Block if block_in_selection => {
-                        push_cursor_outline(&mut cursor, cursor_bounds, theme::focus());
-                    }
-                    TerminalCursorShape::Block => {}
-                    TerminalCursorShape::Beam => cursor.push(fill(
-                        Bounds::new(cursor_bounds.origin, size(px(2.0), cell_height)),
-                        theme::focus(),
-                    )),
-                    TerminalCursorShape::Underline => cursor.push(fill(
-                        Bounds::new(
-                            point(cursor_bounds.left(), cursor_bounds.bottom() - px(2.0)),
-                            size(cursor_width, px(2.0)),
-                        ),
-                        theme::focus(),
-                    )),
-                }
-            } else {
-                push_cursor_outline(&mut cursor, cursor_bounds, theme::ash());
+                cursor_blinking: cinfo.blinking,
             }
-        }
-
-        PrepaintState {
-            geometry,
-            rows: rows_out,
-            cursor,
-            composition,
-            cursor_blinking: cursor_info.blinking,
-        }
+        })
     }
 
     fn paint(
@@ -415,376 +381,312 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = self.session.read(cx).focus_handle.clone();
+        let focus = self.session.read(cx).focus_handle.clone();
         window.handle_input(
-            &focus_handle,
+            &focus,
             ElementInputHandler::new(bounds, self.session.clone()),
             cx,
         );
-        let cell_width = prepaint.geometry.cell_width;
-        let cell_height = prepaint.geometry.cell_height;
+        let (cw, ch) = (prepaint.geometry.cell_width, prepaint.geometry.cell_height);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            // Paint merged non-default cell background runs first.
-            for painted in &prepaint.rows {
-                let y = bounds.top() + cell_height * painted.row;
-                for span in painted.backgrounds.iter() {
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(bounds.left() + cell_width * span.start_col, y),
-                            size(cell_width * span.len_cols, cell_height),
-                        ),
-                        span.color,
-                    ));
+            for (row, CachedRow(_, bgs, _)) in prepaint.rows.iter().enumerate() {
+                let y = bounds.top() + ch * row;
+                for &BgSpan(col, len, color) in bgs.iter() {
+                    window.paint_quad(fill(rect(bounds.left() + cw * col, y, cw * len, ch), color));
                 }
             }
-            for painted in &prepaint.rows {
-                let y = bounds.top() + cell_height * painted.row;
-                for segment in painted.segments.iter() {
-                    let _ = segment.line.paint(
-                        point(
-                            bounds.left() + cell_width * segment.start_col,
-                            y + segment.baseline_adjust,
-                        ),
-                        cell_height,
-                        window,
-                        cx,
-                    );
+            for (row, CachedRow(_, _, segs)) in prepaint.rows.iter().enumerate() {
+                let y = bounds.top() + ch * row;
+                for ShapedSegment(col, line, adj) in segs.iter() {
+                    let _ = line.paint(point(bounds.left() + cw * *col, y + *adj), ch, window, cx);
                 }
             }
-            for cursor in prepaint.cursor.drain(..) {
-                window.paint_quad(cursor);
+            for quad in prepaint.cursor.iter_mut().filter_map(Option::take) {
+                window.paint_quad(quad);
             }
             if let Some((origin, line)) = &prepaint.composition {
-                let _ = line.paint_background(*origin, cell_height, window, cx);
-                let _ = line.paint(*origin, cell_height, window, cx);
+                let _ = line.paint_background(*origin, ch, window, cx);
+                let _ = line.paint(*origin, ch, window, cx);
             }
         });
 
-        let geometry = prepaint.geometry;
+        let geo = prepaint.geometry;
         let (state_changed, layout_changed) = {
-            let session = self.session.read(cx);
-            let prev = session.geometry;
-            let state_changed =
-                prev != Some(geometry) || session.cursor_blinking != prepaint.cursor_blinking;
-            let layout_changed = prev.is_none_or(|prev| !prev.same_grid_layout(&geometry));
-            (state_changed, layout_changed)
+            let s = self.session.read(cx);
+            (
+                s.rt.geometry != Some(geo) || s.rt.cursor_blinking != prepaint.cursor_blinking,
+                s.rt.geometry.is_none_or(|p| !p.same_grid_layout(&geo)),
+            )
         };
-        if state_changed {
-            let blinking_changed = self.session.update(cx, |session, _| {
-                let was_blinking = session.cursor_blinking;
-                session.geometry = Some(geometry);
-                session.cursor_blinking = prepaint.cursor_blinking;
-                was_blinking != session.cursor_blinking
+        let blink_changed = state_changed
+            && self.session.update(cx, |s, _| {
+                let changed = s.rt.cursor_blinking != prepaint.cursor_blinking;
+                s.rt.geometry = Some(geo);
+                s.rt.cursor_blinking = prepaint.cursor_blinking;
+                changed
             });
-            if blinking_changed {
-                let session = self.session.downgrade();
-                cx.defer(move |cx| {
-                    let _ = session.update(cx, |session, cx| session.sync_cursor_blink(cx));
-                });
-            }
-        }
-        if layout_changed {
-            let session = self.session.downgrade();
+        if blink_changed || layout_changed {
+            let weak = self.session.downgrade();
             cx.defer(move |cx| {
-                let _ = session.update(cx, |session, cx| {
-                    // An old frame must never resize a newly selected layout.
-                    if session
-                        .geometry
-                        .is_none_or(|g| !g.same_grid_layout(&geometry))
-                    {
-                        return;
+                let _ = weak.update(cx, |s, cx| {
+                    if blink_changed {
+                        s.sync_cursor_blink(cx);
                     }
-                    session.engine.set_cell_size(
-                        f32::from(geometry.cell_width).round().max(1.0) as u16,
-                        f32::from(geometry.cell_height).round().max(1.0) as u16,
-                    );
-                    session.resize(geometry.terminal_size(), cx);
+                    if layout_changed && s.rt.geometry.is_some_and(|g| g.same_grid_layout(&geo)) {
+                        s.engine.set_cell_size(
+                            f32::from(geo.cell_width).round().max(1.0) as u16,
+                            f32::from(geo.cell_height).round().max(1.0) as u16,
+                        );
+                        s.resize(geo.terminal_size(), cx);
+                    }
                 });
             });
         }
-        let session = self.session.clone();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble {
-                return;
-            }
-            let view = session.read(cx);
-            if bounds.contains(&event.position) || view.selecting || view.pressed_button.is_some() {
-                session.update(cx, |session, cx| session.on_mouse_move(event, window, cx));
+        let s1 = self.session.clone();
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, w, cx| {
+            let rt = &s1.read(cx).rt;
+            if phase == DispatchPhase::Bubble
+                && (bounds.contains(&ev.position) || rt.selecting || rt.pressed_button.is_some())
+            {
+                s1.update(cx, |s, cx| s.on_mouse_move(ev, w, cx));
             }
         });
-        let session = self.session.clone();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble {
-                return;
-            }
-            let view = session.read(cx);
-            if view.selecting || view.pressed_button.is_some() {
-                session.update(cx, |session, cx| session.on_mouse_up(event, window, cx));
+        let s2 = self.session.clone();
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, w, cx| {
+            let rt = &s2.read(cx).rt;
+            if phase == DispatchPhase::Bubble && (rt.selecting || rt.pressed_button.is_some()) {
+                s2.update(cx, |s, cx| s.on_mouse_up(ev, w, cx));
             }
         });
     }
 }
 
-fn push_cursor_outline(quads: &mut Vec<PaintQuad>, bounds: Bounds<Pixels>, color: Rgba) {
-    let w = bounds.size.width;
-    let h = bounds.size.height;
-    for border in [
-        Bounds::new(bounds.origin, size(w, px(1.0))),
-        Bounds::new(
-            point(bounds.left(), bounds.bottom() - px(1.0)),
-            size(w, px(1.0)),
-        ),
-        Bounds::new(bounds.origin, size(px(1.0), h)),
-        Bounds::new(
-            point(bounds.right() - px(1.0), bounds.top()),
-            size(px(1.0), h),
-        ),
-    ] {
-        quads.push(fill(border, color));
+#[inline]
+fn rect(x: Pixels, y: Pixels, w: Pixels, h: Pixels) -> Bounds<Pixels> {
+    Bounds::new(point(x, y), size(w, h))
+}
+
+#[inline]
+fn visible_count(extent: Pixels, step: Pixels, limit: usize) -> usize {
+    limit.min((f32::from(extent) / f32::from(step)).ceil().max(0.0) as usize)
+}
+
+fn plain_run(len: usize, font: Font, color: Rgba) -> TextRun {
+    TextRun {
+        len,
+        font,
+        color: color.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+fn build_fonts(family: &SharedString) -> [Font; 4] {
+    [
+        (FontWeight::NORMAL, FontStyle::Normal),
+        (FontWeight::BOLD, FontStyle::Normal),
+        (FontWeight::NORMAL, FontStyle::Italic),
+        (FontWeight::BOLD, FontStyle::Italic),
+    ]
+    .map(|(font_weight, font_style)| {
+        TextStyle {
+            font_family: family.clone(),
+            font_weight,
+            font_style,
+            ..TextStyle::default()
+        }
+        .to_run(0)
+        .font
+    })
+}
+
+fn shape_composition(
+    raw: &str,
+    bounds: Bounds<Pixels>,
+    cell: (usize, usize),
+    m: RowMetrics<'_>,
+    window: &mut Window,
+) -> (Point<Pixels>, ShapedLine) {
+    let text = raw.replace(['\n', '\r'], " ");
+    let mut run = plain_run(text.len(), m.0[0].clone(), theme::bone());
+    run.background_color = Some(theme::panel_lift().into());
+    run.underline = Some(UnderlineStyle {
+        thickness: px(1.0),
+        color: Some(theme::focus().into()),
+        ..Default::default()
+    });
+    let shaped = window
+        .text_system()
+        .shape_line(text.into(), m.1, &[run], None);
+    let x = (bounds.left() + m.2 * cell.1).min((bounds.right() - shaped.width).max(bounds.left()));
+    let y = bounds.top() + m.3 * cell.0 + (m.4 - (m.3 + shaped.ascent - shaped.descent) / 2.0);
+    (point(x, y), shaped)
+}
+
+fn build_cursor_quads(
+    info: CursorInfo,
+    b: Bounds<Pixels>,
+    focused: bool,
+    visible: bool,
+    block_in_sel: bool,
+) -> [Option<PaintQuad>; 4] {
+    if info.cell.is_none() || (focused && !visible) {
+        return [None, None, None, None];
+    }
+    let outline = |c: Rgba| {
+        let (w, h, t) = (b.size.width, b.size.height, px(1.0));
+        [
+            Some(fill(rect(b.left(), b.top(), w, t), c)),
+            Some(fill(rect(b.left(), b.bottom() - t, w, t), c)),
+            Some(fill(rect(b.left(), b.top(), t, h), c)),
+            Some(fill(rect(b.right() - t, b.top(), t, h), c)),
+        ]
+    };
+    let bar = |x, y, w, h| {
+        [
+            Some(fill(rect(x, y, w, h), theme::focus())),
+            None,
+            None,
+            None,
+        ]
+    };
+    if !focused {
+        return outline(theme::ash());
+    }
+    match info.shape {
+        TerminalCursorShape::Block if block_in_sel => outline(theme::focus()),
+        TerminalCursorShape::Block => [None, None, None, None],
+        TerminalCursorShape::Beam => bar(b.left(), b.top(), px(2.0), b.size.height),
+        TerminalCursorShape::Underline => {
+            bar(b.left(), b.bottom() - px(2.0), b.size.width, px(2.0))
+        }
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct RunStyleKey {
-    fg: Rgba,
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    strikethrough: bool,
-    link_hover: bool,
-}
+struct RunStyleKey(Rgba, u8, bool);
 
 impl RunStyleKey {
-    fn to_run(self, default_style: &TextStyle, len: usize) -> TextRun {
-        let style = default_style.clone().highlight(HighlightStyle {
-            color: Some(self.fg.into()),
-            font_weight: self.bold.then_some(FontWeight::BOLD),
-            font_style: self.italic.then_some(FontStyle::Italic),
-            underline: (self.underline || self.link_hover).then_some(UnderlineStyle {
+    #[inline]
+    fn to_run(self, fonts: &[Font; 4], len: usize) -> TextRun {
+        let idx = usize::from(self.1 & cell_flags::BOLD != 0)
+            | (usize::from(self.1 & cell_flags::ITALIC != 0) << 1);
+        let mut run = plain_run(len, fonts[idx].clone(), self.0);
+        if (self.1 & cell_flags::UNDERLINE != 0) || self.2 {
+            let color = Some(if self.2 { theme::focus() } else { self.0 }.into());
+            run.underline = Some(UnderlineStyle {
                 thickness: px(1.0),
-                color: Some(if self.link_hover {
-                    theme::focus().into()
-                } else {
-                    self.fg.into()
-                }),
+                color,
                 ..Default::default()
-            }),
-            strikethrough: self.strikethrough.then_some(StrikethroughStyle {
+            });
+        }
+        if self.1 & cell_flags::STRIKETHROUGH != 0 {
+            run.strikethrough = Some(StrikethroughStyle {
                 thickness: px(1.0),
-                color: Some(self.fg.into()),
-            }),
-            ..Default::default()
-        });
-        style.to_run(len)
+                color: Some(self.0.into()),
+            });
+        }
+        run
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn shape_terminal_row(
-    engine: &crate::services::terminal_engine::TerminalEngine,
+    engine: &TerminalEngine,
     row: usize,
     max_cols: usize,
-    block_cursor_col: Option<usize>,
-    hover_cols: Option<&std::ops::Range<usize>>,
-    default_style: &TextStyle,
-    font_size: Pixels,
-    cell_width: Pixels,
-    cell_height: Pixels,
-    baseline: Pixels,
+    selection: SelectionSnapshot,
+    block_col: Option<usize>,
+    hover_cols: Option<&Range<usize>>,
+    m: RowMetrics<'_>,
+    scratch: &mut ShapeScratch,
     window: &mut Window,
-) -> (Arc<[BgSpan]>, Arc<[ShapedSegment]>, bool) {
+) -> (Arc<[BgSpan]>, Arc<[ShapedSegment]>) {
     let default_bg = theme::canvas();
-    let mut backgrounds: Vec<BgSpan> = Vec::new();
-    let mut segments: Vec<ShapedSegment> = Vec::new();
-    let mut block_in_selection = false;
-
-    // Coalesced ASCII monospace run state.
-    let mut ascii_start_col: usize = 0;
-    let mut ascii_text = String::new();
-    let mut ascii_runs: Vec<(RunStyleKey, usize)> = Vec::new();
-    let mut pending_spaces: usize = 0;
-
-    let flush_ascii = |segments: &mut Vec<ShapedSegment>,
-                       ascii_start_col: usize,
-                       ascii_text: &mut String,
-                       ascii_runs: &mut Vec<(RunStyleKey, usize)>,
-                       pending_spaces: &mut usize,
-                       window: &mut Window| {
-        *pending_spaces = 0;
-        if ascii_text.is_empty() {
-            ascii_runs.clear();
-            return;
-        }
-        let runs: Vec<TextRun> = ascii_runs
-            .drain(..)
-            .map(|(key, len)| key.to_run(default_style, len))
-            .collect();
-        let text = std::mem::take(ascii_text);
-        let shaped =
-            window
-                .text_system()
-                .shape_line(text.into(), font_size, &runs, Some(cell_width));
-        segments.push(ShapedSegment {
-            start_col: ascii_start_col,
-            line: shaped,
-            baseline_adjust: px(0.0),
-        });
-    };
+    scratch.bgs.clear();
+    scratch.segs.clear();
+    scratch.mono_text.clear();
+    scratch.mono_runs.clear();
+    scratch.pending_spaces = 0;
 
     engine.for_each_row_cell(
         row,
         max_cols,
-        |col, ch, zw, fg_raw, bg_raw, flags, selected| {
-            let wide = (flags & cell_flags::WIDE) != 0;
-            let wide_spacer = (flags & cell_flags::WIDE_SPACER) != 0;
-            let underline = (flags & cell_flags::UNDERLINE) != 0;
-            let strikethrough = (flags & cell_flags::STRIKETHROUGH) != 0;
-            let bold = (flags & cell_flags::BOLD) != 0;
-            let italic = (flags & cell_flags::ITALIC) != 0;
-            let dim = (flags & cell_flags::DIM) != 0;
-            let inverse = (flags & cell_flags::INVERSE) != 0;
-
-            let link_hover = hover_cols.is_some_and(|cols| cols.contains(&col));
-            let (mut foreground, mut background) =
-                cell_colors(fg_raw, bg_raw, dim, inverse, selected);
-            if link_hover && !selected {
-                foreground = theme::focus();
-            }
-            let at_cursor = block_cursor_col == Some(col)
-                || (wide_spacer && col > 0 && block_cursor_col == Some(col - 1));
-            if at_cursor {
-                if selected {
-                    // Keep block cursor legible inside a selection.
-                    block_in_selection = true;
-                    foreground = theme::focus();
-                    background = theme::canvas();
-                } else {
-                    foreground = theme::canvas();
-                    background = theme::focus();
-                }
-            }
-
-            // Merge consecutive non-default background cells horizontally.
-            if background != default_bg {
-                if let Some(last) = backgrounds.last_mut()
-                    && last.start_col + last.len_cols == col
-                    && last.color == background
-                {
-                    last.len_cols += 1;
-                } else {
-                    backgrounds.push(BgSpan {
-                        start_col: col,
-                        len_cols: 1,
-                        color: background,
-                    });
-                }
-            }
-
-            let plain_space =
-                ch == ' ' && zw.is_empty() && !underline && !strikethrough && !link_hover;
-            if wide_spacer || plain_space {
-                if !ascii_text.is_empty() {
-                    if !wide_spacer && pending_spaces < 8 {
-                        pending_spaces += 1;
-                    } else {
-                        flush_ascii(
-                            &mut segments,
-                            ascii_start_col,
-                            &mut ascii_text,
-                            &mut ascii_runs,
-                            &mut pending_spaces,
-                            window,
-                        );
-                    }
-                }
-                return;
-            }
-
-            let style_key = RunStyleKey {
-                fg: foreground,
-                bold,
-                italic,
-                underline,
-                strikethrough,
-                link_hover,
-            };
-
-            // Fast path: printable ASCII without combining marks coalesces into one row segment.
-            if !wide && zw.is_empty() && ch.is_ascii() && (' '..='~').contains(&ch) {
-                if ascii_text.is_empty() {
-                    ascii_start_col = col;
-                    pending_spaces = 0;
-                } else if pending_spaces > 0 {
-                    // Materialize the short interior space gap inside the same shaped segment.
-                    for _ in 0..pending_spaces {
-                        ascii_text.push(' ');
-                    }
-                    let space_style = RunStyleKey {
-                        fg: foreground,
-                        bold: false,
-                        italic: false,
-                        underline: false,
-                        strikethrough: false,
-                        link_hover: false,
-                    };
-                    if let Some((last_key, last_len)) = ascii_runs.last_mut()
-                        && *last_key == space_style
-                    {
-                        *last_len += pending_spaces;
-                    } else {
-                        ascii_runs.push((space_style, pending_spaces));
-                    }
-                    pending_spaces = 0;
-                }
-                ascii_text.push(ch);
-                if let Some((last_key, last_len)) = ascii_runs.last_mut()
-                    && *last_key == style_key
-                {
-                    *last_len += 1;
-                } else {
-                    ascii_runs.push((style_key, 1));
-                }
-                return;
-            }
-
-            // Complex / non-ASCII / wide / combining cluster: flush ASCII run and shape aligned.
-            flush_ascii(
-                &mut segments,
-                ascii_start_col,
-                &mut ascii_text,
-                &mut ascii_runs,
-                &mut pending_spaces,
-                window,
+        selection,
+        |col, ch, zw, fg_r, bg_r, flags, sel| {
+            let (wide, spacer) = (
+                flags & cell_flags::WIDE != 0,
+                flags & cell_flags::WIDE_SPACER != 0,
             );
-            let mut cluster = String::with_capacity(ch.len_utf8() + zw.len() * 4);
-            cluster.push(ch);
-            cluster.extend(zw);
-            let run = style_key.to_run(default_style, cluster.len());
-            let shaped = window
-                .text_system()
-                .shape_line(cluster.into(), font_size, &[run], None);
-            let line_baseline = (cell_height + shaped.ascent - shaped.descent) / 2.0;
-            segments.push(ShapedSegment {
-                start_col: col,
-                line: shaped,
-                baseline_adjust: baseline - line_baseline,
-            });
+            let hover = hover_cols.is_some_and(|cols| cols.contains(&col));
+            let (mut fg, mut bg) = cell_colors(
+                fg_r,
+                bg_r,
+                flags & cell_flags::DIM != 0,
+                flags & cell_flags::INVERSE != 0,
+                sel,
+            );
+            if hover && !sel {
+                fg = theme::focus();
+            }
+            if block_col == Some(col) || (spacer && col > 0 && block_col == Some(col - 1)) {
+                (fg, bg) = if sel {
+                    (theme::focus(), theme::canvas())
+                } else {
+                    (theme::canvas(), theme::focus())
+                };
+            }
+            if bg != default_bg {
+                if let Some(last) = scratch.bgs.last_mut()
+                    && last.0 + last.1 == col
+                    && last.2 == bg
+                {
+                    last.1 += 1;
+                } else {
+                    scratch.bgs.push(BgSpan(col, 1, bg));
+                }
+            }
+            let plain_space = ch == ' '
+                && zw.is_empty()
+                && (flags & (cell_flags::UNDERLINE | cell_flags::STRIKETHROUGH) == 0)
+                && !hover;
+            if spacer || plain_space {
+                if !scratch.mono_text.is_empty() {
+                    if !spacer && scratch.pending_spaces < 8 {
+                        scratch.pending_spaces += 1;
+                    } else {
+                        scratch.flush_mono(m, window);
+                    }
+                }
+                return;
+            }
+            let style = RunStyleKey(fg, flags & STYLE_MASK, hover);
+            // Fast path: single-width cells without combining marks coalesce into one shaped line.
+            if !wide && zw.is_empty() && !ch.is_control() {
+                scratch.push_cell(col, ch, style);
+                return;
+            }
+            scratch.flush_mono(m, window);
+            scratch.cluster.clear();
+            scratch.cluster.push(ch);
+            scratch.cluster.extend(zw);
+            let run = style.to_run(m.0, scratch.cluster.len());
+            let shaped = window.text_system().shape_line(
+                SharedString::new(scratch.cluster.as_str()),
+                m.1,
+                &[run],
+                None,
+            );
+            let adj = m.4 - (m.3 + shaped.ascent - shaped.descent) / 2.0;
+            scratch.segs.push(ShapedSegment(col, shaped, adj));
         },
     );
 
-    flush_ascii(
-        &mut segments,
-        ascii_start_col,
-        &mut ascii_text,
-        &mut ascii_runs,
-        &mut pending_spaces,
-        window,
-    );
-
+    scratch.flush_mono(m, window);
     (
-        Arc::from(backgrounds),
-        Arc::from(segments),
-        block_in_selection,
+        Arc::from(scratch.bgs.as_slice()),
+        Arc::from_iter(scratch.segs.drain(..)),
     )
 }
 
@@ -792,31 +694,29 @@ fn cell_colors(
     fg: TerminalColor,
     bg: TerminalColor,
     dim: bool,
-    inverse: bool,
-    selected: bool,
+    inv: bool,
+    sel: bool,
 ) -> (Rgba, Rgba) {
-    if selected {
+    if sel {
         return (theme::canvas(), theme::focus());
     }
-    let (foreground, background) = if inverse { (bg, fg) } else { (fg, bg) };
-    let mut foreground = terminal_color(foreground);
+    let (fg, bg) = if inv { (bg, fg) } else { (fg, bg) };
+    let mut fg = terminal_color(fg);
     if dim {
-        foreground.a *= 0.65;
+        fg.a *= 0.65;
     }
-    (foreground, terminal_color(background))
+    (fg, terminal_color(bg))
 }
 
 fn terminal_color(color: TerminalColor) -> Rgba {
-    let (red, green, blue) = match color {
+    let (r, g, b) = match color {
         TerminalColor::DefaultForeground => return theme::bone(),
         TerminalColor::DefaultBackground => return theme::canvas(),
-        TerminalColor::Indexed(index) => {
-            if let Some(color) = theme::terminal_ansi(index) {
-                return color;
-            }
-            xterm_color(index)
-        }
-        TerminalColor::Rgb(red, green, blue) => (red, green, blue),
+        TerminalColor::Indexed(i) => match theme::terminal_ansi(i) {
+            Some(c) => return c,
+            None => xterm_color(i),
+        },
+        TerminalColor::Rgb(r, g, b) => (r, g, b),
     };
-    gpui::rgb((u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue))
+    gpui::rgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
 }

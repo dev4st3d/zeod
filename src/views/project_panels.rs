@@ -1,36 +1,40 @@
 //! Project-owned sidebar state. Directory and Git work runs on background tasks.
 
-use super::terminal::TerminalView;
-use crate::services::file_operations::{self, Operation};
-use crate::views::controls::FocusVisible;
-use gpui::{ClipboardItem, Entity, ExternalPaths, MouseButton, Subscription, Task, WeakEntity};
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::PopupMenu;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::AtomicBool};
-mod file_actions;
-mod git_history;
-mod git_workflow;
-
-use gpui::{
-    Bounds, Context, EventEmitter, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Pixels,
-    Render, ScrollStrategy, SharedString, UniformListScrollHandle, Window, anchored, deferred, div,
-    img, prelude::*, px, rgba, svg, uniform_list,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
-use super::controls::{check_mark, text_tooltip};
+use gpui::{
+    AnyElement, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, Pixels, Point, Render, Rgba, ScrollStrategy, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, WeakEntity,
+    Window, anchored, deferred, div, img, prelude::*, px, rgba, uniform_list,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::PopupMenu;
+
+use super::controls::{
+    self, ButtonVariant, FocusVisible, OnClickIf, check_mark, detail_text, icon_button, icon_svg,
+    lazy_tooltip, step_list, text_tooltip,
+};
+use super::terminal::TerminalView;
+use crate::services::file_operations::{self, Operation};
 use crate::services::project_files::{self, DirectoryEntry, DirectoryListing};
 use crate::services::project_git::{
     self, DiffContent, DiffKind, GitEntry, GitStatus, ReviewFile, workflow,
 };
 use crate::theme::{self, terminal_manager as chrome};
 
-const FILE_ROW_HEIGHT: f32 = chrome::TREE_ROW_HEIGHT;
-const GIT_ROW_HEIGHT: f32 = chrome::TREE_ROW_HEIGHT;
+mod file_actions;
+mod git_history;
+mod git_workflow;
+
 const ROW_RADIUS: f32 = 4.0;
 const PANEL_ICON_SIZE: f32 = 14.0;
-const IGNORED_ICON_OPACITY: f32 = 0.55;
 
 #[derive(Clone)]
 pub(super) enum ProjectPanelEvent {
@@ -60,6 +64,27 @@ struct FileRow {
     entry: DirectoryEntry,
     depth: usize,
     recovery: bool,
+    ignored: bool,
+    stem: SharedString,
+    ext: Option<SharedString>,
+}
+
+impl FileRow {
+    fn new(entry: &DirectoryEntry, depth: usize, recovery: bool, ignored: bool) -> Self {
+        let (stem, ext) = if recovery {
+            (SharedString::default(), None)
+        } else {
+            split_filename(&entry.name)
+        };
+        Self {
+            entry: entry.clone(),
+            depth,
+            recovery,
+            ignored,
+            stem,
+            ext,
+        }
+    }
 }
 
 struct FileBrowseState {
@@ -69,20 +94,30 @@ struct FileBrowseState {
     scroll: UniformListScrollHandle,
 }
 
-pub(super) struct FilesPanel {
-    root: PathBuf,
+#[derive(Default)]
+struct FilterState {
+    query: String,
+    loading: bool,
+    generation: u64,
+    debounce: Option<Task<()>>,
+    cancel: Option<Arc<AtomicBool>>,
+    entries: Vec<DirectoryEntry>,
+    truncated: bool,
+    browse: Option<FileBrowseState>,
+}
+
+#[derive(Default)]
+struct FilesState {
     directories: HashMap<PathBuf, DirectoryState>,
     expanded: HashSet<PathBuf>,
     rows: Vec<FileRow>,
     selected: usize,
     selection_visible: bool,
-    focus: FocusHandle,
-    scroll: UniformListScrollHandle,
     git_markers: HashMap<PathBuf, &'static str>,
     git_ignored: HashSet<PathBuf>,
     marked: HashSet<PathBuf>,
+    marked_drag: Option<Arc<Vec<PathBuf>>>,
     anchor: usize,
-    terminal: WeakEntity<TerminalView>,
     operation: Option<Arc<AtomicBool>>,
     operation_error: Option<String>,
     edit: Option<file_actions::NameEdit>,
@@ -91,18 +126,19 @@ pub(super) struct FilesPanel {
     watching: bool,
     hide_hidden: bool,
     root_collapsed: bool,
-    filter_input: Entity<InputState>,
-    query: String,
-    filter_loading: bool,
-    filter_generation: u64,
-    filter_debounce: Option<Task<()>>,
-    filter_cancel: Option<Arc<AtomicBool>>,
-    filtered_entries: Vec<DirectoryEntry>,
-    filter_truncated: bool,
-    browse_state: Option<FileBrowseState>,
+    filter: FilterState,
     pending_select: Option<PathBuf>,
+    context_menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
+}
+
+pub(super) struct FilesPanel {
+    root: PathBuf,
+    focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    terminal: WeakEntity<TerminalView>,
+    filter_input: Entity<InputState>,
     _filter_subscription: Subscription,
-    context_menu: Option<(Entity<PopupMenu>, gpui::Point<gpui::Pixels>, Subscription)>,
+    s: FilesState,
 }
 
 impl FilesPanel {
@@ -113,115 +149,96 @@ impl FilesPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files…"));
-        let subscription = cx.subscribe(&filter_input, |view, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                view.set_filter(input.read(cx).value().to_string(), cx);
+        let _filter_subscription = cx.subscribe(&filter_input, |v, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                v.set_filter(input.read(cx).value().to_string(), cx);
             }
         });
         Self {
             root,
-            directories: HashMap::new(),
-            expanded: HashSet::new(),
-            rows: Vec::new(),
-            selected: 0,
-            selection_visible: false,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
-            git_markers: HashMap::new(),
-            git_ignored: HashSet::new(),
-            marked: HashSet::new(),
-            anchor: 0,
             terminal,
-            operation: None,
-            operation_error: None,
-            edit: None,
-            watcher: None,
-            watch_task: None,
-            watching: false,
-            hide_hidden: false,
-            root_collapsed: false,
             filter_input,
-            query: String::new(),
-            filter_loading: false,
-            filter_generation: 0,
-            filter_debounce: None,
-            filter_cancel: None,
-            filtered_entries: Vec::new(),
-            filter_truncated: false,
-            browse_state: None,
-            pending_select: None,
-            _filter_subscription: subscription,
-            context_menu: None,
+            _filter_subscription,
+            s: FilesState::default(),
         }
     }
 
     pub(super) fn activate(&mut self, cx: &mut Context<Self>) {
         self.start_watching(cx);
-        if !self.directories.contains_key(&self.root) {
-            self.load(self.root.clone(), cx);
+        if !self.s.directories.contains_key(&self.root) {
+            self.load_dirs(vec![self.root.clone()], cx);
         }
     }
 
     pub(super) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.activate(cx);
-        self.selection_visible = true;
-        if self.marked.is_empty() {
-            self.select(self.selected, false, false, self.selected);
+        self.s.selection_visible = true;
+        if self.s.marked.is_empty() {
+            self.select(self.s.selected, false, false, self.s.selected);
         }
         window.focus(&self.focus);
         cx.notify();
     }
 
+    fn sync_marked_drag(&mut self) {
+        self.s.marked_drag = (!self.s.marked.is_empty()).then(|| Arc::new(self.selected_paths()));
+    }
+
+    fn restore_selected(&self, path: Option<&Path>, fallback: usize) -> usize {
+        path.and_then(|p| self.s.rows.iter().position(|r| r.entry.path == p))
+            .unwrap_or(fallback)
+    }
+
     fn set_filter(&mut self, query: String, cx: &mut Context<Self>) {
         let query = query.trim().to_owned();
-        if self.query == query {
+        if self.s.filter.query == query {
             return;
         }
-        if self.query.is_empty() && !query.is_empty() {
-            self.root_collapsed = false;
-            self.browse_state = Some(FileBrowseState {
-                expanded: self.expanded.clone(),
+        if self.s.filter.query.is_empty() && !query.is_empty() {
+            self.s.root_collapsed = false;
+            self.s.filter.browse = Some(FileBrowseState {
+                expanded: self.s.expanded.clone(),
                 selected: self
+                    .s
                     .rows
-                    .get(self.selected)
-                    .map(|row| row.entry.path.clone()),
-                marked: self.marked.clone(),
+                    .get(self.s.selected)
+                    .map(|r| r.entry.path.clone()),
+                marked: self.s.marked.clone(),
                 scroll: self.scroll.clone(),
             });
             self.scroll = UniformListScrollHandle::new();
         }
-        self.query = query;
-        self.filter_generation += 1;
-        self.filter_debounce = None;
-        if let Some(cancel) = self.filter_cancel.take() {
-            cancel.store(true, std::sync::atomic::Ordering::Release);
-        }
-        if self.query.is_empty() {
-            self.filter_loading = false;
-            self.filter_truncated = false;
-            self.filtered_entries.clear();
-            if let Some(state) = self.browse_state.take() {
-                self.expanded = state.expanded;
-                self.scroll = state.scroll;
+        cancel_flag(&mut self.s.filter.cancel);
+        let rev = self.s.filter.generation + 1;
+        if query.is_empty() {
+            let browse = self.s.filter.browse.take();
+            self.s.filter = FilterState {
+                generation: rev,
+                ..Default::default()
+            };
+            if let Some(st) = browse {
+                self.s.expanded = st.expanded;
+                self.scroll = st.scroll;
                 self.rebuild_rows();
-                self.marked = state.marked;
-                self.selected = state
-                    .selected
-                    .and_then(|path| self.rows.iter().position(|row| row.entry.path == path))
-                    .unwrap_or(0);
+                self.s.marked = st.marked;
+                self.sync_marked_drag();
+                self.s.selected = self.restore_selected(st.selected.as_deref(), 0);
             } else {
                 self.rebuild_rows();
             }
         } else {
-            self.filter_loading = true;
-            let generation = self.filter_generation;
-            self.filter_debounce = Some(cx.spawn(async move |view, cx| {
+            self.s.filter.query = query;
+            self.s.filter.generation = rev;
+            self.s.filter.loading = true;
+            self.s.filter.debounce = Some(cx.spawn(async move |view, cx| {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(120))
                     .await;
-                let _ = view.update(cx, |view, cx| {
-                    if view.filter_generation == generation && !view.query.is_empty() {
-                        view.search_files(cx);
+                let _ = view.update(cx, |v, cx| {
+                    if v.s.filter.generation == rev && !v.s.filter.query.is_empty() {
+                        v.search_files(cx);
                     }
                 });
             }));
@@ -230,602 +247,494 @@ impl FilesPanel {
     }
 
     fn search_files(&mut self, cx: &mut Context<Self>) {
-        self.filter_generation += 1;
-        let generation = self.filter_generation;
-        if let Some(cancel) = self.filter_cancel.take() {
-            cancel.store(true, std::sync::atomic::Ordering::Release);
-        }
+        self.s.filter.generation += 1;
+        let rev = self.s.filter.generation;
+        cancel_flag(&mut self.s.filter.cancel);
         let cancel = Arc::new(AtomicBool::new(false));
-        self.filter_cancel = Some(cancel.clone());
-        self.filter_loading = true;
-        let root = self.root.clone();
-        let query = self.query.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { project_files::filter_files(&root, &query, &cancel) });
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |view, cx| {
-                if generation != view.filter_generation {
+        self.s.filter.cancel = Some(cancel.clone());
+        self.s.filter.loading = true;
+        let (root, query) = (self.root.clone(), self.s.filter.query.clone());
+        spawn_bg(
+            cx,
+            move || project_files::filter_files(&root, &query, &cancel),
+            move |v, res, cx| {
+                if rev != v.s.filter.generation {
                     return;
                 }
-                view.filter_loading = false;
-                match result {
-                    Ok(listing) => {
-                        view.expanded.extend(
-                            listing
-                                .entries
+                v.s.filter.loading = false;
+                match res {
+                    Ok(list) => {
+                        v.s.expanded.extend(
+                            list.entries
                                 .iter()
-                                .filter(|entry| entry.is_dir)
-                                .map(|entry| entry.path.clone()),
+                                .filter(|e| e.is_dir)
+                                .map(|e| e.path.clone()),
                         );
-                        view.filtered_entries = listing.entries;
-                        view.filter_truncated = listing.truncated;
-                        view.rebuild_rows();
+                        v.s.filter.entries = list.entries;
+                        v.s.filter.truncated = list.truncated;
+                        v.rebuild_rows();
                     }
-                    Err(error) => view.operation_error = Some(error.to_string()),
+                    Err(err) => v.s.operation_error = Some(err.to_string()),
                 }
                 cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
-        if !self.query.is_empty() {
-            self.filter_debounce = None;
-            self.search_files(cx);
-            return;
+        if !self.s.filter.query.is_empty() {
+            self.s.filter.debounce = None;
+            return self.search_files(cx);
         }
-        self.load(self.root.clone(), cx);
-        for directory in self.expanded.clone() {
-            self.load(directory, cx);
-        }
+        let mut dirs = Vec::with_capacity(1 + self.s.expanded.len());
+        dirs.push(self.root.clone());
+        dirs.extend(self.s.expanded.iter().cloned());
+        self.load_dirs(dirs, cx);
     }
 
     pub(super) fn clear_git_status(&mut self, cx: &mut Context<Self>) {
-        if self.git_markers.is_empty() && self.git_ignored.is_empty() {
+        if self.s.git_markers.is_empty() && self.s.git_ignored.is_empty() {
             return;
         }
-        self.git_markers.clear();
-        self.git_ignored.clear();
+        self.s.git_markers.clear();
+        self.s.git_ignored.clear();
+        self.s.rows.iter_mut().for_each(|r| r.ignored = false);
         cx.notify();
     }
 
     pub(super) fn set_git_status(&mut self, status: &GitStatus, cx: &mut Context<Self>) {
-        self.git_markers.clear();
+        self.s.git_markers.clear();
         for entry in &status.entries {
-            let marker = git_marker(entry);
-            self.git_markers.insert(entry.path.clone(), marker);
-            let mut parent = entry.path.parent();
-            while let Some(path) = parent {
-                if path == self.root || !path.starts_with(&self.root) {
-                    break;
-                }
-                self.git_markers
-                    .entry(path.to_path_buf())
-                    .and_modify(|existing| {
-                        if marker_priority(marker) > marker_priority(existing) {
-                            *existing = marker;
+            let m = git_marker(entry);
+            self.s.git_markers.insert(entry.path.clone(), m);
+            let anc = entry
+                .path
+                .ancestors()
+                .skip(1)
+                .take_while(|p| *p != self.root && p.starts_with(&self.root));
+            for p in anc {
+                self.s
+                    .git_markers
+                    .entry(p.to_path_buf())
+                    .and_modify(|cur| {
+                        if marker_meta(m).2 > marker_meta(cur).2 {
+                            *cur = m;
                         }
                     })
-                    .or_insert(marker);
-                parent = path.parent();
+                    .or_insert(m);
             }
         }
-        self.git_ignored = status.ignored.iter().cloned().collect();
+        self.s.git_ignored = status.ignored.iter().cloned().collect();
+        for row in &mut self.s.rows {
+            row.ignored = is_git_ignored(&self.root, &self.s.git_ignored, &row.entry.path);
+        }
         cx.notify();
     }
 
-    fn is_git_ignored(&self, path: &Path) -> bool {
-        // Git reports wholly ignored directories once, so descendants inherit it.
-        path.ancestors()
-            .take_while(|path| path.starts_with(&self.root) && *path != self.root)
-            .any(|path| self.git_ignored.contains(path))
-    }
-
-    fn load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let state = self.directories.entry(path.clone()).or_default();
-        state.generation += 1;
-        let generation = state.generation;
-        state.loading = true;
-        state.error = None;
+    /// Reads one or more directories in a single worker batch and applies all results at once.
+    fn load_dirs(&mut self, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let revs: Vec<_> = dirs
+            .iter()
+            .map(|dir| {
+                let st = self.s.directories.entry(dir.clone()).or_default();
+                st.generation += 1;
+                st.loading = true;
+                st.error = None;
+                st.generation
+            })
+            .collect();
         let root = self.root.clone();
-        let directory = path.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { project_files::list_directory(&root, &directory) });
-        cx.spawn(async move |view, cx| {
-            let result = work.await;
-            let _ = view.update(cx, |view, cx| {
-                let Some(state) = view.directories.get_mut(&path) else {
-                    return;
-                };
-                if state.generation != generation {
-                    return;
-                }
-                state.loading = false;
-                match result {
-                    Ok(DirectoryListing { entries, truncated }) => {
-                        state.entries = entries;
-                        state.truncated = truncated;
+        spawn_bg(
+            cx,
+            move || project_files::list_directories_batch(&root, &dirs),
+            move |v, res, cx| {
+                let mut changed = false;
+                for ((path, result), rev) in res.into_iter().zip(revs) {
+                    let Some(st) =
+                        v.s.directories
+                            .get_mut(&path)
+                            .filter(|s| s.generation == rev)
+                    else {
+                        continue;
+                    };
+                    st.loading = false;
+                    match result {
+                        Ok(DirectoryListing { entries, truncated }) => {
+                            st.entries = entries;
+                            st.truncated = truncated;
+                        }
+                        Err(err) => st.error = Some(err.to_string()),
                     }
-                    Err(error) => state.error = Some(error.to_string()),
+                    changed = true;
                 }
-                view.rebuild_rows();
-                cx.notify();
-            });
-        })
-        .detach();
+                if changed {
+                    v.rebuild_rows();
+                    cx.notify();
+                }
+            },
+        );
         cx.notify();
+    }
+
+    fn append_rows(&self, path: &Path, depth: usize, parent_ignored: bool, out: &mut Vec<FileRow>) {
+        let Some(dir) = self.s.directories.get(path) else {
+            return;
+        };
+        for entry in &dir.entries {
+            if self.s.hide_hidden && entry.name.starts_with('.') {
+                continue;
+            }
+            let ignored = parent_ignored || self.s.git_ignored.contains(&entry.path);
+            out.push(FileRow::new(entry, depth, false, ignored));
+            if entry.is_dir && self.s.expanded.contains(&entry.path) {
+                if self
+                    .s
+                    .directories
+                    .get(&entry.path)
+                    .is_some_and(|st| st.error.is_some())
+                {
+                    out.push(FileRow::new(entry, depth + 1, true, false));
+                }
+                if !entry.is_symlink {
+                    self.append_rows(&entry.path, depth + 1, ignored, out);
+                }
+            }
+        }
     }
 
     fn rebuild_rows(&mut self) {
-        if !self.query.is_empty() {
-            let selected = self
-                .rows
-                .get(self.selected)
-                .map(|row| row.entry.path.clone());
-            let filtered_dirs: HashSet<&Path> = self
-                .filtered_entries
+        let sel_path = self
+            .s
+            .rows
+            .get(self.s.selected)
+            .map(|r| r.entry.path.clone());
+        if !self.s.filter.query.is_empty() {
+            let dirs: HashSet<&Path> = self
+                .s
+                .filter
+                .entries
                 .iter()
-                .filter(|entry| entry.is_dir)
-                .map(|entry| entry.path.as_path())
+                .filter(|e| e.is_dir)
+                .map(|e| e.path.as_path())
                 .collect();
-            self.rows = self
-                .filtered_entries
+            self.s.rows = self
+                .s
+                .filter
+                .entries
                 .iter()
-                .filter(|entry| {
-                    !self.hide_hidden
-                        || !entry
-                            .path
-                            .strip_prefix(&self.root)
-                            .unwrap_or(&entry.path)
+                .filter_map(|e| {
+                    let rel = e.path.strip_prefix(&self.root).unwrap_or(&e.path);
+                    let hidden = self.s.hide_hidden
+                        && rel
                             .components()
-                            .any(|p| p.as_os_str().to_string_lossy().starts_with('.'))
-                })
-                .filter(|entry| {
-                    let mut parent = entry.path.parent();
-                    while let Some(path) = parent {
-                        if path == self.root {
-                            break;
-                        }
-                        if !self.expanded.contains(path) && filtered_dirs.contains(path) {
-                            return false;
-                        }
-                        parent = path.parent();
-                    }
-                    true
-                })
-                .map(|entry| FileRow {
-                    entry: entry.clone(),
-                    depth: entry
+                            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
+                    let collapsed = e
                         .path
-                        .strip_prefix(&self.root)
-                        .unwrap_or(&entry.path)
-                        .components()
-                        .count()
-                        .saturating_sub(1),
-                    recovery: false,
+                        .ancestors()
+                        .skip(1)
+                        .take_while(|p| *p != self.root)
+                        .any(|p| !self.s.expanded.contains(p) && dirs.contains(p));
+                    (!hidden && !collapsed).then(|| {
+                        let depth = rel.components().count().saturating_sub(1);
+                        let ign = is_git_ignored(&self.root, &self.s.git_ignored, &e.path);
+                        FileRow::new(e, depth, false, ign)
+                    })
                 })
                 .collect();
-            self.selected = selected
-                .and_then(|path| self.rows.iter().position(|row| row.entry.path == path))
-                .unwrap_or(0);
+            self.s.selected = self.restore_selected(sel_path.as_deref(), 0);
             return;
         }
-        fn append(
-            path: &PathBuf,
-            depth: usize,
-            directories: &HashMap<PathBuf, DirectoryState>,
-            expanded: &HashSet<PathBuf>,
-            rows: &mut Vec<FileRow>,
-        ) {
-            let Some(directory) = directories.get(path) else {
-                return;
-            };
-            for entry in &directory.entries {
-                rows.push(FileRow {
-                    entry: entry.clone(),
-                    depth,
-                    recovery: false,
-                });
-                if entry.is_dir
-                    && expanded.contains(&entry.path)
-                    && directories
-                        .get(&entry.path)
-                        .is_some_and(|state| state.error.is_some())
-                {
-                    rows.push(FileRow {
-                        entry: entry.clone(),
-                        depth: depth + 1,
-                        recovery: true,
-                    });
-                }
-                if entry.is_dir && !entry.is_symlink && expanded.contains(&entry.path) {
-                    append(&entry.path, depth + 1, directories, expanded, rows);
-                }
-            }
-        }
-        let selected_path = self
-            .rows
-            .get(self.selected)
-            .map(|row| row.entry.path.clone());
-        self.rows.clear();
-        append(
-            &self.root,
-            0,
-            &self.directories,
-            &self.expanded,
-            &mut self.rows,
-        );
-        if self.hide_hidden {
-            self.rows.retain(|row| {
-                !row.entry
-                    .path
-                    .strip_prefix(&self.root)
-                    .unwrap_or(&row.entry.path)
-                    .components()
-                    .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
-            });
-        }
-        let visible_paths: HashSet<&Path> = self
-            .rows
-            .iter()
-            .map(|row| row.entry.path.as_path())
-            .collect();
-        self.marked
-            .retain(|path| visible_paths.contains(path.as_path()));
-        if let Some(target) = self.pending_select.as_ref()
-            && let Some(index) = self.rows.iter().position(|row| &row.entry.path == target)
+        let mut rows = std::mem::take(&mut self.s.rows);
+        rows.clear();
+        self.append_rows(&self.root, 0, false, &mut rows);
+        self.s.rows = rows;
+        let visible: HashSet<&Path> = self.s.rows.iter().map(|r| r.entry.path.as_path()).collect();
+        self.s.marked.retain(|p| visible.contains(p.as_path()));
+        if let Some(target) = self.s.pending_select.as_ref()
+            && let Some(idx) = self.s.rows.iter().position(|r| &r.entry.path == target)
         {
-            self.pending_select = None;
-            self.select(index, false, false, index);
-            self.selection_visible = true;
-            self.scroll.scroll_to_item(index, ScrollStrategy::Center);
-            return;
+            self.s.pending_select = None;
+            self.select(idx, false, false, idx);
+            self.s.selection_visible = true;
+            return self.scroll.scroll_to_item(idx, ScrollStrategy::Center);
         }
-        self.selected = selected_path
-            .and_then(|path| self.rows.iter().position(|row| row.entry.path == path))
-            .unwrap_or(self.selected.min(self.rows.len().saturating_sub(1)));
-        if self.selection_visible && self.marked.is_empty() {
-            self.select(self.selected, false, false, self.selected);
+        let fallback = self.s.selected.min(self.s.rows.len().saturating_sub(1));
+        self.s.selected = self.restore_selected(sel_path.as_deref(), fallback);
+        if self.s.selection_visible && self.s.marked.is_empty() {
+            self.select(self.s.selected, false, false, self.s.selected);
+        } else {
+            self.sync_marked_drag();
         }
     }
 
     fn open_row(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(row) = self.rows.get(index).cloned() else {
+        let Some(row) = self.s.rows.get(index).cloned() else {
             return;
         };
-        self.selected = index;
+        self.s.selected = index;
         if row.recovery {
-            self.load(row.entry.path, cx);
-            return;
-        }
-        if row.entry.is_dir {
-            if row.entry.is_symlink {
-                return;
-            }
-            if !self.expanded.remove(&row.entry.path) {
-                self.expanded.insert(row.entry.path.clone());
-                if !self.directories.contains_key(&row.entry.path) {
-                    self.load(row.entry.path, cx);
+            self.load_dirs(vec![row.entry.path], cx);
+        } else if !row.entry.is_dir {
+            cx.emit(ProjectPanelEvent::OpenFile(row.entry.path));
+        } else if !row.entry.is_symlink {
+            if !self.s.expanded.remove(&row.entry.path) {
+                self.s.expanded.insert(row.entry.path.clone());
+                if !self.s.directories.contains_key(&row.entry.path) {
+                    self.load_dirs(vec![row.entry.path], cx);
                 }
             }
             self.rebuild_rows();
-        } else {
-            cx.emit(ProjectPanelEvent::OpenFile(row.entry.path));
         }
-        cx.notify();
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus.is_focused(window) {
             return;
         }
-        if self.root_collapsed {
-            match event.keystroke.key.as_str() {
-                "right" | "enter" | "space" | "down" => {
-                    self.root_collapsed = false;
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
+        let key = event.keystroke.key.as_str();
+        if self.s.root_collapsed {
+            match key {
+                "right" | "enter" | "space" | "down" => self.s.root_collapsed = false,
                 "f5" => {
                     self.refresh(cx);
-                    cx.stop_propagation();
-                    return;
+                    return cx.stop_propagation();
                 }
                 "escape" => {
-                    self.edit = None;
-                    self.operation_error = None;
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
+                    self.s.edit = None;
+                    self.s.operation_error = None;
                 }
                 _ => return,
             }
+            cx.stop_propagation();
+            return cx.notify();
         }
         if self.file_shortcut(event, window, cx) {
             return;
         }
-        let previous = self.selected;
-        match event.keystroke.key.as_str() {
-            "f5" => self.refresh(cx),
-            "up" => self.selected = self.selected.saturating_sub(1),
-            "down" => self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1)),
-            "home" => self.selected = 0,
-            "end" => self.selected = self.rows.len().saturating_sub(1),
-            "enter" | "space" => self.open_row(self.selected, cx),
-            "right" => {
-                if let Some(row) = self.rows.get(self.selected) {
-                    if row.entry.is_dir && !self.expanded.contains(&row.entry.path) {
-                        self.open_row(self.selected, cx);
-                    } else if row.entry.is_dir {
-                        self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1));
-                    }
+        let prev = self.s.selected;
+        if let Some(next) = step_list(Some(self.s.selected), self.s.rows.len(), key) {
+            self.s.selected = next;
+        } else {
+            match (key, self.s.rows.get(self.s.selected)) {
+                ("f5", _) => self.refresh(cx),
+                ("enter" | "space", _) => self.open_row(self.s.selected, cx),
+                ("right", Some(r))
+                    if r.entry.is_dir && !self.s.expanded.contains(&r.entry.path) =>
+                {
+                    self.open_row(self.s.selected, cx);
                 }
-            }
-            "left" => {
-                if let Some(row) = self.rows.get(self.selected) {
-                    if self.expanded.contains(&row.entry.path) {
-                        self.open_row(self.selected, cx);
-                    } else if let Some(parent) = row.entry.path.parent()
-                        && let Some(index) =
-                            self.rows.iter().position(|row| row.entry.path == parent)
+                ("right", Some(r)) if r.entry.is_dir => {
+                    self.s.selected =
+                        (self.s.selected + 1).min(self.s.rows.len().saturating_sub(1));
+                }
+                ("left", Some(r)) if self.s.expanded.contains(&r.entry.path) => {
+                    self.open_row(self.s.selected, cx);
+                }
+                ("left", Some(r)) => {
+                    if let Some(p) = r.entry.path.parent()
+                        && let Some(i) = self.s.rows.iter().position(|row| row.entry.path == p)
                     {
-                        self.selected = index;
+                        self.s.selected = i;
                     }
                 }
+                ("left" | "right", _) => {}
+                _ => return,
             }
-            _ => return,
         }
         self.select(
-            self.selected,
+            self.s.selected,
             false,
             event.keystroke.modifiers.shift,
-            previous,
+            prev,
         );
-        self.selection_visible = true;
+        self.s.selection_visible = true;
         self.scroll
-            .scroll_to_item(self.selected, ScrollStrategy::Center);
+            .scroll_to_item(self.s.selected, ScrollStrategy::Center);
         cx.stop_propagation();
         cx.notify();
     }
 
-    fn row(
+    fn with_file_drop(
         &self,
-        index: usize,
-        focused: bool,
-        marked_drag: Option<&Arc<Vec<PathBuf>>>,
+        el: Stateful<Div>,
+        dest: PathBuf,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let row = &self.rows[index];
+    ) -> Stateful<Div> {
+        let (hover, ext) = (dest.clone(), dest.clone());
+        el.drag_over::<file_actions::FileDrag>(move |s, d, w, _| {
+            if file_actions::accepts_drop(&d.paths, &hover, !w.modifiers().control) {
+                s.bg(theme::selection())
+            } else {
+                s
+            }
+        })
+        .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::selection()))
+        .on_drop(cx.listener(move |v, d: &file_actions::FileDrag, w, cx| {
+            cx.stop_propagation();
+            let cut = !w.modifiers().control;
+            if file_actions::accepts_drop(&d.paths, &dest, cut) {
+                let op = Operation::Transfer {
+                    paths: (*d.paths).clone(),
+                    destination: dest.clone(),
+                    cut,
+                };
+                v.perform(op, w, cx);
+            }
+        }))
+        .on_drop(cx.listener(move |v, d: &ExternalPaths, w, cx| {
+            let op = Operation::Transfer {
+                paths: d.paths().to_vec(),
+                destination: ext.clone(),
+                cut: false,
+            };
+            v.perform(op, w, cx);
+            cx.stop_propagation();
+        }))
+    }
+
+    fn row(&self, index: usize, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+        let row = &self.s.rows[index];
         if row.recovery {
             let path = row.entry.path.clone();
             return div()
-                .h(px(FILE_ROW_HEIGHT))
-                .pl(px(24.0 + row.depth as f32 * chrome::TREE_INDENT))
-                .pr(px(8.0))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
+                .row(8.0)
+                .h(px(chrome::TREE_ROW_HEIGHT))
+                .px_lr(24.0 + row.depth as f32 * chrome::TREE_INDENT, 8.0)
                 .child(
-                    div()
-                        .flex_1()
+                    detail_text("Folder unavailable")
+                        .flex_min()
                         .truncate()
-                        .text_size(px(11.0))
-                        .text_color(theme::error())
-                        .child("Folder unavailable"),
+                        .text_color(theme::error()),
                 )
-                .child(file_actions::control(
-                    "Retry",
-                    cx.listener(move |view, _, _, cx| view.load(path.clone(), cx)),
+                .child(quiet_btn(("retry-dir", index), "Retry", true).on_act(
+                    true,
+                    cx,
+                    move |v, _, cx| v.load_dirs(vec![path.clone()], cx),
                 ))
                 .into_any_element();
         }
-        let path = row.entry.path.to_string_lossy().into_owned();
-        let git_marker = self.git_markers.get(&row.entry.path).copied();
-        let ignored = git_marker.is_none() && self.is_git_ignored(&row.entry.path);
-        let tooltip = match git_marker {
-            Some(marker) => format!("{path} · {}", git_status_label(marker)),
-            None if ignored => format!("{path} · ignored"),
-            None => path,
-        };
+        let marker = self.s.git_markers.get(&row.entry.path).copied();
+        let ignored = marker.is_none() && row.ignored;
+        let tip_path = row.entry.path.clone();
         let loading = self
+            .s
             .directories
             .get(&row.entry.path)
-            .is_some_and(|state| state.loading);
-        let expanded = self.expanded.contains(&row.entry.path);
-        let selected = self.marked.contains(&row.entry.path)
-            || ((self.selection_visible || focused) && index == self.selected);
-        let text_color = match git_marker {
-            Some(marker) => marker_color(marker),
+            .is_some_and(|st| st.loading);
+        let expanded = self.s.expanded.contains(&row.entry.path);
+        let is_marked = self.s.marked.contains(&row.entry.path);
+        let selected =
+            is_marked || ((self.s.selection_visible || focused) && index == self.s.selected);
+        let color = match marker {
+            Some(m) => marker_meta(m).0,
             None if ignored && selected => theme::ash(),
             None if ignored => theme::git_ignored(),
             None => theme::bone(),
         };
         let drag = file_actions::FileDrag {
-            paths: if self.marked.contains(&row.entry.path) {
-                marked_drag
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(vec![row.entry.path.clone()]))
-            } else {
-                Arc::new(vec![row.entry.path.clone()])
-            },
+            paths: is_marked
+                .then(|| self.s.marked_drag.clone())
+                .flatten()
+                .unwrap_or_else(|| Arc::new(vec![row.entry.path.clone()])),
         };
-        let destination = if row.entry.is_dir {
-            row.entry.path.clone()
-        } else {
-            row.entry.path.parent().unwrap_or(&self.root).to_path_buf()
-        };
-        let external_destination = destination.clone();
-        let hover_destination = destination.clone();
-        div()
-            .h(px(FILE_ROW_HEIGHT))
-            .w_full()
-            .px(px(chrome::COMPACT_GAP))
+        let pl = chrome::SMALL_GAP + row.depth as f32 * chrome::TREE_INDENT;
+        let inner = list_row_surface(
+            ("file-row", index),
+            selected,
+            focused,
+            pl,
+            12.0,
+            chrome::SMALL_GAP,
+        )
+        .debug_selector(move || format!("explorer-row-{index}"))
+        .text_color(color)
+        .tooltip(lazy_tooltip(move || {
+            let p = tip_path.to_string_lossy();
+            match marker {
+                Some(m) => format!("{p} · {}", marker_meta(m).1).into(),
+                None if ignored => format!("{p} · ignored").into(),
+                None => p.into_owned().into(),
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |v, e: &MouseDownEvent, w, cx| {
+                v.open_context_menu(index, e.position, w, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |v, e: &MouseDownEvent, w, cx| {
+                w.focus(&v.focus);
+                let m = e.modifiers;
+                let unmarked =
+                    v.s.rows
+                        .get(index)
+                        .is_none_or(|r| !v.s.marked.contains(&r.entry.path));
+                if m.control || m.shift || unmarked {
+                    v.select(index, m.control, m.shift, v.s.selected);
+                }
+                v.s.selection_visible = true;
+                cx.notify();
+            }),
+        )
+        .on_click(cx.listener(move |v, e: &ClickEvent, _, cx| {
+            if !e.modifiers().control && !e.modifiers().shift {
+                v.select(index, false, false, index);
+                if v.s.rows.get(index).is_some_and(|r| r.entry.is_dir) || e.click_count() == 2 {
+                    v.open_row(index, cx);
+                }
+            }
+            cx.notify();
+        }))
+        .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()));
+        let inner = self
+            .with_file_drop(inner, entry_dir(&row.entry, &self.root), cx)
             .child(
                 div()
-                    .id(("file-row", index))
-                    .debug_selector(move || format!("explorer-row-{index}"))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                            view.open_context_menu(index, event.position, window, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .size_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .pl(px(
-                        chrome::SMALL_GAP + row.depth as f32 * chrome::TREE_INDENT
-                    ))
-                    .pr(px(12.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(chrome::SMALL_GAP))
-                    .font_family(chrome::CHROME_FONT)
-                    .font_weight(FontWeight::NORMAL)
-                    .text_size(px(chrome::CHROME_TEXT_SIZE))
-                    .line_height(px(chrome::CONTROL_LINE_HEIGHT))
-                    .text_color(text_color)
-                    .rounded(px(ROW_RADIUS))
-                    .border_1()
-                    .border_color(if focused && selected {
-                        theme::focus()
-                    } else {
-                        rgba(0)
-                    })
-                    .cursor_pointer()
-                    .bg(if selected && !focused {
-                        theme::panel_hover()
-                    } else if selected {
-                        theme::selection()
-                    } else {
-                        theme::floor()
-                    })
-                    .hover(move |style| {
-                        style.bg(if selected {
-                            theme::selection()
-                        } else {
-                            theme::panel_hover()
-                        })
-                    })
-                    .tooltip(text_tooltip(tooltip))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                            window.focus(&view.focus);
-                            if event.modifiers.control
-                                || event.modifiers.shift
-                                || view
-                                    .rows
-                                    .get(index)
-                                    .is_none_or(|row| !view.marked.contains(&row.entry.path))
-                            {
-                                view.select(
-                                    index,
-                                    event.modifiers.control,
-                                    event.modifiers.shift,
-                                    view.selected,
-                                );
-                            }
-                            view.selection_visible = true;
-                            cx.notify();
-                        }),
-                    )
-                    .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
-                        if !event.modifiers().control && !event.modifiers().shift {
-                            view.select(index, false, false, index);
-                            let directory =
-                                view.rows.get(index).is_some_and(|row| row.entry.is_dir);
-                            if directory || event.click_count() == 2 {
-                                view.open_row(index, cx);
-                            }
-                        }
-                        cx.notify();
-                    }))
-                    .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                    .drag_over::<file_actions::FileDrag>(move |style, drag, window, _| {
-                        if file_actions::accepts_drop(
-                            &drag.paths,
-                            &hover_destination,
-                            !window.modifiers().control,
-                        ) {
-                            style.bg(theme::selection())
-                        } else {
-                            style
-                        }
-                    })
-                    .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::selection()))
-                    .on_drop(
-                        cx.listener(move |view, drag: &file_actions::FileDrag, window, cx| {
-                            cx.stop_propagation();
-                            let cut = !window.modifiers().control;
-                            if !file_actions::accepts_drop(&drag.paths, &destination, cut) {
-                                return;
-                            }
-                            view.perform(
-                                Operation::Transfer {
-                                    paths: (*drag.paths).clone(),
-                                    destination: destination.clone(),
-                                    cut,
-                                },
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .on_drop(cx.listener(move |view, drag: &ExternalPaths, window, cx| {
-                        view.perform(
-                            Operation::Transfer {
-                                paths: drag.paths().to_vec(),
-                                destination: external_destination.clone(),
-                                cut: false,
-                            },
-                            window,
-                            cx,
-                        );
-                        cx.stop_propagation();
-                    }))
-                    .child(
-                        div()
-                            .w(px(12.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .when(row.entry.is_dir, |icon| {
-                                icon.child(panel_icon(if expanded {
-                                    "icons/chevron-down.svg"
-                                } else {
-                                    "icons/chevron-right.svg"
-                                }))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .when(ignored, |icon| icon.opacity(IGNORED_ICON_OPACITY))
-                            .child(project_icon(&row.entry.path, row.entry.is_dir, expanded)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .child(filename(&row.entry.path)),
-                    )
-                    .when(row.entry.is_symlink, |item| {
-                        item.child(row_metadata("link", selected))
-                    })
-                    .when(loading, |item| {
-                        item.child(row_metadata("Refreshing…", selected))
-                    }),
+                    .row(0.0)
+                    .w(px(12.0))
+                    .flex_shrink_0()
+                    .children(row.entry.is_dir.then(|| panel_icon(chevron_icon(expanded)))),
             )
-            .into_any_element()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .when(ignored, |el| el.opacity(0.55))
+                    .child(project_icon(&row.entry.path, row.entry.is_dir, expanded)),
+            )
+            .child(
+                div()
+                    .flex_min()
+                    .truncate()
+                    .child(render_filename(row.stem.clone(), row.ext.clone())),
+            )
+            .children(row.entry.is_symlink.then(|| row_metadata("link", selected)))
+            .children(loading.then(|| row_metadata("Refreshing…", selected)));
+        row_wrap(chrome::TREE_ROW_HEIGHT, chrome::COMPACT_GAP, inner).into_any_element()
+    }
+
+    fn on_filter_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                if !self.s.filter.query.is_empty() {
+                    self.filter_input
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                }
+                window.focus(&self.focus);
+                cx.stop_propagation();
+            }
+            "down" if !self.s.rows.is_empty() => {
+                self.s.selection_visible = true;
+                self.select(0, false, false, 0);
+                window.focus(&self.focus);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -833,166 +742,106 @@ impl EventEmitter<ProjectPanelEvent> for FilesPanel {}
 
 impl Render for FilesPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = self.directories.get(&self.root);
-        let loading = status.is_none_or(|state| state.loading);
-        let error = status.and_then(|state| state.error.clone());
-        let truncated = self.directories.values().any(|state| state.truncated);
-        let root_for_drop = self.root.clone();
-        div()
-            .id("files-panel")
-            .track_focus(&self.focus)
+        let status = self.s.directories.get(&self.root);
+        let loading = status.is_none_or(|st| st.loading);
+        let error = status.and_then(|st| st.error.clone());
+        let root_name = self
+            .root
+            .file_name()
+            .unwrap_or(self.root.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let root_header = div()
+            .id("project-root")
+            .group("project-root")
+            .row(chrome::SMALL_GAP)
             .tab_index(0)
-            .tab_group()
-            .size_full()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .font_family(chrome::CHROME_FONT)
-            .font_weight(FontWeight::NORMAL)
-            .text_size(px(chrome::CHROME_TEXT_SIZE))
-            .line_height(px(chrome::CHROME_LINE_HEIGHT))
-            .text_color(theme::bone())
+            .mx(px(chrome::COMPACT_GAP))
+            .px_lr(chrome::COMPACT_GAP, 4.0)
+            .h(px(34.0))
+            .flex_shrink_0()
+            .box_border(ROW_RADIUS, rgba(0), rgba(0))
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .hover(|s| s.bg(theme::panel_hover()))
+            .focus_visible(|s| s.border_color(theme::focus()))
+            .on_act(true, cx, |v, w, cx| {
+                v.s.root_collapsed = !v.s.root_collapsed;
+                w.focus(&v.focus);
+                cx.notify();
+            });
+        let root_header = self
+            .with_file_drop(root_header, self.root.clone(), cx)
+            .child(
+                icon_svg(
+                    chevron_icon(!self.s.root_collapsed),
+                    PANEL_ICON_SIZE,
+                    theme::ash(),
+                )
+                .group_hover("project-root", |s| s.text_color(theme::bone())),
+            )
+            .child(div().flex_min().truncate().child(root_name))
+            .children(loading.then(|| row_metadata("Refreshing…", false)))
+            .child(self.toolbar(cx));
+        let has_query = !self.s.filter.query.is_empty();
+        let empty_msg = (self.s.rows.is_empty() && error.is_none()).then(|| {
+            if self.s.filter.loading {
+                "Filtering files…".into()
+            } else if loading {
+                "Loading files…".into()
+            } else if has_query {
+                format!(
+                    "No files match “{}”. Try another name or clear the filter.",
+                    self.s.filter.query
+                )
+                .into()
+            } else {
+                SharedString::new_static("This folder is empty.")
+            }
+        });
+        let notices = [
+            empty_msg,
+            (!self.s.rows.is_empty() && self.s.filter.loading).then_some("Filtering files…".into()),
+            (self.s.filter.truncated && has_query).then_some(
+                "Search limit reached or a folder was unavailable. Refine the filter to narrow the results."
+                    .into(),
+            ),
+        ];
+        let op_error = self
+            .s
+            .operation_error
+            .clone()
+            .filter(|_| self.s.edit.is_none());
+        let truncated = self.s.directories.values().any(|st| st.truncated);
+
+        panel_shell("files-panel", &self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .child(
                 div()
-                    .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                        match event.keystroke.key.as_str() {
-                            "escape" => {
-                                if !view.query.is_empty() {
-                                    view.filter_input.update(cx, |input, cx| {
-                                        input.set_value("", window, cx);
-                                    });
-                                }
-                                window.focus(&view.focus);
-                                cx.stop_propagation();
-                            }
-                            "down" if !view.rows.is_empty() => {
-                                view.selection_visible = true;
-                                view.select(0, false, false, 0);
-                                window.focus(&view.focus);
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                            _ => {}
-                        }
-                    }))
+                    .on_key_down(cx.listener(Self::on_filter_key))
                     .child(filter_field(&self.filter_input, 12.0, 8.0)),
             )
-            .when_some(self.edit.as_ref(), |panel, edit| {
-                panel.child(edit.render(
+            .children(self.s.edit.as_ref().map(|e| {
+                e.render(
                     &self.root,
-                    self.operation.is_some(),
-                    self.operation_error.as_deref(),
+                    self.s.operation.is_some(),
+                    self.s.operation_error.as_deref(),
                     cx,
-                ))
-            })
-            .child(
-                div()
-                    .id("project-root")
-                    .group("project-root")
-                    .tab_index(0)
-                    .mx(px(chrome::COMPACT_GAP))
-                    .pl(px(chrome::COMPACT_GAP))
-                    .pr(px(4.0))
-                    .rounded(px(ROW_RADIUS))
-                    .border_1()
-                    .border_color(rgba(0))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme::panel_hover()))
-                    .focus_visible(|style| style.border_color(theme::focus()))
-                    .drag_over::<file_actions::FileDrag>(move |style, drag, window, _| {
-                        if file_actions::accepts_drop(
-                            &drag.paths,
-                            &root_for_drop,
-                            !window.modifiers().control,
-                        ) {
-                            style.bg(theme::selection())
-                        } else {
-                            style
-                        }
-                    })
-                    .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::selection()))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.root_collapsed = !view.root_collapsed;
-                        window.focus(&view.focus);
-                        cx.notify();
-                    }))
-                    .on_drop(
-                        cx.listener(|view, drag: &file_actions::FileDrag, window, cx| {
-                            cx.stop_propagation();
-                            let cut = !window.modifiers().control;
-                            if !file_actions::accepts_drop(&drag.paths, &view.root, cut) {
-                                return;
-                            }
-                            view.perform(
-                                Operation::Transfer {
-                                    paths: (*drag.paths).clone(),
-                                    destination: view.root.clone(),
-                                    cut,
-                                },
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .on_drop(cx.listener(|view, drag: &ExternalPaths, window, cx| {
-                        view.perform(
-                            Operation::Transfer {
-                                paths: drag.paths().to_vec(),
-                                destination: view.root.clone(),
-                                cut: false,
-                            },
-                            window,
-                            cx,
-                        );
-                        cx.stop_propagation();
-                    }))
-                    .h(px(34.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(chrome::SMALL_GAP))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::bone())
-                    .child(
-                        svg()
-                            .path(if self.root_collapsed {
-                                "icons/chevron-right.svg"
-                            } else {
-                                "icons/chevron-down.svg"
-                            })
-                            .size(px(PANEL_ICON_SIZE))
-                            .flex_shrink_0()
-                            .text_color(theme::ash())
-                            .group_hover("project-root", |style| style.text_color(theme::bone())),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().truncate().child(
-                            self.root
-                                .file_name()
-                                .unwrap_or(self.root.as_os_str())
-                                .to_string_lossy()
-                                .into_owned(),
-                        ),
-                    )
-                    .when(loading, |root| root.child(row_metadata("Refreshing…", false)))
-                    .child(self.toolbar(cx)),
-            )
+                )
+            }))
+            .child(root_header)
             .child(
                 uniform_list(
                     "file-tree",
-                    if self.root_collapsed { 0 } else { self.rows.len() },
-                    cx.processor(|view, range: std::ops::Range<usize>, window, cx| {
-                        let focused = view.focus.is_focused(window);
-                        let marked_drag =
-                            (!view.marked.is_empty()).then(|| Arc::new(view.selected_paths()));
-                        range
-                            .map(|index| {
-                                view.row(index, focused, marked_drag.as_ref(), cx)
-                                    .into_any_element()
-                            })
-                            .collect::<Vec<_>>()
+                    if self.s.root_collapsed {
+                        0
+                    } else {
+                        self.s.rows.len()
+                    },
+                    cx.processor(|v, range: std::ops::Range<usize>, w, cx| {
+                        let focused = v.focus.is_focused(w);
+                        range.map(|i| v.row(i, focused, cx)).collect::<Vec<_>>()
                     }),
                 )
                 .pt(px(4.0))
@@ -1000,105 +849,97 @@ impl Render for FilesPanel {
                 .flex_1()
                 .min_h_0(),
             )
-            .when(self.rows.is_empty() && error.is_none(), |panel| {
-                panel.child(message(if self.filter_loading {
-                    "Filtering files…".to_owned()
-                } else if loading {
-                    "Loading files…".to_owned()
-                } else if !self.query.is_empty() {
-                    format!(
-                        "No files match “{}”. Try another name or clear the filter.",
-                        self.query
+            .children(notices.into_iter().flatten().map(message))
+            .children(
+                (has_query && self.s.rows.is_empty() && !self.s.filter.loading).then(|| {
+                    quiet_btn("clear-file-filter", "Clear filter", true).on_act(
+                        true,
+                        cx,
+                        |v, w, cx| {
+                            v.filter_input.update(cx, |i, cx| i.set_value("", w, cx));
+                        },
                     )
-                } else {
-                    "This folder is empty.".to_owned()
-                }))
-            })
-            .when(!self.rows.is_empty() && self.filter_loading, |panel| {
-                panel.child(message("Filtering files…"))
-            })
-            .when(self.filter_truncated && !self.query.is_empty(), |panel| {
-                panel.child(message(
-                    "Search limit reached or a folder was unavailable. Refine the filter to narrow the results.",
-                ))
-            })
-            .when(
-                !self.query.is_empty() && self.rows.is_empty() && !self.filter_loading,
-                |panel| {
-                    panel.child(file_actions::control(
-                        "Clear filter",
-                        cx.listener(|view, _, window, cx| {
-                            view.filter_input
-                                .update(cx, |input, cx| input.set_value("", window, cx));
-                        }),
-                    ))
-                },
+                }),
             )
-            .when_some(error, |panel, error| {
-                panel.child(error_banner(
-                    error,
-                    file_actions::control("Retry", cx.listener(|view, _, _, cx| view.load(view.root.clone(), cx))),
-                ))
-            })
-            .when_some(self.operation_error.clone().filter(|_| self.edit.is_none()), |panel, error| {
-                panel.child(error_banner(
-                    error,
-                    file_actions::control("Dismiss", cx.listener(|view, _, window, cx| {
-                        view.operation_error = None;
-                        window.focus(&view.focus);
+            .children(error.map(|err| {
+                let btn =
+                    quiet_btn("retry-file-root", "Retry", true)
+                        .on_act(true, cx, |v, _, cx| v.load_dirs(vec![v.root.clone()], cx));
+                error_banner(err, btn)
+            }))
+            .children(op_error.map(|err| {
+                let btn = quiet_btn("dismiss-file-error", "Dismiss", true).on_act(
+                    true,
+                    cx,
+                    |v, w, cx| {
+                        v.s.operation_error = None;
+                        w.focus(&v.focus);
                         cx.notify();
-                    })),
-                ))
-            })
-            .when(truncated, |panel| {
-                panel.child(message("Large folder: showing the first 2,000 entries."))
-            })
-            .when_some(self.context_menu.as_ref(), |panel, (menu, position, _)| {
-                panel.child(
-                    gpui::deferred(
-                        gpui::anchored()
-                            .position(*position)
-                            .snap_to_window_with_margin(px(8.0))
-                            .child(
-                                div()
-                                    .id("explorer-context-menu")
-                                    .debug_selector(|| "explorer-context-menu".into())
-                                    .child(menu.clone()),
-                            ),
-                    )
-                    .with_priority(1),
+                    },
+                );
+                error_banner(err, btn)
+            }))
+            .children(truncated.then(|| message("Large folder: showing the first 2,000 entries.")))
+            .children(self.s.context_menu.as_ref().map(|(menu, pos, _)| {
+                let el = div()
+                    .id("explorer-context-menu")
+                    .debug_selector(|| "explorer-context-menu".into())
+                    .child(menu.clone());
+                deferred(
+                    anchored()
+                        .position(*pos)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(el),
                 )
-            })
+                .with_priority(1)
+            }))
     }
 }
 
-pub(super) struct GitPanel {
-    root: PathBuf,
-    commit_input: Entity<InputState>,
-    _commit_subscription: Subscription,
+#[derive(Default)]
+struct BranchPickerState {
+    open: bool,
+    selected: usize,
+    scroll: gpui::ScrollHandle,
+    bounds: Option<Bounds<Pixels>>,
+    creating: bool,
+    error: Option<String>,
+}
+
+impl BranchPickerState {
+    fn close(&mut self) {
+        self.open = false;
+        self.creating = false;
+        self.error = None;
+    }
+}
+
+#[derive(Default)]
+struct StatusCache {
+    staged_indices: Vec<usize>,
+    working_indices: Vec<usize>,
+    staged_count: usize,
+    has_conflicts: bool,
+    has_unstaged_conflicts: bool,
+}
+
+#[derive(Default)]
+struct GitState {
+    commit_has_text: bool,
     repository: Option<workflow::Repository>,
     operation: Option<&'static str>,
     operation_error: Option<String>,
     notice: Option<String>,
     pending_discard: Option<workflow::DiscardPlan>,
     publish_picker: bool,
-    history: git_workflow::HistoryState,
     review_file: Option<ReviewFile>,
     refresh_review: bool,
-    terminal: WeakEntity<TerminalView>,
     rows: Vec<project_git::ChangeRow>,
     collapsed: HashSet<(DiffKind, PathBuf)>,
     branches: Vec<String>,
-    branch_picker: bool,
-    branch_selected: usize,
-    branch_scroll: gpui::ScrollHandle,
-    branch_bounds: Option<Bounds<Pixels>>,
-    branch_creating: bool,
-    branch_input: Entity<InputState>,
-    branch_error: Option<String>,
-    _branch_subscription: Subscription,
-    switching: bool,
-    status: Option<GitStatus>,
+    branch_picker: BranchPickerState,
+    status: Option<Arc<GitStatus>>,
+    status_cache: StatusCache,
     status_revision: u64,
     loading: bool,
     refresh_pending: bool,
@@ -1109,35 +950,43 @@ pub(super) struct GitPanel {
     not_repository: bool,
     selected: usize,
     selection_visible: bool,
+}
+
+pub(super) struct GitPanel {
+    root: Arc<PathBuf>,
+    commit_input: Entity<InputState>,
+    _commit_subscription: Subscription,
+    history: git_workflow::HistoryState,
+    terminal: WeakEntity<TerminalView>,
+    branch_input: Entity<InputState>,
+    _branch_subscription: Subscription,
     focus: FocusHandle,
     scroll: gpui::ListState,
+    s: GitState,
 }
 
 impl GitPanel {
     pub(super) fn status(&self) -> Option<&GitStatus> {
-        self.status.as_ref()
+        self.s.status.as_deref()
     }
 
     pub(super) fn status_revision(&self) -> u64 {
-        self.status_revision
+        self.s.status_revision
     }
 
     pub(super) fn branch(&self) -> Option<&str> {
-        self.status.as_ref().map(|status| status.branch.as_str())
+        self.s.status.as_ref().map(|s| s.branch.as_str())
     }
 
     pub(super) fn change_count(&self) -> Option<usize> {
-        self.status.as_ref().map(|status| status.entries.len())
+        self.s.status.as_ref().map(|s| s.entries.len())
     }
 
     /// Commits ahead of and behind the upstream, when the branch tracks one.
     pub(super) fn sync_counts(&self) -> Option<(usize, usize)> {
-        let repository = self.repository.as_ref()?;
-        repository.upstream.as_ref()?;
-        Some((
-            repository.ahead.unwrap_or(0),
-            repository.behind.unwrap_or(0),
-        ))
+        let r = self.s.repository.as_ref()?;
+        r.upstream.as_ref()?;
+        Some((r.ahead.unwrap_or(0), r.behind.unwrap_or(0)))
     }
 
     pub(super) fn new(
@@ -1152,155 +1001,232 @@ impl GitPanel {
                 .rows(2)
                 .placeholder("Commit message")
         });
-        let subscription = cx.subscribe_in(
+        let _commit_subscription = cx.subscribe_in(
             &commit_input,
             window,
-            |view, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { secondary: true }) {
-                    view.commit_staged(window, cx);
+            |v, input, ev: &InputEvent, w, cx| match ev {
+                InputEvent::PressEnter { secondary: true } => {
+                    v.commit_staged(w, cx);
+                    cx.notify();
                 }
-                cx.notify();
+                InputEvent::Change => {
+                    let has_text = !input.read(cx).value().trim().is_empty();
+                    if has_text != v.s.commit_has_text {
+                        v.s.commit_has_text = has_text;
+                        cx.notify();
+                    }
+                }
+                _ => cx.notify(),
             },
         );
         let branch_input = cx.new(|cx| InputState::new(window, cx).placeholder("New branch name…"));
-        let branch_subscription = cx.subscribe_in(
+        let _branch_subscription = cx.subscribe_in(
             &branch_input,
             window,
-            |view, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => view.submit_create_branch(window, cx),
-                InputEvent::Change if view.branch_error.is_some() => {
-                    view.branch_error = None;
+            |v, _, ev: &InputEvent, w, cx| match ev {
+                InputEvent::PressEnter { .. } => v.submit_create_branch(w, cx),
+                InputEvent::Change if v.s.branch_picker.error.is_some() => {
+                    v.s.branch_picker.error = None;
                     cx.notify();
                 }
                 _ => {}
             },
         );
         Self {
-            root,
+            root: Arc::new(root),
             commit_input,
-            _commit_subscription: subscription,
-            repository: None,
-            operation: None,
-            operation_error: None,
-            notice: None,
-            pending_discard: None,
-            publish_picker: false,
+            _commit_subscription,
             history: git_workflow::HistoryState::new(),
-            review_file: None,
-            refresh_review: false,
             terminal,
-            rows: Vec::new(),
-            collapsed: HashSet::new(),
-            branches: Vec::new(),
-            branch_picker: false,
-            branch_selected: 0,
-            branch_scroll: gpui::ScrollHandle::new(),
-            branch_bounds: None,
-            branch_creating: false,
             branch_input,
-            branch_error: None,
-            _branch_subscription: branch_subscription,
-            switching: false,
-            status: None,
-            status_revision: 0,
-            loading: false,
-            refresh_pending: false,
-            generation: 0,
-            diff_generation: 0,
-            error: None,
-            not_repository: false,
-            selected: 0,
-            selection_visible: false,
+            _branch_subscription,
             focus: cx.focus_handle(),
             scroll: gpui::ListState::new(0, gpui::ListAlignment::Top, px(200.0)),
+            s: GitState::default(),
         }
     }
 
     pub(super) fn activate(&mut self, cx: &mut Context<Self>) {
-        if self.status.is_none() && !self.loading {
+        if self.s.status.is_none() && !self.s.loading {
             self.refresh(cx);
         }
     }
 
     pub(super) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.activate(cx);
-        self.selection_visible = true;
+        self.s.selection_visible = true;
         window.focus(&self.focus);
         cx.notify();
     }
 
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.loading || self.operation.is_some() {
-            self.refresh_pending = true;
+        if self.s.loading || self.s.operation.is_some() {
+            self.s.refresh_pending = true;
             return;
         }
-        self.refresh_pending = false;
-        self.generation += 1;
-        let generation = self.generation;
-        self.loading = true;
-        self.error = None;
+        self.s.refresh_pending = false;
+        self.s.generation += 1;
+        let rev = self.s.generation;
+        self.s.loading = true;
+        self.s.error = None;
         let root = self.root.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { project_git::read_panel_snapshot(&root) });
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |view, cx| {
-                if view.generation != generation {
+        spawn_bg(
+            cx,
+            move || project_git::read_panel_snapshot(&root),
+            move |v, res, cx| {
+                if v.s.generation != rev {
                     return;
                 }
-                view.loading = false;
-                match result {
-                    Ok((status, branches, repository)) => {
-                        view.not_repository = false;
-                        let changed = view.repository.as_ref().is_none_or(|old| {
-                            old.head != repository.head
-                                || old.upstream != repository.upstream
-                                || old.ahead != repository.ahead
-                                || old.behind != repository.behind
+                v.s.loading = false;
+                match res {
+                    Ok((status, branches, repo)) => {
+                        v.s.not_repository = false;
+                        let changed = v.s.repository.as_ref().is_none_or(|o| {
+                            (o.head.as_deref(), o.upstream.as_ref(), o.ahead, o.behind)
+                                != (
+                                    repo.head.as_deref(),
+                                    repo.upstream.as_ref(),
+                                    repo.ahead,
+                                    repo.behind,
+                                )
                         });
-                        if view.status.as_ref() != Some(&status) {
-                            view.status_revision += 1;
+                        v.s.status_revision += u64::from(v.s.status.as_deref() != Some(&status));
+                        v.s.branches = branches;
+                        v.s.repository = Some(repo);
+                        v.s.status = Some(Arc::new(status));
+                        v.rebuild_status_cache();
+                        v.rebuild_changes();
+                        let reload = std::mem::take(&mut v.history.reload_after_refresh);
+                        if v.history.visible && (changed || v.history.anchor.is_none() || reload) {
+                            v.load_history(false, cx);
                         }
-                        view.branches = branches;
-                        view.repository = Some(repository);
-                        view.status = Some(status);
-                        view.rebuild_changes();
-                        let reload_history = view.history.reload_after_refresh;
-                        view.history.reload_after_refresh = false;
-                        if view.history.visible
-                            && (changed || view.history.anchor.is_none() || reload_history)
-                        {
-                            view.load_history(false, cx);
-                        }
-                        if view.refresh_review {
-                            view.refresh_review = false;
-                            view.refresh_active_review(cx);
+                        if std::mem::take(&mut v.s.refresh_review) {
+                            v.refresh_active_review(cx);
                         }
                     }
-                    Err((missing, error)) => {
-                        view.not_repository = missing;
-                        view.history.reload_after_refresh = false;
+                    Err((missing, err)) => {
+                        v.s.not_repository = missing;
+                        v.history.reload_after_refresh = false;
                         if missing {
-                            // A removed `.git` must not leave stale branch or change state behind.
-                            view.repository = None;
-                            if view.status.take().is_some() {
-                                view.status_revision += 1;
-                            }
-                            view.branches.clear();
-                            view.rebuild_changes();
+                            v.s.repository = None;
+                            v.s.status_revision += u64::from(v.s.status.take().is_some());
+                            v.s.branches.clear();
+                            v.s.status_cache = StatusCache::default();
+                            v.rebuild_changes();
                         }
-                        view.error = Some(error);
+                        v.s.error = Some(err);
                     }
                 }
-                if view.refresh_pending {
-                    view.refresh(cx);
+                if v.s.refresh_pending {
+                    v.refresh(cx);
                 }
                 cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
+    }
+
+    fn rebuild_status_cache(&mut self) {
+        let Some(status) = self.s.status.as_deref() else {
+            self.s.status_cache = StatusCache::default();
+            return;
+        };
+        let mut cache = StatusCache::default();
+        for e in &status.entries {
+            cache.staged_count += usize::from(e.staged());
+            cache.has_conflicts |= e.conflicted;
+            cache.has_unstaged_conflicts |= e.conflicted && e.unstaged();
+        }
+        for row in project_git::change_rows(status, &HashSet::new()) {
+            if let Some(i) = row.entry {
+                match row.kind {
+                    DiffKind::Staged => cache.staged_indices.push(i),
+                    DiffKind::WorkingTree => cache.working_indices.push(i),
+                }
+            }
+        }
+        self.s.status_cache = cache;
+    }
+
+    fn entry_at(&self, index: usize) -> Option<GitEntry> {
+        self.s.status.as_deref()?.entries.get(index).cloned()
+    }
+
+    fn entry_by_path(&self, path: &Path) -> Option<GitEntry> {
+        self.s
+            .status
+            .as_deref()?
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .cloned()
+    }
+
+    fn review_indices(&self, kind: DiffKind) -> &[usize] {
+        match kind {
+            DiffKind::Staged => &self.s.status_cache.staged_indices,
+            DiffKind::WorkingTree => &self.s.status_cache.working_indices,
+        }
+    }
+
+    fn review_pos(&self, kind: DiffKind, path: &Path) -> Option<usize> {
+        let st = self.s.status.as_deref()?;
+        self.review_indices(kind)
+            .iter()
+            .position(|&i| st.entries.get(i).is_some_and(|e| e.path == path))
+    }
+
+    fn review_entries(&self, kind: DiffKind) -> Vec<GitEntry> {
+        let Some(st) = self.s.status.as_deref() else {
+            return Vec::new();
+        };
+        self.review_indices(kind)
+            .iter()
+            .filter_map(|&i| st.entries.get(i).cloned())
+            .collect()
+    }
+
+    fn emit_diff(
+        &mut self,
+        file: ReviewFile,
+        content: DiffContent,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.s.review_file = Some(file.clone());
+        cx.emit(ProjectPanelEvent::OpenDiff {
+            file,
+            content,
+            activate,
+        });
+    }
+
+    /// Emits `Loading` immediately and spawns a cancellable background diff loader.
+    pub(super) fn spawn_diff_load(
+        &mut self,
+        file: ReviewFile,
+        activate: bool,
+        work: impl FnOnce() -> Result<String, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.s.diff_generation += 1;
+        let rev = self.s.diff_generation;
+        self.emit_diff(file.clone(), DiffContent::Loading, activate, cx);
+        spawn_bg(cx, work, move |v, res, cx| {
+            if v.s.diff_generation != rev {
+                return;
+            }
+            let content = match res {
+                Ok(text) => DiffContent::Ready(text),
+                Err(err) => DiffContent::Error(err),
+            };
+            cx.emit(ProjectPanelEvent::OpenDiff {
+                file,
+                content,
+                activate: false,
+            });
+            cx.notify();
+        });
     }
 
     fn open_entry(
@@ -1310,443 +1236,275 @@ impl GitPanel {
         activate: bool,
         cx: &mut Context<Self>,
     ) {
-        self.diff_generation += 1;
-        let generation = self.diff_generation;
-        let path = entry.path.clone();
-        let visible = self.review_entries(kind);
-        let position = visible
-            .iter()
-            .position(|candidate| candidate.path == path)
-            .unwrap_or(0);
         let file = ReviewFile {
-            path,
+            path: entry.path.clone(),
             kind,
-            position,
-            total: visible.len(),
+            position: self.review_pos(kind, &entry.path).unwrap_or(0),
+            total: self.review_indices(kind).len(),
             marker: entry.marker(kind),
             commit: None,
         };
-        self.review_file = Some(file.clone());
-        cx.emit(ProjectPanelEvent::OpenDiff {
-            file: file.clone(),
-            content: DiffContent::Loading,
-            activate,
-        });
         let root = self.root.clone();
-        let task = cx.background_executor().spawn(async move {
-            let diff = if entry.untracked {
-                project_git::untracked_diff(&root, &entry.path)?
-            } else {
-                project_git::file_diff(&root, &entry.path, kind)?
-            };
-            let mut text = diff.text;
-            if diff.truncated {
-                text.push_str("\nDiff truncated: open the file to inspect the full change.\n");
-            }
-            Ok::<_, project_git::GitError>(text)
-        });
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |view, cx| {
-                if view.diff_generation != generation {
-                    return;
+        self.spawn_diff_load(
+            file,
+            activate,
+            move || {
+                let diff = if entry.untracked {
+                    project_git::untracked_diff(&root, &entry.path)
+                } else {
+                    project_git::file_diff(&root, &entry.path, kind)
                 }
-                let content = match result {
-                    Ok(text) => DiffContent::Ready(text),
-                    Err(error) => DiffContent::Error(error.to_string()),
-                };
-                cx.emit(ProjectPanelEvent::OpenDiff {
-                    file,
-                    content,
-                    activate: false,
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn review_entries(&self, kind: DiffKind) -> Vec<GitEntry> {
-        self.status
-            .as_ref()
-            .map(|status| {
-                project_git::change_rows(status, &HashSet::new())
-                    .iter()
-                    .filter(|row| row.kind == kind)
-                    .filter_map(|row| row.entry.map(|index| status.entries[index].clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
+                .map_err(|e| e.to_string())?;
+                Ok(append_truncation(
+                    diff.text,
+                    diff.truncated,
+                    "\nDiff truncated: open the file to inspect the full change.\n",
+                ))
+            },
+            cx,
+        );
     }
 
     pub(super) fn navigate_review(
         &mut self,
-        path: &std::path::Path,
+        path: &Path,
         kind: DiffKind,
         direction: i32,
         cx: &mut Context<Self>,
     ) {
-        let entries = self.review_entries(kind);
-        let Some(position) = entries.iter().position(|entry| entry.path == path) else {
+        let Some(pos) = self.review_pos(kind, path) else {
             return;
         };
-        let next = position.saturating_add_signed(direction as isize);
-        let Some(entry) = entries.get(next).cloned() else {
+        let Some(&idx) = self
+            .review_indices(kind)
+            .get(pos.saturating_add_signed(direction as isize))
+        else {
             return;
         };
-        let mut parent = entry.relative_path.parent();
-        self.collapsed.remove(&(kind, PathBuf::new()));
-        while let Some(path) = parent {
-            self.collapsed.remove(&(kind, path.to_path_buf()));
-            parent = path.parent();
+        let Some(entry) = self.entry_at(idx) else {
+            return;
+        };
+        self.s.collapsed.remove(&(kind, PathBuf::new()));
+        for dir in entry.relative_path.ancestors().skip(1) {
+            self.s.collapsed.remove(&(kind, dir.to_path_buf()));
         }
         self.rebuild_changes();
-        self.selected = self
+        self.s.selected = self
+            .s
             .rows
             .iter()
-            .position(|row| row.kind == kind && row.path == entry.relative_path)
+            .position(|r| r.kind == kind && r.path == entry.relative_path)
             .unwrap_or(0);
-        self.selection_visible = true;
-        self.scroll.scroll_to_reveal_item(self.selected);
+        self.s.selection_visible = true;
+        self.scroll.scroll_to_reveal_item(self.s.selected);
         self.open_entry(entry, kind, true, cx);
+        cx.notify();
     }
 
     fn collapse_all(&mut self, cx: &mut Context<Self>) {
-        if let Some(status) = &self.status {
-            for row in project_git::change_rows(status, &HashSet::new()) {
-                if row.entry.is_none() && !row.path.as_os_str().is_empty() {
-                    self.collapsed.insert((row.kind, row.path));
-                }
-            }
+        if let Some(status) = self.s.status.as_deref() {
+            self.s.collapsed.extend(
+                project_git::change_rows(status, &HashSet::new())
+                    .into_iter()
+                    .filter(|r| r.entry.is_none() && !r.path.as_os_str().is_empty())
+                    .map(|r| (r.kind, r.path)),
+            );
         }
         self.rebuild_changes();
         cx.notify();
     }
 
     fn rebuild_changes(&mut self) {
-        let scroll_top = self.scroll.logical_scroll_top();
+        let top_off = self.scroll.logical_scroll_top();
         let top_key = self
+            .s
             .rows
-            .get(scroll_top.item_ix)
-            .map(|row| (row.kind, row.path.clone()));
-        let selected = self
+            .get(top_off.item_ix)
+            .map(|r| (r.kind, r.path.clone()));
+        let sel_key = self
+            .s
             .rows
-            .get(self.selected)
-            .map(|row| (row.kind, row.path.clone()));
-        self.rows = self
+            .get(self.s.selected)
+            .map(|r| (r.kind, r.path.clone()));
+        self.s.rows = self
+            .s
             .status
-            .as_ref()
-            .map(|status| project_git::change_rows(status, &self.collapsed))
+            .as_deref()
+            .map(|st| project_git::change_rows(st, &self.s.collapsed))
             .unwrap_or_default();
         self.scroll
-            .splice(0..self.scroll.item_count(), self.rows.len());
+            .splice(0..self.scroll.item_count(), self.s.rows.len());
+        let find = |k, p: &Path| self.s.rows.iter().position(|r| r.kind == k && r.path == p);
         let top = top_key
-            .and_then(|key| {
-                self.rows
-                    .iter()
-                    .position(|row| (row.kind, row.path.clone()) == key)
-            })
-            .unwrap_or(scroll_top.item_ix.min(self.rows.len().saturating_sub(1)));
+            .and_then(|(k, p)| find(k, &p))
+            .unwrap_or(top_off.item_ix.min(self.s.rows.len().saturating_sub(1)));
         self.scroll.scroll_to(gpui::ListOffset {
             item_ix: top,
-            offset_in_item: scroll_top.offset_in_item,
+            offset_in_item: top_off.offset_in_item,
         });
-        self.selected = selected
+        self.s.selected = sel_key
             .and_then(|(kind, mut path)| {
                 loop {
-                    if let Some(index) = self
-                        .rows
-                        .iter()
-                        .position(|row| row.kind == kind && row.path == path)
-                    {
-                        return Some(index);
+                    if let Some(i) = find(kind, &path) {
+                        return Some(i);
                     }
                     if !path.pop() {
-                        return self
-                            .rows
-                            .iter()
-                            .position(|row| row.kind == kind && row.path.as_os_str().is_empty());
+                        return find(kind, Path::new(""));
                     }
                 }
             })
-            .unwrap_or(self.selected.min(self.rows.len().saturating_sub(1)));
+            .unwrap_or(self.s.selected.min(self.s.rows.len().saturating_sub(1)));
     }
 
     fn open_change(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(row) = self.rows.get(index).cloned() else {
+        let Some(row) = self.s.rows.get(index).cloned() else {
             return;
         };
-        self.selected = index;
-        if let Some(entry) = row
-            .entry
-            .and_then(|index| self.status.as_ref()?.entries.get(index))
-            .cloned()
-        {
+        self.s.selected = index;
+        if let Some(entry) = row.entry.and_then(|idx| self.entry_at(idx)) {
             self.open_entry(entry, row.kind, true, cx);
         } else {
             let key = (row.kind, row.path);
-            if !self.collapsed.remove(&key) {
-                self.collapsed.insert(key);
+            if !self.s.collapsed.remove(&key) {
+                self.s.collapsed.insert(key);
             }
             self.rebuild_changes();
         }
-        cx.notify();
     }
 
-    fn choose_branch(&mut self, branch: String, cx: &mut Context<Self>) {
-        if self.git_busy() || self.branch() == Some(branch.as_str()) {
-            self.branch_picker = false;
-            cx.notify();
-            return;
-        }
-        let Some(terminal) = self.terminal.upgrade() else {
-            return;
-        };
-        if !terminal.update(cx, |terminal, cx| terminal.begin_file_change(false, cx)) {
-            self.operation_error =
-                Some("Save or close changed editor files before switching branches.".into());
-            cx.notify();
-            return;
-        }
-        self.switching = true;
-        self.operation_error = None;
-        self.notice = None;
-        self.branch_picker = false;
-        self.diff_generation += 1;
-        let root = self.root.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { project_git::switch_branch(&root, &branch) });
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = terminal.update(cx, |terminal, cx| terminal.end_file_change(cx));
-            let _ = view.update(cx, |view, cx| {
-                view.switching = false;
-                match result {
-                    Ok(()) => {
-                        view.refresh(cx);
-                        cx.emit(ProjectPanelEvent::BranchChanged);
-                    }
-                    Err(error) => {
-                        view.operation_error = Some(error.to_string());
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Opens the branch select with the current branch highlighted, or closes it.
     fn toggle_branch_picker(&mut self) {
-        if !self.branch_picker && self.not_repository {
+        if !self.s.branch_picker.open && self.s.not_repository {
             return;
         }
-        self.branch_picker = !self.branch_picker;
-        self.branch_creating = false;
-        self.branch_error = None;
-        if self.branch_picker {
-            self.branch_selected = self
+        let open = !self.s.branch_picker.open;
+        self.s.branch_picker.close();
+        self.s.branch_picker.open = open;
+        if open {
+            self.s.branch_picker.selected = self
                 .branch()
-                .and_then(|branch| self.branches.iter().position(|name| name == branch))
+                .and_then(|b| self.s.branches.iter().position(|n| n == b))
                 .unwrap_or(0);
-            self.branch_scroll.scroll_to_item(self.branch_selected + 1);
+            self.s
+                .branch_picker
+                .scroll
+                .scroll_to_item(self.s.branch_picker.selected + 1);
         }
     }
 
     fn begin_create_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.git_busy() || self.loading || self.not_repository {
+        if self.git_busy() || self.s.loading || self.s.not_repository {
             return;
         }
-        self.branch_creating = true;
-        self.branch_error = None;
-        self.branch_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.focus(window, cx);
+        self.s.branch_picker.creating = true;
+        self.s.branch_picker.error = None;
+        self.branch_input.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+            i.focus(window, cx);
         });
         cx.notify();
     }
 
     fn cancel_create_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.branch_creating = false;
-        self.branch_error = None;
+        self.s.branch_picker.creating = false;
+        self.s.branch_picker.error = None;
         window.focus(&self.focus);
         cx.notify();
     }
 
-    fn submit_create_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.git_busy() || self.loading || self.not_repository {
-            return;
-        }
-        let name = self.branch_input.read(cx).value().trim().to_owned();
-        if name.is_empty() {
-            self.branch_error = Some("Write a branch name first.".into());
-            cx.notify();
-            return;
-        }
-        let Some(terminal) = self.terminal.upgrade() else {
-            return;
-        };
-        if !terminal.update(cx, |terminal, cx| terminal.begin_file_change(true, cx)) {
-            self.branch_error = Some("Wait for other file operations, then retry.".into());
-            cx.notify();
-            return;
-        }
-        self.switching = true;
-        self.branch_error = None;
-        self.operation_error = None;
-        self.notice = None;
-        let root = self.root.clone();
-        let branch_name = name.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { project_git::create_branch(&root, &branch_name) });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = task.await;
-            let _ = terminal.update(cx, |terminal, cx| terminal.end_file_change(cx));
-            let _ = view.update_in(cx, |view, window, cx| {
-                view.switching = false;
-                match result {
-                    Ok(()) => {
-                        view.branch_creating = false;
-                        view.branch_picker = false;
-                        view.branch_error = None;
-                        view.branch_input
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        view.notice = Some(format!("Switched to new branch {name}."));
-                        view.refresh(cx);
-                        cx.emit(ProjectPanelEvent::BranchChanged);
-                        window.focus(&view.focus);
-                    }
-                    Err(error) => {
-                        view.branch_error = Some(error);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Keyboard handling while the branch select is open; returns whether the key was used.
     fn branch_picker_key(
         &mut self,
         key: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let last = self.branches.len();
+        if let Some(next) = step_list(
+            Some(self.s.branch_picker.selected),
+            self.s.branches.len() + 1,
+            key,
+        ) {
+            self.s.branch_picker.selected = next;
+            self.s
+                .branch_picker
+                .scroll
+                .scroll_to_item(if next == 0 { 0 } else { next + 1 });
+            return true;
+        }
         match key {
-            "up" => {
-                self.branch_selected = self.branch_selected.saturating_sub(1);
-                self.branch_scroll.scroll_to_item(self.branch_selected + 1);
-            }
-            "down" => {
-                self.branch_selected = (self.branch_selected + 1).min(last);
-                self.branch_scroll.scroll_to_item(self.branch_selected + 1);
-            }
-            "home" => {
-                self.branch_selected = 0;
-                self.branch_scroll.scroll_to_item(0);
-            }
-            "end" => {
-                self.branch_selected = last;
-                self.branch_scroll.scroll_to_item(last + 1);
-            }
             "enter" | "space" => {
-                if let Some(branch) = self.branches.get(self.branch_selected).cloned() {
-                    self.choose_branch(branch, cx);
-                } else {
-                    self.begin_create_branch(window, cx);
+                match self.s.branches.get(self.s.branch_picker.selected).cloned() {
+                    Some(b) => self.choose_branch(b, window, cx),
+                    None => self.begin_create_branch(window, cx),
                 }
             }
-            "escape" | "b" => {
-                self.branch_picker = false;
-                self.branch_creating = false;
-                self.branch_error = None;
-            }
+            "escape" | "b" => self.s.branch_picker.close(),
             _ => return false,
         }
         true
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_discard.is_some() && event.keystroke.key == "escape" {
-            self.pending_discard = None;
+        let key = event.keystroke.key.as_str();
+        if key == "escape" && (self.s.pending_discard.is_some() || self.s.publish_picker) {
+            self.s.pending_discard = None;
+            self.s.publish_picker = false;
             window.focus(&self.focus);
             cx.stop_propagation();
-            cx.notify();
-            return;
+            return cx.notify();
         }
-        if self.publish_picker && event.keystroke.key == "escape" {
-            self.publish_picker = false;
-            window.focus(&self.focus);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if self.branch_picker && self.branch_creating && event.keystroke.key == "escape" {
+        if self.s.branch_picker.open && self.s.branch_picker.creating && key == "escape" {
             self.cancel_create_branch(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if self.branch_picker
-            && !self.branch_creating
-            && self.focus.is_focused(window)
-            && self.branch_picker_key(&event.keystroke.key, window, cx)
-        {
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if self.history.visible && self.focus.is_focused(window) {
-            self.history_key(event, window, cx);
-            return;
+            return cx.stop_propagation();
         }
         if !self.focus.is_focused(window) {
             return;
         }
-        match event.keystroke.key.as_str() {
-            "f5" => self.refresh(cx),
-            "b" if !self.git_busy() && !self.not_repository => self.toggle_branch_picker(),
-            "up" => self.selected = self.selected.saturating_sub(1),
-            "down" => self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1)),
-            "home" => self.selected = 0,
-            "end" => self.selected = self.rows.len().saturating_sub(1),
-            "enter" | "space" => self.open_change(self.selected, cx),
-            "left" | "right" => {
-                if let Some(row) = self.rows.get(self.selected) {
-                    let key = (row.kind, row.path.clone());
+        if self.s.branch_picker.open
+            && !self.s.branch_picker.creating
+            && self.branch_picker_key(key, window, cx)
+        {
+            cx.stop_propagation();
+            return cx.notify();
+        }
+        if self.history.visible {
+            return self.history_key(event, window, cx);
+        }
+        if let Some(next) = step_list(Some(self.s.selected), self.s.rows.len(), key) {
+            self.s.selected = next;
+        } else {
+            match (key, self.s.rows.get(self.s.selected)) {
+                ("f5", _) => self.refresh(cx),
+                ("b", _) if !self.git_busy() && !self.s.not_repository => {
+                    self.toggle_branch_picker()
+                }
+                ("enter" | "space", _) => self.open_change(self.s.selected, cx),
+                ("left" | "right", Some(row))
                     if row.entry.is_none()
-                        && (self.collapsed.contains(&key) == (event.keystroke.key == "right"))
+                        && self.s.collapsed.contains(&(row.kind, row.path.clone()))
+                            == (key == "right") =>
+                {
+                    self.open_change(self.s.selected, cx);
+                }
+                ("left", Some(row)) => {
+                    let d = row.depth;
+                    if let Some(i) = (0..self.s.selected)
+                        .rev()
+                        .find(|&i| self.s.rows[i].depth < d)
                     {
-                        self.open_change(self.selected, cx);
-                    } else if event.keystroke.key == "left" {
-                        let depth = row.depth;
-                        if let Some(index) = (0..self.selected)
-                            .rev()
-                            .find(|index| self.rows[*index].depth < depth)
-                        {
-                            self.selected = index;
-                        }
-                    } else {
-                        self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1));
+                        self.s.selected = i;
                     }
                 }
+                ("right", Some(_)) => {
+                    self.s.selected =
+                        (self.s.selected + 1).min(self.s.rows.len().saturating_sub(1));
+                }
+                ("left" | "right", None) => {}
+                _ => return,
             }
-            _ => return,
         }
-        self.selection_visible = true;
-        self.scroll.scroll_to_reveal_item(self.selected);
+        self.s.selection_visible = true;
+        self.scroll.scroll_to_reveal_item(self.s.selected);
         cx.stop_propagation();
         cx.notify();
-    }
-
-    fn row(&self, index: usize, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_change_row(index, focused, cx)
     }
 }
 
@@ -1758,19 +1516,172 @@ impl Render for GitPanel {
     }
 }
 
-fn message(text: impl Into<SharedString>) -> impl IntoElement {
+trait UiExt: Styled + Sized {
+    fn row(self, gap: f32) -> Self {
+        self.flex().items_center().gap(px(gap))
+    }
+    fn col(self, gap: f32) -> Self {
+        self.flex().flex_col().gap(px(gap))
+    }
+    fn flex_min(self) -> Self {
+        self.flex_1().min_w_0()
+    }
+    fn pane(self) -> Self {
+        self.flex_1().min_h_0().min_w_0().flex().flex_col()
+    }
+    fn px_lr(self, l: f32, r: f32) -> Self {
+        self.pl(px(l)).pr(px(r))
+    }
+    fn box_border(self, radius: f32, border: Rgba, bg: Rgba) -> Self {
+        self.rounded(px(radius))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+    }
+    fn detail_style(self) -> Self {
+        self.text_size(px(chrome::DETAIL_TEXT_SIZE))
+            .line_height(px(chrome::DETAIL_LINE_HEIGHT))
+            .text_color(theme::ash())
+    }
+}
+impl<T: Styled> UiExt for T {}
+
+trait ClickExt: StatefulInteractiveElement + Sized {
+    fn on_act<V: 'static>(
+        self,
+        enabled: bool,
+        cx: &mut Context<V>,
+        f: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    ) -> Self {
+        self.on_click_if(enabled, cx.listener(move |v, _, w, cx| f(v, w, cx)))
+    }
+    fn on_row_act<V: 'static>(
+        self,
+        enabled: bool,
+        cx: &mut Context<V>,
+        f: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    ) -> Self {
+        self.on_click_if(
+            enabled,
+            cx.listener(move |v, _, w, cx| {
+                cx.stop_propagation();
+                f(v, w, cx);
+            }),
+        )
+    }
+}
+impl<E: StatefulInteractiveElement> ClickExt for E {}
+
+fn spawn_bg<V: 'static, R: Send + 'static>(
+    cx: &mut Context<V>,
+    work: impl FnOnce() -> R + Send + 'static,
+    apply: impl FnOnce(&mut V, R, &mut Context<V>) + 'static,
+) {
+    let task = cx.background_executor().spawn(async move { work() });
+    cx.spawn(async move |view, cx| {
+        let result = task.await;
+        let _ = view.update(cx, |v, cx| apply(v, result, cx));
+    })
+    .detach();
+}
+
+fn wrap_row(gap: f32) -> Div {
+    div().flex().flex_wrap().gap(px(gap))
+}
+
+fn row_wrap(height: f32, inset: f32, child: impl IntoElement) -> Div {
     div()
-        .p(px(chrome::SIDEBAR_INSET))
-        .text_color(theme::ash())
+        .h(px(height))
+        .w_full()
+        .min_w_0()
+        .px(px(inset))
+        .child(child)
+}
+
+fn panel_shell(id: &'static str, focus: &FocusHandle) -> Stateful<Div> {
+    div()
+        .id(id)
+        .pane()
+        .track_focus(focus)
+        .tab_index(0)
+        .tab_group()
+        .size_full()
+        .overflow_hidden()
+        .font_family(chrome::CHROME_FONT)
         .font_weight(FontWeight::NORMAL)
-        .text_size(px(chrome::DETAIL_TEXT_SIZE))
-        .line_height(px(chrome::DETAIL_LINE_HEIGHT))
+        .text_size(px(chrome::CHROME_TEXT_SIZE))
+        .line_height(px(chrome::CHROME_LINE_HEIGHT))
+        .text_color(theme::bone())
+}
+
+fn quiet_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+) -> Stateful<Div> {
+    controls::button(id, label, ButtonVariant::Quiet, 24.0, 6.0, enabled)
+}
+
+fn hdr_btn(
+    id: &'static str,
+    icon: &'static str,
+    size: f32,
+    tip: &'static str,
+    on: bool,
+) -> Stateful<Div> {
+    icon_button(id, icon, size, 28.0, on).tooltip(text_tooltip(tip))
+}
+
+fn chevron_icon(expanded: bool) -> &'static str {
+    if expanded {
+        "icons/chevron-down.svg"
+    } else {
+        "icons/chevron-right.svg"
+    }
+}
+
+fn section_divider() -> Div {
+    div().flex_1().min_w(px(8.0)).h(px(1.0)).bg(theme::edge())
+}
+
+fn list_row_surface(
+    id: impl Into<ElementId>,
+    selected: bool,
+    focused: bool,
+    pl: f32,
+    pr: f32,
+    gap: f32,
+) -> Stateful<Div> {
+    let bg = match (selected, focused) {
+        (true, true) => theme::selection(),
+        (true, false) => theme::panel_hover(),
+        (false, _) => rgba(0),
+    };
+    let border = if selected && focused {
+        theme::focus()
+    } else {
+        rgba(0)
+    };
+    div()
+        .id(id)
+        .row(gap)
+        .size_full()
+        .min_w_0()
+        .px_lr(pl, pr)
+        .overflow_hidden()
+        .box_border(ROW_RADIUS, border, bg)
+        .when(!selected, |row| row.hover(|s| s.bg(theme::panel_hover())))
+        .cursor_pointer()
+}
+
+fn message(text: impl Into<SharedString>) -> impl IntoElement {
+    detail_text(text)
+        .p(px(chrome::SIDEBAR_INSET))
         .whitespace_normal()
-        .child(text.into())
 }
 
 /// Inline failure notice with a single recovery action; it stays until acted on.
-fn error_banner(message: String, action: impl IntoElement) -> impl IntoElement {
+fn error_banner(msg: String, action: impl IntoElement) -> impl IntoElement {
     div()
         .mx(px(8.0))
         .my(px(6.0))
@@ -1779,104 +1690,97 @@ fn error_banner(message: String, action: impl IntoElement) -> impl IntoElement {
         .flex()
         .items_start()
         .gap(px(8.0))
-        .rounded(px(chrome::CONTROL_RADIUS))
-        .border_1()
-        .border_color(theme::error())
-        .bg(theme::chrome())
+        .box_border(chrome::CONTROL_RADIUS, theme::error(), theme::chrome())
+        .child(icon_svg("icons/circle-x.svg", PANEL_ICON_SIZE, theme::error()).mt(px(2.0)))
         .child(
-            svg()
-                .path("icons/circle-x.svg")
-                .mt(px(2.0))
-                .size(px(PANEL_ICON_SIZE))
-                .flex_shrink_0()
-                .text_color(theme::error()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
+            detail_text(msg)
+                .flex_min()
                 .whitespace_normal()
-                .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                .line_height(px(chrome::DETAIL_LINE_HEIGHT))
-                .text_color(theme::bone())
-                .child(message),
+                .text_color(theme::bone()),
         )
         .child(div().flex_shrink_0().child(action))
 }
 
 fn panel_icon(path: &'static str) -> impl IntoElement {
-    svg()
-        .path(path)
-        .size(px(PANEL_ICON_SIZE))
-        .flex_shrink_0()
-        .text_color(theme::ash())
+    icon_svg(path, PANEL_ICON_SIZE, theme::ash())
 }
 
 fn row_metadata(text: &'static str, selected: bool) -> impl IntoElement {
-    div()
+    detail_text(text)
         .flex_shrink_0()
         .font_family(theme::mono())
-        .font_weight(FontWeight::NORMAL)
-        .text_size(px(chrome::DETAIL_TEXT_SIZE))
-        .line_height(px(chrome::DETAIL_LINE_HEIGHT))
         .text_color(if selected {
             theme::bone()
         } else {
             theme::ash()
         })
-        .child(text)
 }
 
-fn project_icon(path: &std::path::Path, directory: bool, expanded: bool) -> impl IntoElement {
+fn project_icon(path: &Path, directory: bool, expanded: bool) -> impl IntoElement {
     // Catppuccin glyphs are multi-color; GPUI `svg()` tints an alpha mask.
     img(crate::assets::project_icon(path, directory, expanded))
         .size(px(16.0))
         .flex_shrink_0()
 }
 
-fn marker_color(marker: &str) -> gpui::Rgba {
-    match marker {
-        "!" | "D" => theme::error(),
-        "A" | "U" => theme::git_added(),
-        _ => theme::git_modified(),
+fn cancel_flag(slot: &mut Option<Arc<AtomicBool>>) {
+    if let Some(cancel) = slot.take() {
+        cancel.store(true, Ordering::Release);
     }
 }
 
-fn git_status_label(marker: &str) -> &'static str {
-    match marker {
-        "!" => "conflicted",
-        "U" => "untracked",
-        "A" => "added",
-        "D" => "deleted",
-        "R" => "renamed",
-        "M" => "modified",
-        _ => "changed",
+fn entry_dir(entry: &DirectoryEntry, root: &Path) -> PathBuf {
+    if entry.is_dir {
+        entry.path.clone()
+    } else {
+        entry.path.parent().unwrap_or(root).to_path_buf()
     }
 }
 
-fn marker_priority(marker: &str) -> u8 {
+fn is_git_ignored(root: &Path, ignored: &HashSet<PathBuf>, path: &Path) -> bool {
+    !ignored.is_empty()
+        && path
+            .ancestors()
+            .take_while(|p| p.starts_with(root) && *p != root)
+            .any(|p| ignored.contains(p))
+}
+
+fn append_truncation(mut text: String, truncated: bool, note: &str) -> String {
+    if truncated {
+        text.push_str(note);
+    }
+    text
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+fn marker_meta(marker: &str) -> (Rgba, &'static str, u8) {
     match marker {
-        "!" => 4,
-        "D" => 3,
-        "M" | "R" => 2,
-        "A" | "U" => 1,
-        _ => 0,
+        "!" => (theme::error(), "conflicted", 4),
+        "D" => (theme::error(), "deleted", 3),
+        "R" => (theme::git_modified(), "renamed", 2),
+        "M" => (theme::git_modified(), "modified", 2),
+        "A" => (theme::git_added(), "added", 1),
+        "U" => (theme::git_added(), "untracked", 1),
+        _ => (theme::git_modified(), "changed", 0),
     }
 }
 
 fn git_marker(entry: &GitEntry) -> &'static str {
-    if entry.conflicted {
-        "!"
-    } else if entry.untracked {
-        "U"
-    } else if entry.index_status == 'A' {
-        "A"
-    } else if entry.index_status == 'D' || entry.worktree_status == 'D' {
-        "D"
-    } else if entry.index_status == 'R' || entry.worktree_status == 'R' {
-        "R"
-    } else {
-        "M"
+    match (
+        entry.conflicted,
+        entry.untracked,
+        entry.index_status,
+        entry.worktree_status,
+    ) {
+        (true, ..) => "!",
+        (_, true, ..) => "U",
+        (_, _, 'A', _) => "A",
+        (_, _, 'D', _) | (_, _, _, 'D') => "D",
+        (_, _, 'R', _) | (_, _, _, 'R') => "R",
+        _ => "M",
     }
 }
 
@@ -1896,64 +1800,30 @@ pub(super) fn filter_field(input: &Entity<InputState>, top: f32, bottom: f32) ->
                 .font_weight(FontWeight::NORMAL)
                 .text_size(px(12.0))
                 .cleanable(true)
-                .prefix(
-                    svg()
-                        .path("icons/search.svg")
-                        .size(px(14.0))
-                        .text_color(theme::ash()),
-                ),
+                .prefix(icon_svg("icons/search.svg", 14.0, theme::ash())),
         )
 }
 
-fn filename(path: &std::path::Path) -> impl IntoElement {
+fn split_filename(name: &str) -> (SharedString, Option<SharedString>) {
+    match name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()) {
+        Some((stem, ext)) => (stem.to_owned().into(), Some(format!(".{ext}").into())),
+        None => (name.to_owned().into(), None),
+    }
+}
+
+fn render_filename(stem: SharedString, ext: Option<SharedString>) -> Div {
+    div()
+        .row(0.0)
+        .flex_min()
+        .child(div().min_w_0().truncate().child(stem))
+        .children(ext.map(|ext| div().flex_shrink_0().child(ext)))
+}
+
+fn filename(path: &Path) -> Div {
     let name = path
         .file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy();
-    let (stem, extension) = name
-        .rsplit_once('.')
-        .filter(|(stem, _)| !stem.is_empty())
-        .map_or((name.as_ref(), String::new()), |(stem, ext)| {
-            (stem, format!(".{ext}"))
-        });
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .child(div().min_w_0().truncate().child(stem.to_owned()))
-        .when(!extension.is_empty(), |label| {
-            label.child(div().flex_shrink_0().child(extension))
-        })
-}
-
-pub(super) fn icon_control(
-    id: &'static str,
-    label: &'static str,
-    icon: &'static str,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .group(id)
-        .size(px(28.0))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.0))
-        .border_1()
-        .border_color(rgba(0))
-        .tab_index(0)
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::panel_hover()))
-        .focus_visible(|style| style.border_color(theme::focus()))
-        .tooltip(text_tooltip(label))
-        .child(
-            svg()
-                .path(icon)
-                .size(px(PANEL_ICON_SIZE))
-                .flex_shrink_0()
-                .text_color(theme::ash())
-                .group_hover(id, |style| style.text_color(theme::bone())),
-        )
+    let (stem, ext) = split_filename(&name);
+    render_filename(stem, ext)
 }

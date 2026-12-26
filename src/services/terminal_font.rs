@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use gpui::{App, Global, SharedString};
 use serde::{Deserialize, Serialize};
 
-use super::atomic_file::{invalid_data, load_json, save_json};
+use super::atomic_file::{invalid_data, load_versioned_json, save_versioned_json};
 
 pub(crate) const DEFAULT_FAMILY: &str = "IBM Plex Mono";
 pub(crate) const DEFAULT_SIZE: f32 = crate::theme::T_MONO;
@@ -42,7 +42,6 @@ impl Default for TerminalFont {
 impl Global for TerminalFont {}
 
 impl TerminalFont {
-    /// The active font, or the defaults before preferences have loaded.
     pub(crate) fn global(cx: &App) -> &Self {
         cx.try_global::<Self>().unwrap_or(&DEFAULT_FONT)
     }
@@ -79,25 +78,23 @@ impl TerminalFont {
     }
 
     pub(crate) fn is_default(&self) -> bool {
-        *self == Self::default()
+        *self == *DEFAULT_FONT
     }
 }
 
 #[derive(Deserialize, Serialize)]
 struct StoredFont {
-    version: u32,
     family: String,
     size: f32,
     line_height: f32,
 }
 
 pub(crate) fn load(path: &Path) -> io::Result<TerminalFont> {
-    let Some(stored) = load_json::<StoredFont>(path)? else {
+    let Some(stored) =
+        load_versioned_json::<StoredFont>(path, 1, "Unsupported terminal font version")?
+    else {
         return Ok(TerminalFont::default());
     };
-    if stored.version != 1 {
-        return Err(invalid_data("Unsupported terminal font version"));
-    }
     let family = stored.family.trim();
     if family.is_empty()
         || family.chars().count() > MAX_FAMILY_LEN
@@ -118,10 +115,10 @@ pub(crate) fn load(path: &Path) -> io::Result<TerminalFont> {
 }
 
 pub(crate) fn save(path: &Path, font: &TerminalFont) -> io::Result<()> {
-    save_json(
+    save_versioned_json(
         path,
+        1,
         &StoredFont {
-            version: 1,
             family: font.family.to_string(),
             size: font.size,
             line_height: font.line_height,

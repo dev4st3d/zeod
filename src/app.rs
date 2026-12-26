@@ -1,12 +1,22 @@
 use gpui::{
-    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px,
-    size,
+    App, Application, Bounds, Pixels, TitlebarOptions, WindowBounds, WindowOptions, point,
+    prelude::*, px, size,
 };
 
 use crate::assets::Assets;
 use crate::fonts;
+use crate::services::paths;
 use crate::services::window_state::{self, Rect, WindowMode};
 use crate::views::terminal_manager::TerminalManager;
+
+fn rect_from_bounds(bounds: Bounds<Pixels>) -> Rect {
+    Rect::new(
+        f32::from(bounds.origin.x),
+        f32::from(bounds.origin.y),
+        f32::from(bounds.size.width),
+        f32::from(bounds.size.height),
+    )
+}
 
 pub fn run() {
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
@@ -16,36 +26,23 @@ pub fn run() {
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             crate::services::accessibility::refresh_motion_preference();
-            let settings_path = fonts::initialize(cx);
+            fonts::initialize(cx);
             crate::views::file_editor::FileEditor::initialize(cx);
             TerminalManager::bind_keys(cx);
+            let settings_path = paths::settings_path();
             let storage_path = settings_path.with_file_name("terminal-workspace.json");
-            let window_state_path = storage_path.with_file_name("window-state.json");
-            let saved_window = window_state::load(&window_state_path).ok().flatten();
+            let saved_window =
+                window_state::load(&storage_path.with_file_name("window-state.json"))
+                    .ok()
+                    .flatten();
             let displays: Vec<Rect> = cx
                 .displays()
                 .into_iter()
-                .map(|display| {
-                    let bounds = display.bounds();
-                    Rect::new(
-                        f32::from(bounds.origin.x),
-                        f32::from(bounds.origin.y),
-                        f32::from(bounds.size.width),
-                        f32::from(bounds.size.height),
-                    )
-                })
+                .map(|d| rect_from_bounds(d.bounds()))
                 .collect();
             let primary = cx
                 .primary_display()
-                .map(|display| {
-                    let bounds = display.bounds();
-                    Rect::new(
-                        f32::from(bounds.origin.x),
-                        f32::from(bounds.origin.y),
-                        f32::from(bounds.size.width),
-                        f32::from(bounds.size.height),
-                    )
-                })
+                .map(|d| rect_from_bounds(d.bounds()))
                 .unwrap_or_else(|| {
                     Rect::new(
                         0.0,

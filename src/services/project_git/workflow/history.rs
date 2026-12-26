@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::HashSet;
+use std::borrow::Cow;
 use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,10 +50,7 @@ fn conventional_prefix(subject: &str) -> Option<CommitPrefix<'_>> {
     if summary.is_empty() {
         return None;
     }
-    let (head, breaking) = match head.strip_suffix('!') {
-        Some(head) => (head, true),
-        None => (head, false),
-    };
+    let (head, breaking) = head.strip_suffix('!').map_or((head, false), |h| (h, true));
     let (kind, scope) = match head.split_once('(') {
         Some((kind, scope)) => {
             let scope = scope.strip_suffix(')')?;
@@ -64,7 +61,7 @@ fn conventional_prefix(subject: &str) -> Option<CommitPrefix<'_>> {
         }
         None => (head, None),
     };
-    if kind.is_empty() || kind.len() > 16 || !kind.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+    if kind.is_empty() || kind.len() > 16 || !kind.bytes().all(|b| b.is_ascii_alphabetic()) {
         return None;
     }
     Some(CommitPrefix {
@@ -75,13 +72,13 @@ fn conventional_prefix(subject: &str) -> Option<CommitPrefix<'_>> {
     })
 }
 
-/// Splits `` `code` `` spans out of a subject line. The backticks are dropped and
-/// the ranges index the returned text. Unmatched or empty pairs stay literal, and
-/// `None` means the subject has no spans, so callers can render it unchanged.
+/// Splits `` `code` `` spans out of a subject line. Drops backticks; returns `None` if no spans.
 pub(crate) fn inline_code(subject: &str) -> Option<(String, Vec<Range<usize>>)> {
-    let mut text = String::with_capacity(subject.len());
-    let mut spans = Vec::new();
-    let mut rest = subject;
+    if !subject.contains('`') {
+        return None;
+    }
+    let (mut text, mut spans, mut rest) =
+        (String::with_capacity(subject.len()), Vec::new(), subject);
     while let Some(open) = rest.find('`') {
         let after = &rest[open + 1..];
         match after.find('`') {
@@ -106,41 +103,34 @@ pub(crate) fn inline_code(subject: &str) -> Option<(String, Vec<Range<usize>>)> 
 /// Days since 1970-01-01 for a proleptic Gregorian `YYYY-MM-DD` (Hinnant's days_from_civil).
 fn civil_day(day: &str) -> Option<i64> {
     let mut parts = day.splitn(3, '-');
-    let year: i64 = parts.next()?.parse().ok()?;
-    let month: i64 = parts.next()?.parse().ok()?;
-    let day: i64 = parts.next()?.parse().ok()?;
+    let (year, month, day): (i64, i64, i64) = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    Some(era * 146_097 + day_of_era - 719_468)
+    let yoe = year - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
 }
 
-/// Inverse of [`civil_day`]: `(year, month, day)`.
 fn civil_date(days: i64) -> (i64, i64, i64) {
     let days = days + 719_468;
     let era = days.div_euclid(146_097);
-    let day_of_era = days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    };
-    (year_of_era + era * 400 + i64::from(month <= 2), month, day)
+    let doe = days - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
 }
 
-/// The local day number at `now`. Git formats commit dates in local time but std has no
-/// time zone access, so the UTC offset is borrowed from the newest commit; a DST change
-/// since that commit can shift the boundary by an hour.
 fn local_today(commit: &CommitSummary, now: i64) -> Option<i64> {
     let hours: i64 = commit.date.get(11..13)?.parse().ok()?;
     let minutes: i64 = commit.date.get(14..16)?.parse().ok()?;
@@ -201,16 +191,28 @@ impl CommitDetails {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HistoryTracking {
+    remote_tip: Option<String>,
+    outgoing: Option<HashSet<String>>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct HistoryPage {
     pub(crate) anchor: Option<String>,
     pub(crate) commits: Vec<CommitSummary>,
     pub(crate) more: bool,
-    /// Local day number (days since 1970-01-01) for relative day labels.
     pub(crate) today: Option<i64>,
+    pub(crate) tracking: Arc<HistoryTracking>,
 }
 
-fn readable(value: &str) -> String {
+fn readable(value: Cow<'_, str>) -> String {
+    if !value
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return value.into_owned();
+    }
     value
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
@@ -221,7 +223,7 @@ fn parse_log(bytes: &[u8]) -> Result<Vec<CommitSummary>, String> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    let mut fields: Vec<_> = bytes.split(|byte| *byte == 0).collect();
+    let mut fields: Vec<_> = bytes.split(|b| *b == 0).collect();
     if fields.last() == Some(&b"".as_slice()) {
         fields.pop();
     }
@@ -230,23 +232,23 @@ fn parse_log(bytes: &[u8]) -> Result<Vec<CommitSummary>, String> {
     }
     fields
         .chunks_exact(7)
-        .map(|fields| {
-            let field = |i| String::from_utf8_lossy(fields[i]).into_owned();
-            let id = field(0);
-            let parents: Vec<_> = field(1).split_whitespace().map(str::to_owned).collect();
-            if !oid(&id) || parents.iter().any(|parent| !oid(parent)) {
+        .map(|f| {
+            let lossy = |i| String::from_utf8_lossy(f[i]);
+            let id = lossy(0).into_owned();
+            let parents: Vec<_> = lossy(1).split_whitespace().map(str::to_owned).collect();
+            if !oid(&id) || parents.iter().any(|p| !oid(p)) {
                 return Err("Git returned invalid history references.".into());
             }
             Ok(CommitSummary {
                 id,
                 parents,
-                author: readable(&field(2)),
-                timestamp: field(3)
+                author: readable(lossy(2)),
+                timestamp: lossy(3)
                     .parse()
                     .map_err(|_| "Git returned an invalid commit date.")?,
-                date: field(4),
-                subject: readable(&field(5)),
-                body: readable(&field(6)),
+                date: lossy(4).into_owned(),
+                subject: readable(lossy(5)),
+                body: readable(lossy(6)),
                 local: None,
                 head: false,
                 remote_tip: false,
@@ -255,19 +257,60 @@ fn parse_log(bytes: &[u8]) -> Result<Vec<CommitSummary>, String> {
         .collect()
 }
 
+fn read_tracking(repository: &Repository, anchor: &str) -> Result<HistoryTracking, String> {
+    let Some(upstream) = &repository.upstream else {
+        return Ok(HistoryTracking::default());
+    };
+    let tip = run_git(
+        &repository.root,
+        &args(&["rev-parse", "--verify", &upstream.tracking_ref]),
+    )
+    .map_err(|e| e.to_string())?;
+    if !tip.success {
+        return Ok(HistoryTracking::default());
+    }
+    let remote_tip = Some(String::from_utf8_lossy(&tip.bytes).trim().to_owned());
+    let outgoing = read(
+        &repository.root,
+        &args(&["rev-list", anchor, "--not", &upstream.tracking_ref, "--"]),
+    )
+    .ok()
+    .map(|bytes| {
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    });
+    Ok(HistoryTracking {
+        remote_tip,
+        outgoing,
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn history_page(
     project: &Path,
     repository: &Repository,
     anchor: Option<&str>,
     skip: usize,
 ) -> Result<HistoryPage, String> {
-    let anchor = anchor.or(repository.head.as_deref());
-    let Some(anchor) = anchor else {
+    history_page_cached(project, repository, anchor, skip, None)
+}
+
+pub(crate) fn history_page_cached(
+    project: &Path,
+    repository: &Repository,
+    anchor: Option<&str>,
+    skip: usize,
+    cached_tracking: Option<Arc<HistoryTracking>>,
+) -> Result<HistoryPage, String> {
+    let Some(anchor) = anchor.or(repository.head.as_deref()) else {
         return Ok(HistoryPage {
             anchor: None,
             commits: Vec::new(),
             more: false,
             today: None,
+            tracking: Arc::new(HistoryTracking::default()),
         });
     };
     if !oid(anchor) || skip > 20_000 {
@@ -288,54 +331,23 @@ pub(crate) fn history_page(
     if project_root != repository.root {
         arguments.push(".".into());
     }
-    let (commits, remote_tip, outgoing) = thread::scope(|scope| {
-        let log_task = scope.spawn(|| {
-            let bytes = read(&project_root, &arguments)?;
-            parse_log(&bytes)
-        });
-        let tracking_task = scope.spawn(
-            || -> Result<(Option<String>, Option<HashSet<String>>), String> {
-                let Some(upstream) = &repository.upstream else {
-                    return Ok((None, None));
-                };
-                let tip = run_git(
-                    &repository.root,
-                    &args(&["rev-parse", "--verify", &upstream.tracking_ref]),
-                )
-                .map_err(|e| e.to_string())?;
-                if !tip.success {
-                    return Ok((None, None));
-                }
-                let remote_tip = Some(String::from_utf8_lossy(&tip.bytes).trim().to_owned());
-                let outgoing = read(
-                    &repository.root,
-                    &args(&["rev-list", anchor, "--not", &upstream.tracking_ref, "--"]),
-                )
-                .ok()
-                .map(|bytes| {
-                    String::from_utf8_lossy(&bytes)
-                        .lines()
-                        .map(str::to_owned)
-                        .collect::<HashSet<_>>()
-                });
-                Ok((remote_tip, outgoing))
-            },
-        );
-        let commits = log_task
-            .join()
-            .map_err(|_| GitError::ReadFailed.to_string())??;
-        let (remote_tip, outgoing) = tracking_task
-            .join()
-            .map_err(|_| GitError::ReadFailed.to_string())??;
-        Ok::<_, String>((commits, remote_tip, outgoing))
-    })?;
-    let mut commits = commits;
+    let (mut commits, tracking) = match cached_tracking {
+        Some(tracking) => (parse_log(&read(&project_root, &arguments)?)?, tracking),
+        None => thread::scope(|scope| {
+            let log_task = scope.spawn(|| parse_log(&read(&project_root, &arguments)?));
+            let tracking_task = scope.spawn(|| read_tracking(repository, anchor).map(Arc::new));
+            Ok::<_, String>((join_scope(log_task)?, join_scope(tracking_task)?))
+        })?,
+    };
     let more = commits.len() > HISTORY_PAGE_SIZE;
     commits.truncate(HISTORY_PAGE_SIZE);
     for commit in &mut commits {
-        commit.local = outgoing.as_ref().map(|ids| ids.contains(&commit.id));
+        commit.local = tracking
+            .outgoing
+            .as_ref()
+            .map(|ids| ids.contains(&commit.id));
         commit.head = repository.head.as_ref() == Some(&commit.id);
-        commit.remote_tip = remote_tip.as_ref() == Some(&commit.id);
+        commit.remote_tip = tracking.remote_tip.as_ref() == Some(&commit.id);
     }
     let today = commits.first().and_then(|commit| {
         let now = std::time::SystemTime::now()
@@ -348,7 +360,23 @@ pub(crate) fn history_page(
         commits,
         more,
         today,
+        tracking,
     })
+}
+
+fn commit_command_prefix<'a>(id: &'a str, parent: Option<&'a str>) -> Result<Vec<&'a str>, String> {
+    if !oid(id) {
+        return Err("Invalid commit ID.".into());
+    }
+    match parent {
+        Some(parent) => {
+            if !oid(parent) {
+                return Err("Invalid comparison parent.".into());
+            }
+            Ok(vec!["diff", parent, id])
+        }
+        None => Ok(vec!["show", "--format=", "--root", id]),
+    }
 }
 
 pub(crate) fn commit_details(
@@ -360,14 +388,7 @@ pub(crate) fn commit_details(
         return Err("Choose an available comparison parent.".into());
     }
     let parent = summary.parents.get(parent_index).cloned();
-    let mut arguments = if let Some(parent) = &parent {
-        if !oid(parent) {
-            return Err("Invalid comparison parent.".into());
-        }
-        args(&["diff", parent, &summary.id])
-    } else {
-        args(&["show", "--format=", "--root", &summary.id])
-    };
+    let mut arguments = args(&commit_command_prefix(&summary.id, parent.as_deref())?);
     arguments.extend(args(&[
         "--numstat",
         "-z",
@@ -406,29 +427,10 @@ pub(crate) fn commit_file_diff(
         .files
         .get(index)
         .ok_or("Choose a changed file in this commit.")?;
-    if !oid(&details.summary.id) {
-        return Err("Invalid commit ID.".into());
-    }
-    let mut arguments = args(&["-c", "diff.suppressBlankEmpty=false"]);
-    if let Some(parent) = &details.parent {
-        if !oid(parent) {
-            return Err("Invalid comparison parent.".into());
-        }
-        arguments.extend(args(&["diff", parent, &details.summary.id]));
-    } else {
-        arguments.extend(args(&["show", "--format=", "--root", &details.summary.id]));
-    }
-    arguments.extend(args(&[
-        "--no-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--output-indicator-new=+",
-        "--output-indicator-old=-",
-        "--output-indicator-context= ",
-        super::super::FULL_CONTEXT,
-        "--",
-    ]));
+    let mut prefix = commit_command_prefix(&details.summary.id, details.parent.as_deref())?;
+    prefix.push("--no-renames");
+    let mut arguments = diff_base_args(&prefix);
+    arguments.push("--".into());
     arguments.push(literal(&file.relative_path));
     let output = checked_output(run_git(project, &arguments).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -448,21 +450,22 @@ mod tests {
             "a".repeat(40)
         );
         let parsed = parse_log(record.as_bytes()).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].body, "A body\nwith lines");
+        assert_eq!(
+            (parsed.len(), parsed[0].body.as_str()),
+            (1, "A body\nwith lines")
+        );
         assert!(parse_log(b"bad\0data\0").is_err());
     }
 
     #[test]
     fn conventional_prefixes_parse_kind_scope_and_breaking_marker() {
-        let prefix = conventional_prefix("fix(ui)!: keep focus").unwrap();
-        assert_eq!(prefix.kind, "fix");
-        assert_eq!(prefix.scope, Some("ui"));
-        assert!(prefix.breaking);
-        assert_eq!(prefix.summary, "keep focus");
-        let prefix = conventional_prefix("chore: bump version to 0.2.6").unwrap();
-        assert_eq!((prefix.kind, prefix.scope), ("chore", None));
-        assert!(!prefix.breaking);
+        let p = conventional_prefix("fix(ui)!: keep focus").unwrap();
+        assert_eq!(
+            (p.kind, p.scope, p.breaking, p.summary),
+            ("fix", Some("ui"), true, "keep focus")
+        );
+        let p = conventional_prefix("chore: bump version to 0.2.6").unwrap();
+        assert_eq!((p.kind, p.scope, p.breaking), ("chore", None, false));
         for subject in [
             "Merge branch 'main': sync",
             "Use std::io for reads",
@@ -481,17 +484,17 @@ mod tests {
     fn inline_code_spans_drop_backticks_and_leave_stray_ones_alone() {
         let (text, spans) = inline_code("handle `None` in `parse` calls").unwrap();
         assert_eq!(text, "handle None in parse calls");
-        let code: Vec<_> = spans.iter().map(|span| &text[span.clone()]).collect();
-        assert_eq!(code, ["None", "parse"]);
+        assert_eq!(
+            spans.iter().map(|s| &text[s.clone()]).collect::<Vec<_>>(),
+            ["None", "parse"]
+        );
         let (text, spans) = inline_code("caf\u{e9} `\u{754c}`").unwrap();
         assert_eq!(&text[spans[0].clone()], "\u{754c}");
         for subject in ["no code", "one stray ` tick", "empty `` pair", "`open"] {
             assert_eq!(inline_code(subject), None, "{subject}");
         }
-        // A stray tick before a real pair does not swallow the pair.
         let (text, spans) = inline_code("`` then `x`").unwrap();
-        assert_eq!(text, "`` then x");
-        assert_eq!(&text[spans[0].clone()], "x");
+        assert_eq!((text.as_str(), &text[spans[0].clone()]), ("`` then x", "x"));
     }
 
     #[test]
@@ -512,7 +515,6 @@ mod tests {
             id: "a".repeat(40),
             parents: Vec::new(),
             author: "Example Developer".into(),
-            // 2026-09-25 17:28 UTC, recorded locally as UTC+02:00.
             timestamp: 1_790_357_280,
             date: "2026-09-25 19:28".into(),
             subject: "Example commit".into(),

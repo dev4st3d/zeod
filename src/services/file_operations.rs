@@ -1,5 +1,6 @@
 //! Explicit explorer operations. Existing destinations are never overwritten.
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -9,10 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) fn copy_to_system_clipboard(paths: &[PathBuf]) -> Result<(), String> {
     let paths: Vec<_> = paths
         .iter()
-        .map(|path| path.to_string_lossy().into_owned())
+        .map(|p| p.to_string_lossy().into_owned())
         .collect();
     use clipboard_win::Setter;
-    let _clipboard = clipboard_win::Clipboard::new()
+    let _clip = clipboard_win::Clipboard::new()
         .map_err(|_| "Clipboard is busy. Try copying again.".to_owned())?;
     clipboard_win::formats::FileList
         .write_clipboard(paths.as_slice())
@@ -55,9 +56,10 @@ pub(crate) struct Outcome {
 pub(crate) fn unique_roots(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths.sort();
     paths.dedup();
-    let mut roots: Vec<PathBuf> = Vec::new();
+    // Component-wise path ordering keeps all descendants immediately after their ancestor.
+    let mut roots: Vec<PathBuf> = Vec::with_capacity(paths.len());
     for path in paths {
-        if !roots.iter().any(|parent| path.starts_with(parent)) {
+        if !roots.last().is_some_and(|parent| path.starts_with(parent)) {
             roots.push(path);
         }
     }
@@ -74,7 +76,7 @@ pub(crate) fn named_path(parent: &Path, name: &str) -> Result<PathBuf, String> {
             .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
         || Path::new(name)
             .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
+            .any(|p| !matches!(p, Component::Normal(_)))
         || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.len() == 4
             && (stem.starts_with("COM") || stem.starts_with("LPT"))
@@ -102,8 +104,7 @@ fn destination_parent(root: &Path, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn destination(root: &Path, path: &Path) -> Result<(), String> {
-    destination_parent(root, path)?;
+fn ensure_absent(path: &Path) -> Result<(), String> {
     if fs::symlink_metadata(path).is_ok() {
         return Err(
             "An item with that name already exists. Rename it or choose another folder.".into(),
@@ -112,21 +113,26 @@ fn destination(root: &Path, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn destination(root: &Path, path: &Path) -> Result<(), String> {
+    destination_parent(root, path)?;
+    ensure_absent(path)
+}
+
 fn copy(source: &Path, target: &Path, cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Acquire) {
         return Err("Copy cancelled. Completed files remain in the destination.".into());
     }
-    let metadata = fs::symlink_metadata(source).map_err(|_| "Could not read the source item.")?;
-    if metadata.file_type().is_symlink() {
+    let meta = fs::symlink_metadata(source).map_err(|_| "Could not read the source item.")?;
+    if meta.file_type().is_symlink() {
         return Err("Links cannot be copied recursively. Copy their target explicitly.".into());
     }
-    if metadata.is_dir() {
+    if meta.is_dir() {
         fs::create_dir(target).map_err(|_| "Could not create the destination folder.")?;
         for entry in fs::read_dir(source).map_err(|_| "Could not read this folder.")? {
             let entry = entry.map_err(|_| "Could not read a folder entry.")?;
             copy(&entry.path(), &target.join(entry.file_name()), cancel)?;
         }
-    } else if metadata.is_file() {
+    } else if meta.is_file() {
         let mut input = fs::File::open(source).map_err(|_| "Could not open the source file.")?;
         let mut output = OpenOptions::new()
             .write(true)
@@ -165,9 +171,7 @@ fn recycle_all(paths: &[PathBuf]) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
-    // GPUI uses Windows Runtime MTA workers, but trash initializes STA COM.
-    // Batching through one fresh STA thread avoids per-file COM init overhead
-    // and keeps the batch as a single Recycle Bin operation.
+    // GPUI uses MTA workers while `trash` needs STA COM; one fresh STA thread batches the call.
     #[cfg(windows)]
     {
         let batch = paths.to_vec();
@@ -206,8 +210,6 @@ pub(crate) fn run(root: &Path, operation: Operation, cancel: &AtomicBool) -> Out
             }
             Operation::Rename { from, to } => {
                 confined(&root, &from)?;
-                // Allow case-only renames (e.g. `readme.md` -> `README.md`) on
-                // case-insensitive filesystems where `to` resolves to `from`.
                 if super::paths::same_path(&from, &to) && from != to {
                     destination_parent(&root, &to)?;
                 } else {
@@ -229,12 +231,13 @@ pub(crate) fn run(root: &Path, operation: Operation, cancel: &AtomicBool) -> Out
                     return Err("Choose a folder inside this project.".into());
                 }
                 let paths = unique_roots(paths);
-                let mut transfers = Vec::new();
+                let mut transfers = Vec::with_capacity(paths.len());
+                let mut seen_targets = HashSet::with_capacity(paths.len());
                 for source in paths {
                     let canonical_source = fs::canonicalize(&source)
                         .map_err(|_| "A clipboard item is no longer available.")?;
-                    if cut {
-                        confined(&root, &source)?;
+                    if cut && (!canonical_source.starts_with(&root) || canonical_source == root) {
+                        return Err("Choose an item inside this project.".into());
                     }
                     if canonical_target.starts_with(&canonical_source) {
                         return Err("A folder cannot be placed inside itself.".into());
@@ -244,13 +247,14 @@ pub(crate) fn run(root: &Path, operation: Operation, cancel: &AtomicBool) -> Out
                         .ok_or("Choose a file or folder to copy.")?;
                     let mut to = target.join(name);
                     if !cut && fs::canonicalize(&to).ok().as_ref() == Some(&canonical_source) {
-                        let stem = if source.is_file() {
+                        let is_file = source.is_file();
+                        let stem = if is_file {
                             source.file_stem().unwrap_or(name)
                         } else {
                             name
                         }
                         .to_string_lossy();
-                        let extension = if source.is_file() {
+                        let ext = if is_file {
                             source
                                 .extension()
                                 .map(|e| format!(".{}", e.to_string_lossy()))
@@ -258,25 +262,19 @@ pub(crate) fn run(root: &Path, operation: Operation, cancel: &AtomicBool) -> Out
                         } else {
                             String::new()
                         };
-                        for number in 1..=10_000 {
-                            to = target.join(format!(
-                                "{stem} copy{suffix}{extension}",
-                                suffix = if number == 1 {
-                                    String::new()
-                                } else {
-                                    format!(" {number}")
-                                }
-                            ));
+                        for n in 1..=10_000 {
+                            to = target.join(if n == 1 {
+                                format!("{stem} copy{ext}")
+                            } else {
+                                format!("{stem} copy {n}{ext}")
+                            });
                             if fs::symlink_metadata(&to).is_err() {
                                 break;
                             }
                         }
                     }
-                    destination(&root, &to)?;
-                    if transfers
-                        .iter()
-                        .any(|(_, existing): &(PathBuf, PathBuf)| existing == &to)
-                    {
+                    ensure_absent(&to)?;
+                    if !seen_targets.insert(to.clone()) {
                         return Err(
                             "Selected items have the same name. Copy them separately.".into()
                         );
@@ -293,8 +291,8 @@ pub(crate) fn run(root: &Path, operation: Operation, cancel: &AtomicBool) -> Out
                         )?;
                         outcome.moved.push((source, to));
                     } else {
-                        copy(&source, &to, cancel).map_err(|error| {
-                            format!("{error} Some destination files may already have been copied.")
+                        copy(&source, &to, cancel).map_err(|e| {
+                            format!("{e} Some destination files may already have been copied.")
                         })?;
                         outcome.created.push(to);
                     }
@@ -329,11 +327,7 @@ mod tests {
             use windows_sys::Win32::System::Com::{
                 COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
             };
-            // This test thread owns the successful COM initialization and
-            // balances it before exiting, reproducing GPUI's worker apartment.
-            let initialized =
-                unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
-            assert!(initialized >= 0);
+            assert!(unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) } >= 0);
             let root = std::env::temp_dir().join(format!(
                 "zeod-recycle-{}-{}",
                 std::process::id(),
@@ -345,12 +339,15 @@ mod tests {
             fs::create_dir(&root).unwrap();
             let path = root.join("disposable.txt");
             fs::write(&path, "Zeod recycle regression fixture").unwrap();
-            let cancelled = run(
-                &root,
-                Operation::Trash(vec![path.clone()]),
-                &AtomicBool::new(true),
+            assert!(
+                run(
+                    &root,
+                    Operation::Trash(vec![path.clone()]),
+                    &AtomicBool::new(true)
+                )
+                .error
+                .is_some()
             );
-            assert!(cancelled.error.is_some());
             assert!(path.exists());
             let outcome = run(
                 &root,
@@ -361,8 +358,7 @@ mod tests {
             assert_eq!(outcome.removed, vec![path.clone()]);
             assert!(!path.exists());
             let missing = run(&root, Operation::Trash(vec![path]), &AtomicBool::new(false));
-            assert!(missing.error.is_some());
-            assert!(missing.removed.is_empty());
+            assert!(missing.error.is_some() && missing.removed.is_empty());
             fs::remove_dir(&root).unwrap();
             unsafe { CoUninitialize() };
         })
@@ -386,6 +382,7 @@ mod tests {
         }
         assert!(named_path(Path::new("root"), "hello world.rs").is_ok());
     }
+
     #[test]
     fn copy_collision_move_and_self_nesting() {
         let root = std::env::temp_dir().join(format!("zeod-operations-{}", std::process::id()));
@@ -439,7 +436,6 @@ mod tests {
             .is_none()
         );
         assert!(!root.join("src/a.txt").exists());
-        // Case-only rename works even on case-insensitive filesystems.
         assert!(
             run(
                 &root,

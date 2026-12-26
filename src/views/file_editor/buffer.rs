@@ -1,9 +1,13 @@
-//! Plain-Rust text buffer, selection, undo history, indentation, and search.
+//! Plain-Rust Rope text buffer, selection, undo history, indentation, and search.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-const CHUNK_LINES: usize = 256;
+use gpui_component::{Rope, RopeExt};
+
+use crate::syntax::{CommentSyntax, language_spec};
+
 const COALESCE_WINDOW: Duration = Duration::from_millis(450);
 const MAX_HISTORY_ENTRIES: usize = 512;
 const MAX_SEARCH_MATCHES: usize = 50_000;
@@ -28,23 +32,18 @@ impl Selection {
             head: offset,
         }
     }
-
     pub(super) fn range(self) -> Range<usize> {
         self.start()..self.end()
     }
-
     pub(super) fn start(self) -> usize {
         self.anchor.min(self.head)
     }
-
     pub(super) fn end(self) -> usize {
         self.anchor.max(self.head)
     }
-
     pub(super) fn is_empty(self) -> bool {
         self.anchor == self.head
     }
-
     pub(super) fn reversed(self) -> bool {
         self.head < self.anchor
     }
@@ -55,6 +54,28 @@ pub(super) struct EditDelta {
     pub(super) start: usize,
     pub(super) old_len: usize,
     pub(super) new_len: usize,
+    pub(super) start_line: usize,
+    pub(super) old_end_line: usize,
+    pub(super) new_end_line: usize,
+}
+
+impl EditDelta {
+    pub(super) const fn noop(start: usize, line: usize) -> Self {
+        Self {
+            start,
+            old_len: 0,
+            new_len: 0,
+            start_line: line,
+            old_end_line: line,
+            new_end_line: line,
+        }
+    }
+    pub(super) const fn is_noop(self) -> bool {
+        self.old_len == 0 && self.new_len == 0
+    }
+    pub(super) const fn is_single_line(self) -> bool {
+        self.old_end_line == self.start_line && self.new_end_line == self.start_line
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,86 +86,73 @@ pub(super) struct IndentStyle {
 
 impl IndentStyle {
     pub(super) fn default_for_language(language: Option<&str>) -> Self {
-        match language {
-            Some("go" | "make") => Self {
-                use_tabs: true,
-                width: 4,
-            },
-            Some(
-                "javascript" | "typescript" | "tsx" | "json" | "yaml" | "html" | "css" | "toml"
-                | "markdown" | "ruby" | "elixir" | "erb" | "ejs",
-            ) => Self {
-                use_tabs: false,
-                width: 2,
-            },
-            _ => Self {
+        language.and_then(language_spec).map_or(
+            Self {
                 use_tabs: false,
                 width: 4,
             },
-        }
+            |s| Self {
+                use_tabs: s.use_tabs,
+                width: s.tab_width,
+            },
+        )
     }
 
     pub(super) fn detect(buffer: &TextBuffer, language: Option<&str>) -> Self {
-        let mut tab_lines = 0usize;
-        let mut space_lines = 0usize;
-        let mut diff_two = 0usize;
-        let mut diff_four = 0usize;
-        let mut prev_spaces = 0usize;
-
-        for line_idx in 0..buffer.line_count().min(500) {
-            let line = buffer.line(line_idx);
+        let (mut tabs, mut spaces_lines, mut diff2, mut diff4, mut prev) = (0, 0, 0, 0, 0usize);
+        for slice in buffer.rope.iter_lines().take(500) {
+            let line = Cow::from(slice);
             if line.trim().is_empty() {
                 continue;
             }
             if line.starts_with('\t') {
-                tab_lines += 1;
-                prev_spaces = 0;
+                tabs += 1;
+                prev = 0;
                 continue;
             }
             let spaces = line.bytes().take_while(|&b| b == b' ').count();
             if spaces > 0 {
-                space_lines += 1;
-                let delta = spaces.abs_diff(prev_spaces);
-                if delta == 2 {
-                    diff_two += 1;
-                } else if delta == 4 || spaces % 4 == 0 {
-                    diff_four += 1;
-                } else if spaces % 2 == 0 {
-                    diff_two += 1;
+                spaces_lines += 1;
+                let d = spaces.abs_diff(prev);
+                if d == 2 || (d != 4 && spaces % 4 != 0 && spaces % 2 == 0) {
+                    diff2 += 1;
+                } else if d == 4 || spaces % 4 == 0 {
+                    diff4 += 1;
                 }
             }
-            prev_spaces = spaces;
+            prev = spaces;
         }
-
-        if tab_lines == 0 && space_lines == 0 {
-            return Self::default_for_language(language);
-        }
-        if tab_lines > space_lines {
-            return Self {
+        if tabs == 0 && spaces_lines == 0 {
+            Self::default_for_language(language)
+        } else if tabs > spaces_lines {
+            Self {
                 use_tabs: true,
                 width: 4,
-            };
-        }
-        let width = if diff_two > diff_four { 2 } else { 4 };
-        Self {
-            use_tabs: false,
-            width,
+            }
+        } else {
+            Self {
+                use_tabs: false,
+                width: if diff2 > diff4 { 2 } else { 4 },
+            }
         }
     }
 
-    pub(super) fn unit(self) -> String {
-        if self.use_tabs {
-            "\t".to_owned()
-        } else {
-            " ".repeat(self.width)
+    pub(super) fn unit(self) -> Cow<'static, str> {
+        match (self.use_tabs, self.width) {
+            (true, _) => Cow::Borrowed("\t"),
+            (false, 2) => Cow::Borrowed("  "),
+            (false, 4) => Cow::Borrowed("    "),
+            (false, w) => Cow::Owned(" ".repeat(w)),
         }
     }
 
-    pub(super) fn label(self) -> String {
-        if self.use_tabs {
-            format!("Tabs: {}", self.width)
-        } else {
-            format!("Spaces: {}", self.width)
+    pub(super) fn label(self) -> Cow<'static, str> {
+        match (self.use_tabs, self.width) {
+            (true, 4) => Cow::Borrowed("Tabs: 4"),
+            (false, 2) => Cow::Borrowed("Spaces: 2"),
+            (false, 4) => Cow::Borrowed("Spaces: 4"),
+            (true, w) => Cow::Owned(format!("Tabs: {w}")),
+            (false, w) => Cow::Owned(format!("Spaces: {w}")),
         }
     }
 
@@ -209,228 +217,143 @@ fn char_class(ch: char) -> CharClass {
     }
 }
 
-/// Line-oriented UTF-8 text buffer with O(1) line indexing and chunked byte offsets.
-///
-/// Every line stores its text without a trailing `\n`. `chunk_bytes[c]` stores the
-/// sum of `line.len() + 1` for all lines in chunk `c`, so `len_bytes()` is always
-/// `total_slot_bytes - 1` with no last-line special cases.
+fn leading_ws_bytes(line: &str) -> usize {
+    line.bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count()
+}
+
+fn normalize_crlf(text: &str) -> Cow<'_, str> {
+    if text.contains("\r\n") {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Rope-backed UTF-8 text buffer with O(log N) edits, line/UTF-16 indexing,
+/// and O(1) structural cloning for background syntax parsing.
 #[derive(Clone, Debug)]
 pub(super) struct TextBuffer {
-    lines: Vec<String>,
-    chunk_bytes: Vec<usize>,
-    total_slot_bytes: usize,
+    rope: Rope,
     version: u64,
 }
 
 impl TextBuffer {
     pub(super) fn from_str(text: &str) -> Self {
-        let normalized = if text.contains("\r\n") {
-            std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
-        } else {
-            std::borrow::Cow::Borrowed(text)
-        };
-        let mut lines: Vec<String> = normalized.split('\n').map(str::to_owned).collect();
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
-        let mut buffer = Self {
-            lines,
-            chunk_bytes: Vec::new(),
-            total_slot_bytes: 0,
+        Self {
+            rope: Rope::from_str(&normalize_crlf(text)),
             version: 0,
-        };
-        buffer.rebuild_chunks();
-        buffer
-    }
-
-    fn rebuild_chunks(&mut self) {
-        self.chunk_bytes.clear();
-        let mut total = 0usize;
-        for chunk in self.lines.chunks(CHUNK_LINES) {
-            let sum: usize = chunk.iter().map(|line| line.len() + 1).sum();
-            self.chunk_bytes.push(sum);
-            total += sum;
         }
-        self.total_slot_bytes = total;
     }
-
+    pub(super) fn rope(&self) -> &Rope {
+        &self.rope
+    }
     pub(super) fn version(&self) -> u64 {
         self.version
     }
-
     pub(super) fn line_count(&self) -> usize {
-        self.lines.len()
+        self.rope.lines_len()
     }
-
     pub(super) fn len_bytes(&self) -> usize {
-        self.total_slot_bytes.saturating_sub(1)
+        self.rope.len()
     }
-
-    pub(super) fn line(&self, index: usize) -> &str {
-        self.lines.get(index).map(String::as_str).unwrap_or("")
+    pub(super) fn line(&self, index: usize) -> Cow<'_, str> {
+        Cow::from(self.rope.slice_line(index))
     }
-
-    pub(super) fn lines(&self) -> &[String] {
-        &self.lines
+    pub(super) fn line_len(&self, index: usize) -> usize {
+        self.rope.line_len(index)
     }
-
     pub(super) fn to_string_lossy_joined(&self) -> String {
-        let mut output = String::with_capacity(self.len_bytes());
-        for (idx, line) in self.lines.iter().enumerate() {
-            if idx > 0 {
-                output.push('\n');
-            }
-            output.push_str(line);
-        }
-        output
+        self.rope.to_string()
     }
-
     pub(super) fn line_start_byte(&self, line_idx: usize) -> usize {
-        let line_idx = line_idx.min(self.lines.len().saturating_sub(1));
-        let chunk = line_idx / CHUNK_LINES;
-        let mut offset: usize = self.chunk_bytes[..chunk].iter().sum();
-        let start = chunk * CHUNK_LINES;
-        for line in &self.lines[start..line_idx] {
-            offset += line.len() + 1;
-        }
-        offset
+        self.rope
+            .line_start_offset(line_idx.min(self.line_count().saturating_sub(1)))
     }
-
     pub(super) fn line_byte_range(&self, line_idx: usize) -> Range<usize> {
         let start = self.line_start_byte(line_idx);
-        start..start + self.line(line_idx).len()
+        start..start + self.line_len(line_idx)
     }
-
+    pub(super) fn line_full_range(&self, line_idx: usize) -> Range<usize> {
+        let idx = line_idx.min(self.line_count().saturating_sub(1));
+        let start = self.rope.line_start_offset(idx);
+        start..start + self.rope.line_len(idx) + usize::from(idx + 1 < self.line_count())
+    }
     pub(super) fn byte_to_line_col(&self, byte: usize) -> (usize, usize) {
-        let byte = byte.min(self.len_bytes());
-        let mut acc = 0usize;
-        let mut chunk_idx = 0usize;
-        while chunk_idx + 1 < self.chunk_bytes.len() && acc + self.chunk_bytes[chunk_idx] <= byte {
-            acc += self.chunk_bytes[chunk_idx];
-            chunk_idx += 1;
-        }
-        let mut line_idx = chunk_idx * CHUNK_LINES;
-        let chunk_end = ((chunk_idx + 1) * CHUNK_LINES).min(self.lines.len());
-        while line_idx + 1 < chunk_end && acc + self.lines[line_idx].len() < byte {
-            acc += self.lines[line_idx].len() + 1;
-            line_idx += 1;
-        }
-        let line = &self.lines[line_idx];
-        let col = clamp_char_boundary_floor(line, (byte - acc).min(line.len()));
-        (line_idx, col)
+        let p = self.rope.offset_to_point(byte.min(self.rope.len()));
+        (p.row, p.column)
     }
-
     pub(super) fn clamp_byte(&self, byte: usize) -> usize {
-        let (line, col) = self.byte_to_line_col(byte);
-        self.line_start_byte(line) + col
+        self.rope.floor_char_boundary(byte.min(self.rope.len()))
     }
-
     pub(super) fn slice_to_string(&self, range: Range<usize>) -> String {
-        let start = self.clamp_byte(range.start);
-        let end = self.clamp_byte(range.end.max(start));
-        if start == end {
-            return String::new();
+        let s = self.clamp_byte(range.start);
+        let e = self.clamp_byte(range.end.max(s));
+        if s == e {
+            String::new()
+        } else {
+            self.rope.slice(s..e).to_string()
         }
-        let (start_line, start_col) = self.byte_to_line_col(start);
-        let (end_line, end_col) = self.byte_to_line_col(end);
-        if start_line == end_line {
-            return self.lines[start_line][start_col..end_col].to_owned();
-        }
-        let mut out = String::with_capacity(end - start);
-        out.push_str(&self.lines[start_line][start_col..]);
-        for line in &self.lines[start_line + 1..end_line] {
-            out.push('\n');
-            out.push_str(line);
-        }
-        out.push('\n');
-        out.push_str(&self.lines[end_line][..end_col]);
-        out
     }
 
+    #[cfg(test)]
     pub(super) fn replace_range(&mut self, range: Range<usize>, replacement: &str) -> EditDelta {
-        let start = self.clamp_byte(range.start);
-        let end = self.clamp_byte(range.end.max(start));
-        let old_len = end - start;
-        let replacement = if replacement.contains("\r\n") {
-            std::borrow::Cow::Owned(replacement.replace("\r\n", "\n"))
-        } else {
-            std::borrow::Cow::Borrowed(replacement)
-        };
-        let new_len = replacement.len();
+        self.replace_normalized(range.start, range.end, &normalize_crlf(replacement))
+    }
+
+    fn replace_normalized(&mut self, start: usize, end: usize, normalized: &str) -> EditDelta {
+        let start = self.clamp_byte(start);
+        let end = self.clamp_byte(end.max(start));
+        let (old_len, new_len) = (end - start, normalized.len());
+        let start_line = self.byte_to_line_col(start).0;
         if old_len == 0 && new_len == 0 {
-            return EditDelta {
-                start,
-                old_len: 0,
-                new_len: 0,
-            };
+            return EditDelta::noop(start, start_line);
         }
-
-        let (start_line, start_col) = self.byte_to_line_col(start);
-        let (end_line, end_col) = self.byte_to_line_col(end);
-
-        if start_line == end_line && !replacement.contains('\n') {
-            // Fast path: single-line edit updates one chunk sum in O(1).
-            let line = &mut self.lines[start_line];
-            let before_len = line.len();
-            line.replace_range(start_col..end_col, &replacement);
-            let after_len = line.len();
-            let chunk = start_line / CHUNK_LINES;
-            self.chunk_bytes[chunk] = self.chunk_bytes[chunk] + after_len - before_len;
-            self.total_slot_bytes = self.total_slot_bytes + after_len - before_len;
+        let old_end_line = if old_len == 0 {
+            start_line
         } else {
-            let prefix = &self.lines[start_line][..start_col];
-            let suffix = &self.lines[end_line][end_col..];
-            let mut parts = replacement.split('\n');
-            let first_part = parts.next().unwrap_or("");
-            let mut new_lines = Vec::new();
-            let mut first = String::with_capacity(prefix.len() + first_part.len());
-            first.push_str(prefix);
-            first.push_str(first_part);
-            new_lines.push(first);
-            for part in parts {
-                new_lines.push(part.to_owned());
-            }
-            if let Some(last) = new_lines.last_mut() {
-                last.push_str(suffix);
-            }
-            self.lines.splice(start_line..=end_line, new_lines);
-            self.rebuild_chunks();
-        }
-
+            self.byte_to_line_col(end).0
+        };
+        self.rope.replace(start..end, normalized);
+        let new_end_line = if normalized.contains('\n') {
+            self.byte_to_line_col(start + new_len).0
+        } else {
+            start_line
+        };
         self.version = self.version.wrapping_add(1);
         EditDelta {
             start,
             old_len,
             new_len,
+            start_line,
+            old_end_line,
+            new_end_line,
         }
     }
 
     pub(super) fn prev_char_byte(&self, byte: usize) -> usize {
-        let (line_idx, col) = self.byte_to_line_col(byte);
-        if col > 0 {
-            let prev = self.lines[line_idx][..col]
-                .char_indices()
-                .next_back()
-                .map_or(0, |(idx, _)| idx);
-            self.line_start_byte(line_idx) + prev
-        } else if line_idx > 0 {
-            let prev_line = line_idx - 1;
-            self.line_start_byte(prev_line) + self.lines[prev_line].len()
-        } else {
+        let b = self.clamp_byte(byte);
+        if b == 0 {
             0
+        } else {
+            self.rope
+                .chars_at(b)
+                .reversed()
+                .next()
+                .map_or(0, |c| b - c.len_utf8())
         }
     }
 
     pub(super) fn next_char_byte(&self, byte: usize) -> usize {
-        let (line_idx, col) = self.byte_to_line_col(byte);
-        let line = &self.lines[line_idx];
-        if col < line.len() {
-            let ch_len = line[col..].chars().next().map_or(0, char::len_utf8);
-            self.line_start_byte(line_idx) + col + ch_len
-        } else if line_idx + 1 < self.lines.len() {
-            self.line_start_byte(line_idx + 1)
+        let b = self.clamp_byte(byte);
+        if b >= self.rope.len() {
+            self.rope.len()
         } else {
-            self.len_bytes()
+            self.rope
+                .chars_at(b)
+                .next()
+                .map_or(self.rope.len(), |c| b + c.len_utf8())
         }
     }
 
@@ -438,15 +361,13 @@ impl TextBuffer {
         let (line_idx, col) = self.byte_to_line_col(byte);
         if col == 0 {
             return if line_idx > 0 {
-                let prev = line_idx - 1;
-                self.line_start_byte(prev) + self.lines[prev].len()
+                self.line_byte_range(line_idx - 1).end
             } else {
                 0
             };
         }
-        let prefix = &self.lines[line_idx][..col];
-        let mut iter = prefix.char_indices().rev().peekable();
-        // Skip trailing whitespace first so Ctrl+Left lands on the start of the previous word.
+        let line = self.line(line_idx);
+        let mut iter = line[..col].char_indices().rev().peekable();
         while iter.peek().is_some_and(|&(_, ch)| ch.is_whitespace()) {
             iter.next();
         }
@@ -466,241 +387,171 @@ impl TextBuffer {
 
     pub(super) fn next_word_byte(&self, byte: usize) -> usize {
         let (line_idx, col) = self.byte_to_line_col(byte);
-        let line = &self.lines[line_idx];
+        let line = self.line(line_idx);
         if col >= line.len() {
-            return if line_idx + 1 < self.lines.len() {
+            return if line_idx + 1 < self.line_count() {
                 self.line_start_byte(line_idx + 1)
             } else {
                 self.len_bytes()
             };
         }
-        let suffix = &line[col..];
-        let mut iter = suffix.char_indices().peekable();
+        let mut iter = line[col..].char_indices().peekable();
         let Some(&(_, first)) = iter.peek() else {
             return self.line_start_byte(line_idx) + line.len();
         };
-        let target = char_class(first);
         let mut end = 0usize;
-        while let Some(&(idx, ch)) = iter.peek() {
-            if char_class(ch) != target {
-                break;
-            }
-            end = idx + ch.len_utf8();
-            iter.next();
-        }
-        // If we started on whitespace, also advance through the following word.
-        if target == CharClass::Whitespace
-            && let Some(&(_, next_first)) = iter.peek()
-        {
-            let next_target = char_class(next_first);
-            while let Some(&(idx, ch)) = iter.peek() {
-                if char_class(ch) != next_target {
-                    break;
+        let step_class =
+            |iter: &mut std::iter::Peekable<std::str::CharIndices<'_>>, target, end: &mut usize| {
+                while let Some(&(idx, ch)) = iter.peek() {
+                    if char_class(ch) != target {
+                        break;
+                    }
+                    *end = idx + ch.len_utf8();
+                    iter.next();
                 }
-                end = idx + ch.len_utf8();
-                iter.next();
-            }
+            };
+        let target = char_class(first);
+        step_class(&mut iter, target, &mut end);
+        if target == CharClass::Whitespace
+            && let Some(&(_, next)) = iter.peek()
+        {
+            step_class(&mut iter, char_class(next), &mut end);
         }
         self.line_start_byte(line_idx) + col + end
     }
 
     pub(super) fn word_range_at(&self, byte: usize) -> Range<usize> {
         let (line_idx, col) = self.byte_to_line_col(byte);
-        let line = &self.lines[line_idx];
-        let line_start = self.line_start_byte(line_idx);
+        let (line, line_start) = (self.line(line_idx), self.line_start_byte(line_idx));
         if line.is_empty() {
             return line_start..line_start;
         }
-        let probe_col = if col < line.len() {
+        let probe = if col < line.len() {
             col
         } else {
-            line.char_indices().next_back().map_or(0, |(idx, _)| idx)
+            line.char_indices().next_back().map_or(0, |(i, _)| i)
         };
-        let Some(ch) = line[probe_col..].chars().next() else {
+        let Some(ch) = line[probe..].chars().next() else {
             return line_start + col..line_start + col;
         };
         let target = char_class(ch);
-        let mut start = probe_col;
-        for (idx, prev) in line[..probe_col].char_indices().rev() {
-            if char_class(prev) != target {
-                break;
-            }
-            start = idx;
-        }
-        let mut end = probe_col + ch.len_utf8();
-        for (rel_idx, next) in line[end..].char_indices() {
+        let start = line[..probe]
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| char_class(c) == target)
+            .last()
+            .map_or(probe, |(i, _)| i);
+        let mut end = probe + ch.len_utf8();
+        for (rel, next) in line[end..].char_indices() {
             if char_class(next) != target {
                 break;
             }
-            end = probe_col + ch.len_utf8() + rel_idx + next.len_utf8();
+            end = probe + ch.len_utf8() + rel + next.len_utf8();
         }
         line_start + start..line_start + end
     }
 
-    pub(super) fn line_full_range(&self, line_idx: usize) -> Range<usize> {
-        let line_idx = line_idx.min(self.lines.len().saturating_sub(1));
-        let start = self.line_start_byte(line_idx);
-        let len = self.lines[line_idx].len();
-        let end = if line_idx + 1 < self.lines.len() {
-            start + len + 1
-        } else {
-            start + len
-        };
-        start..end
-    }
-
     pub(super) fn byte_to_position(&self, byte: usize) -> Position {
         let (line_idx, col_byte) = self.byte_to_line_col(byte);
-        let col_chars = self.lines[line_idx][..col_byte].chars().count();
         Position {
             line: line_idx as u32,
-            character: col_chars as u32,
+            character: self.line(line_idx)[..col_byte].chars().count() as u32,
         }
     }
 
     pub(super) fn position_to_byte(&self, position: Position) -> usize {
-        let line_idx = (position.line as usize).min(self.lines.len().saturating_sub(1));
-        let line = &self.lines[line_idx];
+        let line_idx = (position.line as usize).min(self.line_count().saturating_sub(1));
+        let line = self.line(line_idx);
         let col_byte = line
             .char_indices()
             .nth(position.character as usize)
-            .map_or(line.len(), |(idx, _)| idx);
-        self.line_start_byte(line_idx) + col_byte
+            .map_or(line.len(), |(i, _)| i);
+        self.rope.line_start_offset(line_idx) + col_byte
     }
 
     pub(super) fn byte_to_utf16(&self, byte: usize) -> usize {
-        let (target_line, target_col) = self.byte_to_line_col(byte);
-        let mut units = 0usize;
-        for line in &self.lines[..target_line] {
-            units += line.encode_utf16().count() + 1;
-        }
-        units += self.lines[target_line][..target_col].encode_utf16().count();
-        units
+        self.rope.offset_to_offset_utf16(self.clamp_byte(byte))
     }
-
     pub(super) fn utf16_to_byte(&self, target_utf16: usize) -> usize {
-        let mut units = 0usize;
-        for (idx, line) in self.lines.iter().enumerate() {
-            let line_units = line.encode_utf16().count();
-            if target_utf16 <= units + line_units {
-                let mut rem = target_utf16 - units;
-                let mut col = 0usize;
-                for ch in line.chars() {
-                    let ch_u16 = ch.len_utf16();
-                    if rem < ch_u16 {
-                        break;
-                    }
-                    rem -= ch_u16;
-                    col += ch.len_utf8();
-                }
-                return self.line_start_byte(idx) + col;
-            }
-            units += line_units;
-            if idx + 1 < self.lines.len() {
-                if target_utf16 == units + 1 {
-                    return self.line_start_byte(idx + 1);
-                }
-                units += 1;
-            }
-        }
-        self.len_bytes()
+        self.rope.offset_utf16_to_offset(target_utf16)
     }
 
-    /// Find a matching `()`, `[]`, or `{}` pair adjacent to `cursor_byte`.
-    /// Walks `(line_idx, col)` directly across lines in O(1) per character.
     pub(super) fn matching_bracket(&self, cursor_byte: usize) -> Option<(usize, usize)> {
         let try_at = |origin: usize| -> Option<(usize, usize)> {
-            let (mut line_idx, mut col) = self.byte_to_line_col(origin);
-            let ch = self.lines.get(line_idx)?.get(col..)?.chars().next()?;
+            let ch = self.rope.char_at(origin)?;
             let (open, close, forward) = bracket_pair(ch)?;
-            let mut depth = 1usize;
-            let mut scanned = 0usize;
-            let mut byte_pos = origin;
             if forward {
-                let first_len = ch.len_utf8();
-                col += first_len;
-                byte_pos += first_len;
-                while scanned < MAX_BRACKET_SCAN_BYTES {
-                    let line = &self.lines[line_idx];
-                    if col < line.len() {
-                        let c = line[col..].chars().next()?;
-                        let len = c.len_utf8();
-                        scanned += len;
-                        if c == open {
-                            depth += 1;
-                        } else if c == close {
-                            depth -= 1;
-                            if depth == 0 {
-                                return Some((origin, byte_pos));
-                            }
-                        }
-                        col += len;
-                        byte_pos += len;
-                    } else if line_idx + 1 < self.lines.len() {
-                        line_idx += 1;
-                        col = 0;
-                        byte_pos += 1; // newline
-                        scanned += 1;
-                    } else {
-                        break;
-                    }
-                }
+                scan_bracket(
+                    self.rope.chars_at(origin + ch.len_utf8()),
+                    origin + ch.len_utf8(),
+                    open,
+                    close,
+                    true,
+                )
+                .map(|p| (origin, p))
             } else {
-                while scanned < MAX_BRACKET_SCAN_BYTES && byte_pos > 0 {
-                    if col > 0 {
-                        let c = self.lines[line_idx][..col].chars().next_back()?;
-                        let len = c.len_utf8();
-                        col -= len;
-                        byte_pos -= len;
-                        scanned += len;
-                        if c == close {
-                            depth += 1;
-                        } else if c == open {
-                            depth -= 1;
-                            if depth == 0 {
-                                return Some((byte_pos, origin));
-                            }
-                        }
-                    } else if line_idx > 0 {
-                        line_idx -= 1;
-                        col = self.lines[line_idx].len();
-                        byte_pos -= 1; // newline
-                        scanned += 1;
-                    } else {
-                        break;
-                    }
-                }
+                scan_bracket(
+                    self.rope.chars_at(origin).reversed(),
+                    origin,
+                    close,
+                    open,
+                    false,
+                )
+                .map(|p| (p, origin))
             }
-            None
         };
+        let c = self.clamp_byte(cursor_byte);
+        (c > 0)
+            .then(|| try_at(self.prev_char_byte(c)))
+            .flatten()
+            .or_else(|| try_at(c))
+    }
 
-        if cursor_byte > 0 {
-            let prev = self.prev_char_byte(cursor_byte);
-            if let Some(found) = try_at(prev) {
-                return Some(found);
+    pub(super) fn count_chars_in_range(&self, range: Range<usize>) -> usize {
+        let s = self.clamp_byte(range.start);
+        let e = self.clamp_byte(range.end.max(s));
+        if s == e {
+            0
+        } else {
+            self.rope
+                .slice(s..e)
+                .chunks()
+                .map(|c| c.chars().count())
+                .sum()
+        }
+    }
+}
+
+fn scan_bracket(
+    chars: impl Iterator<Item = char>,
+    mut pos: usize,
+    same: char,
+    match_ch: char,
+    forward: bool,
+) -> Option<usize> {
+    let (mut depth, mut scanned) = (1usize, 0usize);
+    for c in chars {
+        let len = c.len_utf8();
+        if !forward {
+            pos -= len;
+        }
+        if c == same {
+            depth += 1;
+        } else if c == match_ch {
+            depth -= 1;
+            if depth == 0 {
+                return Some(pos);
             }
         }
-        try_at(cursor_byte)
+        if forward {
+            pos += len;
+        }
+        scanned += len;
+        if scanned >= MAX_BRACKET_SCAN_BYTES {
+            break;
+        }
     }
-
-    /// Count Unicode scalar values inside `range` without allocating a copy.
-    pub(super) fn count_chars_in_range(&self, range: Range<usize>) -> usize {
-        let start = self.clamp_byte(range.start);
-        let end = self.clamp_byte(range.end.max(start));
-        if start == end {
-            return 0;
-        }
-        let (start_line, start_col) = self.byte_to_line_col(start);
-        let (end_line, end_col) = self.byte_to_line_col(end);
-        if start_line == end_line {
-            return self.lines[start_line][start_col..end_col].chars().count();
-        }
-        let mut count = self.lines[start_line][start_col..].chars().count();
-        for line in &self.lines[start_line + 1..end_line] {
-            count += 1 + line.chars().count();
-        }
-        count + 1 + self.lines[end_line][..end_col].chars().count()
-    }
+    None
 }
 
 fn bracket_pair(ch: char) -> Option<(char, char, bool)> {
@@ -731,45 +582,36 @@ pub(super) fn clamp_char_boundary_ceil(text: &str, mut byte: usize) -> usize {
     byte
 }
 
-/// Expand tabs to visual spaces using exact tab stops. When the slice has no
-/// tabs, avoids allocating both the display string and the byte map.
-pub(super) fn expand_tabs(
-    line: &str,
-    tab_width: usize,
-) -> (std::borrow::Cow<'_, str>, Option<Vec<usize>>) {
-    let tab_width = tab_width.max(1);
+pub(super) fn expand_tabs(line: &str, tab_width: usize) -> (Cow<'_, str>, Option<Vec<usize>>) {
+    let tw = tab_width.max(1);
     if !line.contains('\t') {
-        return (std::borrow::Cow::Borrowed(line), None);
+        return (Cow::Borrowed(line), None);
     }
-    let mut out = String::with_capacity(line.len() + 16);
-    let mut map = vec![0usize; line.len() + 1];
-    let mut col_chars = 0usize;
+    let (mut out, mut map, mut col) = (
+        String::with_capacity(line.len() + 16),
+        vec![0usize; line.len() + 1],
+        0usize,
+    );
     for (byte_idx, ch) in line.char_indices() {
-        let out_start = out.len();
-        for slot in &mut map[byte_idx..byte_idx + ch.len_utf8()] {
-            *slot = out_start;
-        }
+        map[byte_idx..byte_idx + ch.len_utf8()].fill(out.len());
         if ch == '\t' {
-            let spaces = tab_width - (col_chars % tab_width);
+            let spaces = tw - (col % tw);
             for _ in 0..spaces {
                 out.push(' ');
             }
-            col_chars += spaces;
+            col += spaces;
         } else {
             out.push(ch);
-            col_chars += 1;
+            col += 1;
         }
     }
     map[line.len()] = out.len();
-    (std::borrow::Cow::Owned(out), Some(map))
+    (Cow::Owned(out), Some(map))
 }
 
 #[inline]
 pub(super) fn map_orig_to_exp(map: Option<&[usize]>, orig_byte: usize) -> usize {
-    match map {
-        Some(map) => map[orig_byte.min(map.len().saturating_sub(1))],
-        None => orig_byte,
-    }
+    map.map_or(orig_byte, |m| m[orig_byte.min(m.len().saturating_sub(1))])
 }
 
 pub(super) fn expanded_byte_to_original(
@@ -780,14 +622,15 @@ pub(super) fn expanded_byte_to_original(
     let Some(map) = map else {
         return clamp_char_boundary_floor(line, expanded_byte);
     };
-    // Binary search on monotonic `map` (O(log N) instead of O(N) linear scan).
-    let idx = map.partition_point(|&exp| exp < expanded_byte);
-    let upper = clamp_char_boundary_ceil(line, idx.min(line.len()));
+    let upper = clamp_char_boundary_ceil(
+        line,
+        map.partition_point(|&e| e < expanded_byte).min(line.len()),
+    );
     let lower = if upper > 0 {
         line[..upper]
             .char_indices()
             .next_back()
-            .map_or(0, |(pos, _)| pos)
+            .map_or(0, |(p, _)| p)
     } else {
         0
     };
@@ -798,39 +641,27 @@ pub(super) fn expanded_byte_to_original(
     }
 }
 
-/// Visual column (counting tabs to tab stops, other chars as 1) of `col_byte` in `line`.
 pub(super) fn visual_column(line: &str, col_byte: usize, tab_width: usize) -> usize {
-    let tab_width = tab_width.max(1);
-    let col_byte = clamp_char_boundary_floor(line, col_byte);
-    let mut col = 0usize;
-    for ch in line[..col_byte].chars() {
-        if ch == '\t' {
-            col += tab_width - (col % tab_width);
-        } else {
-            col += 1;
-        }
-    }
-    col
+    let tw = tab_width.max(1);
+    line[..clamp_char_boundary_floor(line, col_byte)]
+        .chars()
+        .fold(0usize, |col, ch| {
+            col + if ch == '\t' { tw - (col % tw) } else { 1 }
+        })
 }
 
-/// Byte offset in `line` whose visual column is closest to `target_col`.
 pub(super) fn byte_for_visual_column(line: &str, target_col: usize, tab_width: usize) -> usize {
-    let tab_width = tab_width.max(1);
-    let mut col = 0usize;
+    let (tw, mut col) = (tab_width.max(1), 0usize);
     for (byte_idx, ch) in line.char_indices() {
-        let width = if ch == '\t' {
-            tab_width - (col % tab_width)
-        } else {
-            1
-        };
-        if col + width > target_col {
-            return if target_col - col < (col + width) - target_col {
+        let w = if ch == '\t' { tw - (col % tw) } else { 1 };
+        if col + w > target_col {
+            return if target_col - col < (col + w) - target_col {
                 byte_idx
             } else {
                 byte_idx + ch.len_utf8()
             };
         }
-        col += width;
+        col += w;
     }
     line.len()
 }
@@ -839,18 +670,6 @@ enum PreparedQuery<'a> {
     Exact(&'a str),
     AsciiLower(Vec<u8>),
     UnicodeLower(Vec<char>),
-}
-
-impl<'a> PreparedQuery<'a> {
-    fn new(query: &'a str, case_sensitive: bool) -> Self {
-        if case_sensitive {
-            Self::Exact(query)
-        } else if query.is_ascii() {
-            Self::AsciiLower(query.bytes().map(|b| b.to_ascii_lowercase()).collect())
-        } else {
-            Self::UnicodeLower(query.chars().flat_map(char::to_lowercase).collect())
-        }
-    }
 }
 
 pub(super) fn find_matches(
@@ -862,17 +681,36 @@ pub(super) fn find_matches(
     if query.is_empty() {
         return Vec::new();
     }
-    let prepared = PreparedQuery::new(query, case_sensitive);
-    let mut matches = Vec::new();
+    let prepared = if case_sensitive {
+        PreparedQuery::Exact(query)
+    } else if query.is_ascii() {
+        PreparedQuery::AsciiLower(query.bytes().map(|b| b.to_ascii_lowercase()).collect())
+    } else {
+        PreparedQuery::UnicodeLower(query.chars().flat_map(char::to_lowercase).collect())
+    };
+    let (mut matches, mut lower_scratch) = (Vec::new(), Vec::new());
     if query.contains('\n') {
-        let full = buffer.to_string_lossy_joined();
-        collect_line_matches(&full, 0, &prepared, whole_word, &mut matches);
+        collect_line_matches(
+            &buffer.to_string_lossy_joined(),
+            0,
+            &prepared,
+            whole_word,
+            &mut lower_scratch,
+            &mut matches,
+        );
         return matches;
     }
-
     let mut line_start = 0usize;
-    for line in buffer.lines() {
-        collect_line_matches(line, line_start, &prepared, whole_word, &mut matches);
+    for slice in buffer.rope.iter_lines() {
+        let line = Cow::from(slice);
+        collect_line_matches(
+            &line,
+            line_start,
+            &prepared,
+            whole_word,
+            &mut lower_scratch,
+            &mut matches,
+        );
         if matches.len() >= MAX_SEARCH_MATCHES {
             break;
         }
@@ -881,130 +719,106 @@ pub(super) fn find_matches(
     matches
 }
 
+fn push_match(
+    haystack: &str,
+    base: usize,
+    start: usize,
+    end: usize,
+    whole_word: bool,
+    out: &mut Vec<Range<usize>>,
+) -> bool {
+    if whole_word
+        && !(haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| char_class(c) != CharClass::Word)
+            && haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| char_class(c) != CharClass::Word))
+    {
+        return false;
+    }
+    out.push(base + start..base + end);
+    true
+}
+
 fn collect_line_matches(
     haystack: &str,
-    base_offset: usize,
+    base: usize,
     prepared: &PreparedQuery<'_>,
     whole_word: bool,
+    lower_scratch: &mut Vec<(char, usize, usize)>,
     out: &mut Vec<Range<usize>>,
 ) {
     match prepared {
-        PreparedQuery::Exact(query) => {
-            if query.is_empty() || haystack.len() < query.len() {
-                return;
-            }
-            let mut cursor = 0usize;
-            while let Some(rel) = haystack[cursor..].find(query) {
-                let start = cursor + rel;
-                let end = start + query.len();
-                if !whole_word || is_whole_word_match(haystack, start, end) {
-                    out.push(base_offset + start..base_offset + end);
+        PreparedQuery::Exact(q) if haystack.len() >= q.len() => {
+            let (step, mut cur) = (q.chars().next().map_or(1, char::len_utf8), 0usize);
+            while let Some(rel) = haystack[cur..].find(q) {
+                let (s, e) = (cur + rel, cur + rel + q.len());
+                if push_match(haystack, base, s, e, whole_word, out) {
                     if out.len() >= MAX_SEARCH_MATCHES {
                         return;
                     }
-                    // Advance past the full non-overlapping match so Replace All stays sound.
-                    cursor = end;
+                    cur = e;
                 } else {
-                    cursor = start + query.chars().next().map_or(1, char::len_utf8);
+                    cur = s + step;
                 }
             }
         }
-        PreparedQuery::AsciiLower(needle) => {
-            let nlen = needle.len();
-            if nlen == 0 || haystack.len() < nlen {
-                return;
-            }
-            let bytes = haystack.as_bytes();
-            let first = needle[0];
-            let mut idx = 0usize;
-            while idx + nlen <= bytes.len() {
-                if bytes[idx].to_ascii_lowercase() == first
-                    && bytes[idx..idx + nlen]
+        PreparedQuery::AsciiLower(needle) if haystack.len() >= needle.len() => {
+            let (bytes, nlen, first, mut i) =
+                (haystack.as_bytes(), needle.len(), needle[0], 0usize);
+            while i + nlen <= bytes.len() {
+                if bytes[i].to_ascii_lowercase() == first
+                    && bytes[i..i + nlen]
                         .iter()
                         .zip(needle)
                         .all(|(h, n)| h.to_ascii_lowercase() == *n)
-                    && haystack.is_char_boundary(idx)
-                    && haystack.is_char_boundary(idx + nlen)
+                    && push_match(haystack, base, i, i + nlen, whole_word, out)
                 {
-                    let end = idx + nlen;
-                    if !whole_word || is_whole_word_match(haystack, idx, end) {
-                        out.push(base_offset + idx..base_offset + end);
-                        if out.len() >= MAX_SEARCH_MATCHES {
-                            return;
-                        }
-                        idx = end;
-                        continue;
+                    if out.len() >= MAX_SEARCH_MATCHES {
+                        return;
                     }
-                }
-                idx += 1;
-            }
-        }
-        PreparedQuery::UnicodeLower(needle) => {
-            if needle.is_empty() {
-                return;
-            }
-            let mut lower_chars: Vec<(char, usize, usize)> = Vec::with_capacity(haystack.len());
-            for (byte_idx, ch) in haystack.char_indices() {
-                let end = byte_idx + ch.len_utf8();
-                for lower in ch.to_lowercase() {
-                    lower_chars.push((lower, byte_idx, end));
-                }
-            }
-            if lower_chars.len() < needle.len() {
-                return;
-            }
-            let mut i = 0usize;
-            while i + needle.len() <= lower_chars.len() {
-                if lower_chars[i..i + needle.len()]
-                    .iter()
-                    .zip(needle)
-                    .all(|((ch, _, _), n)| ch == n)
-                {
-                    let start = lower_chars[i].1;
-                    let end = lower_chars[i + needle.len() - 1].2;
-                    if !whole_word || is_whole_word_match(haystack, start, end) {
-                        out.push(base_offset + start..base_offset + end);
-                        if out.len() >= MAX_SEARCH_MATCHES {
-                            return;
-                        }
-                        i += needle.len();
-                        continue;
-                    }
+                    i += nlen;
+                    continue;
                 }
                 i += 1;
             }
         }
-    }
-}
-
-fn is_whole_word_match(text: &str, start: usize, end: usize) -> bool {
-    let before_ok = text[..start]
-        .chars()
-        .next_back()
-        .is_none_or(|ch| char_class(ch) != CharClass::Word);
-    let after_ok = text[end..]
-        .chars()
-        .next()
-        .is_none_or(|ch| char_class(ch) != CharClass::Word);
-    before_ok && after_ok
-}
-
-pub(super) enum CommentSyntax {
-    Line(&'static str),
-    Block(&'static str, &'static str),
-}
-
-pub(super) fn comment_syntax(language: Option<&str>) -> Option<CommentSyntax> {
-    match language? {
-        "rust" | "javascript" | "typescript" | "tsx" | "go" | "c" | "cpp" | "csharp" | "java"
-        | "scala" | "swift" | "zig" | "proto" => Some(CommentSyntax::Line("//")),
-        "python" | "ruby" | "bash" | "toml" | "yaml" | "make" | "cmake" | "elixir" | "graphql" => {
-            Some(CommentSyntax::Line("#"))
+        PreparedQuery::UnicodeLower(needle) => {
+            lower_scratch.clear();
+            for (b, ch) in haystack.char_indices() {
+                let e = b + ch.len_utf8();
+                for lc in ch.to_lowercase() {
+                    lower_scratch.push((lc, b, e));
+                }
+            }
+            let (nlen, mut i) = (needle.len(), 0usize);
+            while i + nlen <= lower_scratch.len() {
+                if lower_scratch[i..i + nlen]
+                    .iter()
+                    .zip(needle)
+                    .all(|((c, _, _), n)| c == n)
+                    && push_match(
+                        haystack,
+                        base,
+                        lower_scratch[i].1,
+                        lower_scratch[i + nlen - 1].2,
+                        whole_word,
+                        out,
+                    )
+                {
+                    if out.len() >= MAX_SEARCH_MATCHES {
+                        return;
+                    }
+                    i += nlen;
+                    continue;
+                }
+                i += 1;
+            }
         }
-        "sql" => Some(CommentSyntax::Line("--")),
-        "css" => Some(CommentSyntax::Block("/*", "*/")),
-        "html" | "erb" | "ejs" | "markdown" => Some(CommentSyntax::Block("<!--", "-->")),
-        _ => None,
+        _ => {}
     }
 }
 
@@ -1048,53 +862,48 @@ impl EditorDoc {
         self.goal_column = None;
         self.undo.clear();
         self.redo.clear();
-        self.current_revision = self.next_revision;
-        self.next_revision = self.next_revision.wrapping_add(1);
+        self.current_revision = self.bump_revision();
         self.saved_revision = Some(self.current_revision);
         self.in_flight_save_revision = None;
+    }
+
+    fn bump_revision(&mut self) -> u64 {
+        let rev = self.next_revision;
+        self.next_revision = self.next_revision.wrapping_add(1);
+        rev
     }
 
     pub(super) fn revision(&self) -> u64 {
         self.current_revision
     }
-
-    pub(super) fn begin_save(&mut self, revision: u64) {
-        self.in_flight_save_revision = Some(revision);
+    pub(super) fn begin_save(&mut self, rev: u64) {
+        self.in_flight_save_revision = Some(rev);
     }
-
     pub(super) fn finish_save(&mut self, saved: Option<u64>) {
         self.in_flight_save_revision = None;
-        if let Some(revision) = saved {
-            self.saved_revision = Some(revision);
+        if let Some(rev) = saved {
+            self.saved_revision = Some(rev);
         }
     }
-
-    pub(super) fn mark_saved(&mut self, revision: u64) {
-        self.finish_save(Some(revision));
+    pub(super) fn mark_saved(&mut self, rev: u64) {
+        self.finish_save(Some(rev));
     }
-
     pub(super) fn is_dirty(&self) -> bool {
         self.saved_revision != Some(self.current_revision)
     }
-
     pub(super) fn cursor_position(&self) -> Position {
         self.buffer.byte_to_position(self.selection.head)
     }
-
-    pub(super) fn set_cursor_position(&mut self, position: Position) {
-        let byte = self.buffer.position_to_byte(position);
-        self.selection = Selection::caret(byte);
+    pub(super) fn set_cursor_position(&mut self, pos: Position) {
+        self.selection = Selection::caret(self.buffer.position_to_byte(pos));
         self.goal_column = None;
     }
-
     pub(super) fn selected_text(&self) -> String {
         self.buffer.slice_to_string(self.selection.range())
     }
-
     pub(super) fn selected_char_count(&self) -> usize {
         self.buffer.count_chars_in_range(self.selection.range())
     }
-
     pub(super) fn select_all(&mut self) {
         self.selection = Selection {
             anchor: 0,
@@ -1102,20 +911,49 @@ impl EditorDoc {
         };
         self.goal_column = None;
     }
-
     pub(super) fn select_line(&mut self) {
-        let (line_idx, _) = self.buffer.byte_to_line_col(self.selection.head);
-        let range = self.buffer.line_full_range(line_idx);
+        let r = self
+            .buffer
+            .line_full_range(self.buffer.byte_to_line_col(self.selection.head).0);
         self.selection = Selection {
-            anchor: range.start,
-            head: range.end,
+            anchor: r.start,
+            head: r.end,
         };
         self.goal_column = None;
     }
-
     pub(super) fn collapse_selection(&mut self) {
         self.selection = Selection::caret(self.selection.head);
         self.goal_column = None;
+    }
+    fn clamp_selection(&self, s: Selection) -> Selection {
+        Selection {
+            anchor: self.buffer.clamp_byte(s.anchor),
+            head: self.buffer.clamp_byte(s.head),
+        }
+    }
+
+    fn push_undo(
+        &mut self,
+        changes: Vec<TextChange>,
+        before_selection: Selection,
+        kind: EditKind,
+        timestamp: Instant,
+    ) {
+        let (revision_before, revision_after) = (self.current_revision, self.bump_revision());
+        self.current_revision = revision_after;
+        self.undo.push(UndoEntry {
+            changes,
+            before_selection,
+            after_selection: self.selection,
+            kind,
+            timestamp,
+            revision_before,
+            revision_after,
+        });
+        if self.undo.len() > MAX_HISTORY_ENTRIES {
+            let overflow = self.undo.len() - MAX_HISTORY_ENTRIES;
+            self.undo.drain(0..overflow);
+        }
     }
 
     fn record_single_edit(
@@ -1129,26 +967,15 @@ impl EditorDoc {
         let start = self.buffer.clamp_byte(range.start);
         let end = self.buffer.clamp_byte(range.end.max(start));
         let old_text = self.buffer.slice_to_string(start..end);
-        let normalized_new = if replacement.contains("\r\n") {
-            replacement.replace("\r\n", "\n")
-        } else {
-            replacement.to_owned()
-        };
-        if old_text == normalized_new {
-            self.selection = after_selection;
-            return EditDelta {
-                start,
-                old_len: 0,
-                new_len: 0,
-            };
+        let new_text = normalize_crlf(replacement);
+        if old_text == new_text.as_ref() {
+            self.selection = self.clamp_selection(after_selection);
+            return EditDelta::noop(start, self.buffer.byte_to_line_col(start).0);
         }
 
         let before_selection = self.selection;
-        let delta = self.buffer.replace_range(start..end, &normalized_new);
-        self.selection = Selection {
-            anchor: self.buffer.clamp_byte(after_selection.anchor),
-            head: self.buffer.clamp_byte(after_selection.head),
-        };
+        let delta = self.buffer.replace_normalized(start, end, &new_text);
+        self.selection = self.clamp_selection(after_selection);
         self.goal_column = None;
         self.redo.clear();
 
@@ -1158,86 +985,63 @@ impl EditorDoc {
             && self.saved_revision != Some(self.current_revision)
             && self.in_flight_save_revision != Some(self.current_revision)
             && self.undo.last().is_some_and(|last| {
-                if last.kind != kind || now.duration_since(last.timestamp) > COALESCE_WINDOW {
-                    return false;
-                }
-                if last.changes.len() != 1 {
-                    return false;
-                }
-                let prev = &last.changes[0];
-                match kind {
-                    EditKind::Insert => {
-                        old_text.is_empty()
-                            && !normalized_new.contains('\n')
-                            && normalized_new.len() <= 4
-                            && start == prev.start + prev.new_text.len()
+                last.kind == kind
+                    && now.duration_since(last.timestamp) <= COALESCE_WINDOW
+                    && last.changes.len() == 1
+                    && match kind {
+                        EditKind::Insert => {
+                            old_text.is_empty()
+                                && !new_text.contains('\n')
+                                && new_text.len() <= 4
+                                && start == last.changes[0].start + last.changes[0].new_text.len()
+                        }
+                        EditKind::DeleteBack => {
+                            new_text.is_empty()
+                                && last.changes[0].new_text.is_empty()
+                                && !old_text.contains('\n')
+                                && old_text.len() <= 4
+                                && end == last.changes[0].start
+                        }
+                        EditKind::DeleteForward => {
+                            new_text.is_empty()
+                                && last.changes[0].new_text.is_empty()
+                                && !old_text.contains('\n')
+                                && old_text.len() <= 4
+                                && start == last.changes[0].start
+                        }
+                        EditKind::Other => false,
                     }
-                    EditKind::DeleteBack => {
-                        normalized_new.is_empty()
-                            && prev.new_text.is_empty()
-                            && !old_text.contains('\n')
-                            && old_text.len() <= 4
-                            && end == prev.start
-                    }
-                    EditKind::DeleteForward => {
-                        normalized_new.is_empty()
-                            && prev.new_text.is_empty()
-                            && !old_text.contains('\n')
-                            && old_text.len() <= 4
-                            && start == prev.start
-                    }
-                    EditKind::Other => false,
-                }
             });
 
-        if can_coalesce && let Some(last) = self.undo.last_mut() {
+        if can_coalesce && !self.undo.is_empty() {
+            let rev = self.bump_revision();
+            self.current_revision = rev;
+            let last = self.undo.last_mut().expect("checked non-empty");
             let prev = &mut last.changes[0];
             match kind {
-                EditKind::Insert => {
-                    prev.new_text.push_str(&normalized_new);
-                }
+                EditKind::Insert => prev.new_text.push_str(&new_text),
                 EditKind::DeleteBack => {
                     prev.start = start;
                     prev.old_text.insert_str(0, &old_text);
                 }
-                EditKind::DeleteForward => {
-                    prev.old_text.push_str(&old_text);
-                }
+                EditKind::DeleteForward => prev.old_text.push_str(&old_text),
                 EditKind::Other => {}
             }
             last.after_selection = self.selection;
             last.timestamp = now;
-            // Bump revision so a save that captured the earlier coalesced state
-            // stays distinct from this newer text.
-            let next_rev = self.next_revision;
-            self.next_revision = self.next_revision.wrapping_add(1);
-            self.current_revision = next_rev;
-            last.revision_after = next_rev;
+            last.revision_after = rev;
             return delta;
         }
-
-        let revision_before = self.current_revision;
-        let revision_after = self.next_revision;
-        self.next_revision = self.next_revision.wrapping_add(1);
-        self.current_revision = revision_after;
-
-        self.undo.push(UndoEntry {
-            changes: vec![TextChange {
+        self.push_undo(
+            vec![TextChange {
                 start,
                 old_text,
-                new_text: normalized_new,
+                new_text: new_text.into_owned(),
             }],
             before_selection,
-            after_selection: self.selection,
             kind,
-            timestamp: now,
-            revision_before,
-            revision_after,
-        });
-        if self.undo.len() > MAX_HISTORY_ENTRIES {
-            let overflow = self.undo.len() - MAX_HISTORY_ENTRIES;
-            self.undo.drain(0..overflow);
-        }
+            now,
+        );
         delta
     }
 
@@ -1246,274 +1050,210 @@ impl EditorDoc {
         edits: Vec<(Range<usize>, String)>,
         after_selection: Selection,
     ) -> Vec<EditDelta> {
-        if edits.is_empty() {
-            return Vec::new();
-        }
         let before_selection = self.selection;
-        let mut changes = Vec::with_capacity(edits.len());
-        let mut deltas = Vec::with_capacity(edits.len());
+        let (mut changes, mut deltas) = (
+            Vec::with_capacity(edits.len()),
+            Vec::with_capacity(edits.len()),
+        );
         for (range, replacement) in edits {
             let start = self.buffer.clamp_byte(range.start);
             let end = self.buffer.clamp_byte(range.end.max(start));
             let old_text = self.buffer.slice_to_string(start..end);
-            let new_text = if replacement.contains("\r\n") {
-                replacement.replace("\r\n", "\n")
-            } else {
-                replacement
-            };
-            if old_text == new_text {
-                continue;
+            let new_text = normalize_crlf(&replacement).into_owned();
+            if old_text != new_text {
+                deltas.push(self.buffer.replace_normalized(start, end, &new_text));
+                changes.push(TextChange {
+                    start,
+                    old_text,
+                    new_text,
+                });
             }
-            let delta = self.buffer.replace_range(start..end, &new_text);
-            deltas.push(delta);
-            changes.push(TextChange {
-                start,
-                old_text,
-                new_text,
-            });
         }
-        if changes.is_empty() {
-            return deltas;
-        }
-        self.selection = Selection {
-            anchor: self.buffer.clamp_byte(after_selection.anchor),
-            head: self.buffer.clamp_byte(after_selection.head),
-        };
-        self.goal_column = None;
-        self.redo.clear();
-        let revision_before = self.current_revision;
-        let revision_after = self.next_revision;
-        self.next_revision = self.next_revision.wrapping_add(1);
-        self.current_revision = revision_after;
-        self.undo.push(UndoEntry {
-            changes,
-            before_selection,
-            after_selection: self.selection,
-            kind: EditKind::Other,
-            timestamp: Instant::now(),
-            revision_before,
-            revision_after,
-        });
-        if self.undo.len() > MAX_HISTORY_ENTRIES {
-            let overflow = self.undo.len() - MAX_HISTORY_ENTRIES;
-            self.undo.drain(0..overflow);
+        if !changes.is_empty() {
+            self.selection = self.clamp_selection(after_selection);
+            self.goal_column = None;
+            self.redo.clear();
+            self.push_undo(changes, before_selection, EditKind::Other, Instant::now());
         }
         deltas
     }
 
     pub(super) fn insert_text(&mut self, text: &str, force_new_group: bool) -> EditDelta {
-        let range = self.selection.range();
-        let normalized_len = if text.contains("\r\n") {
-            text.replace("\r\n", "\n").len()
+        let (range, norm) = (self.selection.range(), normalize_crlf(text));
+        let kind = if !force_new_group && !norm.contains('\n') && norm.len() <= 4 {
+            EditKind::Insert
         } else {
-            text.len()
+            EditKind::Other
         };
-        let new_head = range.start + normalized_len;
-        let kind = if !force_new_group && !text.contains('\n') && text.len() <= 4 {
+        self.record_single_edit(
+            range.clone(),
+            &norm,
+            Selection::caret(range.start + norm.len()),
+            kind,
+            force_new_group,
+        )
+    }
+
+    pub(super) fn replace_range_for_ime(&mut self, range: Range<usize>, text: &str) -> EditDelta {
+        let (norm, start) = (normalize_crlf(text), self.buffer.clamp_byte(range.start));
+        let kind = if !norm.contains('\n') && norm.len() <= 4 {
             EditKind::Insert
         } else {
             EditKind::Other
         };
         self.record_single_edit(
             range,
-            text,
-            Selection::caret(new_head),
+            &norm,
+            Selection::caret(start + norm.len()),
             kind,
-            force_new_group,
+            false,
         )
-    }
-
-    pub(super) fn replace_range_for_ime(
-        &mut self,
-        range: Range<usize>,
-        text: &str,
-        new_cursor: usize,
-    ) -> EditDelta {
-        let kind = if !text.contains('\n') && text.len() <= 4 {
-            EditKind::Insert
-        } else {
-            EditKind::Other
-        };
-        self.record_single_edit(range, text, Selection::caret(new_cursor), kind, false)
     }
 
     pub(super) fn insert_newline_auto_indent(&mut self) -> EditDelta {
         let range = self.selection.range();
         let (line_idx, col) = self.buffer.byte_to_line_col(range.start);
         let line = self.buffer.line(line_idx);
-        let leading: String = line
-            .chars()
-            .take_while(|&ch| ch == ' ' || ch == '\t')
-            .collect();
-        let before_cursor = line[..col].trim_end();
-        let after_cursor = if range.is_empty() {
-            line[col..].trim_start()
-        } else {
-            ""
-        };
-        let opens_block = before_cursor.ends_with('{')
-            || before_cursor.ends_with('[')
-            || before_cursor.ends_with('(')
-            || before_cursor.ends_with(':');
+        let ws = leading_ws_bytes(&line);
+        let (leading, before, after) = (
+            &line[..ws],
+            line[..col].trim_end(),
+            if range.is_empty() {
+                line[col..].trim_start()
+            } else {
+                ""
+            },
+        );
+        let unit = self.indent.unit();
         let closes_pair = matches!(
-            (
-                before_cursor.chars().next_back(),
-                after_cursor.chars().next()
-            ),
+            (before.chars().next_back(), after.chars().next()),
             (Some('{'), Some('}')) | (Some('['), Some(']')) | (Some('('), Some(')'))
         );
-
-        let indent_unit = self.indent.unit();
-        if closes_pair {
-            let inner = format!("{leading}{indent_unit}");
-            let inserted = format!("\n{inner}\n{leading}");
-            let caret = range.start + 1 + inner.len();
-            self.record_single_edit(
-                range,
-                &inserted,
-                Selection::caret(caret),
-                EditKind::Other,
-                true,
+        let (inserted, caret) = if closes_pair {
+            let inner = format!("{leading}{unit}");
+            (
+                format!("\n{inner}\n{leading}"),
+                range.start + 1 + inner.len(),
             )
-        } else if opens_block {
-            let inserted = format!("\n{leading}{indent_unit}");
-            let caret = range.start + inserted.len();
-            self.record_single_edit(
-                range,
-                &inserted,
-                Selection::caret(caret),
-                EditKind::Other,
-                true,
-            )
+        } else if before.ends_with(['{', '[', '(', ':']) {
+            let s = format!("\n{leading}{unit}");
+            let len = s.len();
+            (s, range.start + len)
         } else {
-            // Trim leading indent to no longer than the cursor column so pressing
-            // Enter inside leading whitespace doesn't duplicate spaces.
-            let prefix_ws = leading.len().min(col);
-            let inserted = format!("\n{}", &leading[..prefix_ws]);
-            let caret = range.start + inserted.len();
-            self.record_single_edit(
-                range,
-                &inserted,
-                Selection::caret(caret),
-                EditKind::Other,
-                true,
-            )
-        }
-    }
-
-    pub(super) fn backspace(&mut self) -> EditDelta {
-        if !self.selection.is_empty() {
-            let range = self.selection.range();
-            return self.record_single_edit(
-                range.clone(),
-                "",
-                Selection::caret(range.start),
-                EditKind::Other,
-                true,
-            );
-        }
-        let head = self.selection.head;
-        if head == 0 {
-            return EditDelta {
-                start: 0,
-                old_len: 0,
-                new_len: 0,
-            };
-        }
-        // Smart space-indent backspace: if everything before the caret on this
-        // line is spaces and we're using space indentation, delete back to the
-        // previous tab stop.
-        let (line_idx, col) = self.buffer.byte_to_line_col(head);
-        let line = self.buffer.line(line_idx);
-        let delete_start =
-            if !self.indent.use_tabs && col > 0 && line[..col].bytes().all(|b| b == b' ') {
-                let step = col % self.indent.width;
-                let count = if step == 0 { self.indent.width } else { step };
-                head.saturating_sub(count.min(col))
-            } else {
-                self.buffer.prev_char_byte(head)
-            };
-        let kind = if head - delete_start <= 4 {
-            EditKind::DeleteBack
-        } else {
-            EditKind::Other
+            let s = format!("\n{}", &leading[..ws.min(col)]);
+            let len = s.len();
+            (s, range.start + len)
         };
+        drop(line);
         self.record_single_edit(
-            delete_start..head,
-            "",
-            Selection::caret(delete_start),
-            kind,
-            false,
-        )
-    }
-
-    pub(super) fn delete_forward(&mut self) -> EditDelta {
-        if !self.selection.is_empty() {
-            let range = self.selection.range();
-            return self.record_single_edit(
-                range.clone(),
-                "",
-                Selection::caret(range.start),
-                EditKind::Other,
-                true,
-            );
-        }
-        let head = self.selection.head;
-        if head >= self.buffer.len_bytes() {
-            return EditDelta {
-                start: head,
-                old_len: 0,
-                new_len: 0,
-            };
-        }
-        let next = self.buffer.next_char_byte(head);
-        self.record_single_edit(
-            head..next,
-            "",
-            Selection::caret(head),
-            EditKind::DeleteForward,
-            false,
-        )
-    }
-
-    pub(super) fn delete_word_left(&mut self) -> EditDelta {
-        if !self.selection.is_empty() {
-            return self.backspace();
-        }
-        let head = self.selection.head;
-        let start = self.buffer.prev_word_byte(head);
-        self.record_single_edit(
-            start..head,
-            "",
-            Selection::caret(start),
+            range,
+            &inserted,
+            Selection::caret(caret),
             EditKind::Other,
             true,
         )
     }
 
-    pub(super) fn delete_word_right(&mut self) -> EditDelta {
+    fn delete_or(
+        &mut self,
+        span_fn: impl FnOnce(&Self) -> Option<(usize, usize, EditKind, bool)>,
+    ) -> EditDelta {
         if !self.selection.is_empty() {
-            return self.delete_forward();
+            let r = self.selection.range();
+            return self.record_single_edit(
+                r.clone(),
+                "",
+                Selection::caret(r.start),
+                EditKind::Other,
+                true,
+            );
         }
-        let head = self.selection.head;
-        let end = self.buffer.next_word_byte(head);
-        self.record_single_edit(head..end, "", Selection::caret(head), EditKind::Other, true)
+        match span_fn(self) {
+            Some((s, e, kind, force)) => {
+                self.record_single_edit(s..e, "", Selection::caret(s), kind, force)
+            }
+            None => EditDelta::noop(
+                self.selection.head,
+                self.buffer.byte_to_line_col(self.selection.head).0,
+            ),
+        }
+    }
+
+    pub(super) fn backspace(&mut self) -> EditDelta {
+        self.delete_or(|doc| {
+            let head = doc.selection.head;
+            if head == 0 {
+                return None;
+            }
+            let (line_idx, col) = doc.buffer.byte_to_line_col(head);
+            let start = if !doc.indent.use_tabs
+                && col > 0
+                && doc.buffer.line(line_idx)[..col].bytes().all(|b| b == b' ')
+            {
+                let step = col % doc.indent.width;
+                head.saturating_sub((if step == 0 { doc.indent.width } else { step }).min(col))
+            } else {
+                doc.buffer.prev_char_byte(head)
+            };
+            Some((
+                start,
+                head,
+                if head - start <= 4 {
+                    EditKind::DeleteBack
+                } else {
+                    EditKind::Other
+                },
+                false,
+            ))
+        })
+    }
+
+    pub(super) fn delete_forward(&mut self) -> EditDelta {
+        self.delete_or(|doc| {
+            let head = doc.selection.head;
+            (head < doc.buffer.len_bytes()).then(|| {
+                (
+                    head,
+                    doc.buffer.next_char_byte(head),
+                    EditKind::DeleteForward,
+                    false,
+                )
+            })
+        })
+    }
+
+    pub(super) fn delete_word_left(&mut self) -> EditDelta {
+        self.delete_or(|doc| {
+            Some((
+                doc.buffer.prev_word_byte(doc.selection.head),
+                doc.selection.head,
+                EditKind::Other,
+                true,
+            ))
+        })
+    }
+
+    pub(super) fn delete_word_right(&mut self) -> EditDelta {
+        self.delete_or(|doc| {
+            Some((
+                doc.selection.head,
+                doc.buffer.next_word_byte(doc.selection.head),
+                EditKind::Other,
+                true,
+            ))
+        })
     }
 
     pub(super) fn delete_lines(&mut self) -> EditDelta {
-        let (first_line, last_line) = self.selected_line_bounds();
-        let line_count = self.buffer.line_count();
-        let start = if first_line > 0 && last_line + 1 == line_count {
-            self.buffer.line_start_byte(first_line) - 1
-        } else {
-            self.buffer.line_start_byte(first_line)
-        };
-        let end = if last_line + 1 < line_count {
-            self.buffer.line_start_byte(last_line + 1)
+        let ((first, last), count) = (self.selected_line_bounds(), self.buffer.line_count());
+        let start =
+            self.buffer.line_start_byte(first) - usize::from(first > 0 && last + 1 == count);
+        let end = if last + 1 < count {
+            self.buffer.line_start_byte(last + 1)
         } else {
             self.buffer.len_bytes()
         };
-        let target_line = first_line.min(line_count.saturating_sub(last_line - first_line + 2));
+        let target_line = first.min(count.saturating_sub(last - first + 2));
         let delta = self.record_single_edit(
             start..end,
             "",
@@ -1521,209 +1261,160 @@ impl EditorDoc {
             EditKind::Other,
             true,
         );
-        let new_byte = self
-            .buffer
-            .line_start_byte(target_line.min(self.buffer.line_count() - 1));
-        self.selection = Selection::caret(new_byte);
-        if let Some(last) = self.undo.last_mut() {
-            last.after_selection = self.selection;
+        self.selection = Selection::caret(
+            self.buffer
+                .line_start_byte(target_line.min(self.buffer.line_count() - 1)),
+        );
+        if let Some(entry) = self.undo.last_mut() {
+            entry.after_selection = self.selection;
         }
         delta
     }
 
-    pub(super) fn indent_selection(&mut self) -> Vec<EditDelta> {
-        let (first_line, last_line) = self.selected_line_bounds();
-        if self.selection.is_empty() || first_line == last_line {
-            if !self.selection.is_empty() && first_line == last_line {
-                // Single-line selection covering the whole line indents the line;
-                // partial selection replaces with tab/spaces.
-                let line_range = self.buffer.line_byte_range(first_line);
-                if self.selection.start() == line_range.start
-                    && self.selection.end() >= line_range.end
-                {
-                    return self.indent_lines(first_line, last_line);
+    fn edit_selected_lines(
+        &mut self,
+        first_line: usize,
+        last_line: usize,
+        mut make_edit: impl FnMut(usize, &str) -> Option<(usize, usize, Cow<'static, str>)>,
+    ) -> Vec<EditDelta> {
+        let (old_sel, mut a_delta, mut h_delta, mut edits) =
+            (self.selection, 0isize, 0isize, Vec::new());
+        for line_idx in (first_line..=last_line).rev() {
+            let line = self.buffer.line(line_idx);
+            let Some((col, rem, ins)) = make_edit(line_idx, &line) else {
+                continue;
+            };
+            let pos = self.buffer.line_start_byte(line_idx) + col;
+            if rem > 0 {
+                if old_sel.anchor > pos {
+                    a_delta -= rem.min(old_sel.anchor - pos) as isize;
+                }
+                if old_sel.head > pos {
+                    h_delta -= rem.min(old_sel.head - pos) as isize;
                 }
             }
+            if !ins.is_empty() {
+                if old_sel.anchor >= pos {
+                    a_delta += ins.len() as isize;
+                }
+                if old_sel.head >= pos {
+                    h_delta += ins.len() as isize;
+                }
+            }
+            edits.push((pos..pos + rem, ins.into_owned()));
+        }
+        let after = Selection {
+            anchor: (old_sel.anchor as isize + a_delta).max(0) as usize,
+            head: (old_sel.head as isize + h_delta).max(0) as usize,
+        };
+        self.apply_batch_edits(edits, after)
+    }
+
+    pub(super) fn indent_selection(&mut self) -> Vec<EditDelta> {
+        let (first, last) = self.selected_line_bounds();
+        let whole_line = !self.selection.is_empty() && first == last && {
+            let lr = self.buffer.line_byte_range(first);
+            self.selection.start() == lr.start && self.selection.end() >= lr.end
+        };
+        if (self.selection.is_empty() || first == last) && !whole_line {
             let text = if self.indent.use_tabs {
-                "\t".to_owned()
+                Cow::Borrowed("\t")
             } else {
-                let (line_idx, col) = self.buffer.byte_to_line_col(self.selection.start());
-                let vis = visual_column(self.buffer.line(line_idx), col, self.indent.width);
-                let spaces = self.indent.width - (vis % self.indent.width);
-                " ".repeat(spaces)
+                let (li, col) = self.buffer.byte_to_line_col(self.selection.start());
+                let vis = visual_column(&self.buffer.line(li), col, self.indent.width);
+                Cow::Owned(" ".repeat(self.indent.width - (vis % self.indent.width)))
             };
             return vec![self.insert_text(&text, true)];
         }
-        self.indent_lines(first_line, last_line)
-    }
-
-    fn indent_lines(&mut self, first_line: usize, last_line: usize) -> Vec<EditDelta> {
         let unit = self.indent.unit();
-        let unit_len = unit.len();
-        let old_sel = self.selection;
-        let mut edits = Vec::new();
-        let mut added_before_anchor = 0usize;
-        let mut added_before_head = 0usize;
-        for line_idx in (first_line..=last_line).rev() {
-            if self.buffer.line(line_idx).is_empty() && first_line != last_line {
-                continue;
-            }
-            let line_start = self.buffer.line_start_byte(line_idx);
-            if line_start <= old_sel.anchor {
-                added_before_anchor += unit_len;
-            }
-            if line_start <= old_sel.head {
-                added_before_head += unit_len;
-            }
-            edits.push((line_start..line_start, unit.clone()));
-        }
-        let after = Selection {
-            anchor: old_sel.anchor + added_before_anchor,
-            head: old_sel.head + added_before_head,
-        };
-        self.apply_batch_edits(edits, after)
+        self.edit_selected_lines(first, last, |_, line| {
+            (!(line.is_empty() && first != last)).then(|| (0, 0, unit.clone()))
+        })
     }
 
     pub(super) fn outdent_selection(&mut self) -> Vec<EditDelta> {
-        let (first_line, last_line) = self.selected_line_bounds();
-        let old_sel = self.selection;
-        let mut edits = Vec::new();
-        let mut removed_before_anchor = 0usize;
-        let mut removed_before_head = 0usize;
-        for line_idx in (first_line..=last_line).rev() {
-            let line = self.buffer.line(line_idx);
-            let remove_len = if line.starts_with('\t') {
+        let ((first, last), width) = (self.selected_line_bounds(), self.indent.width);
+        self.edit_selected_lines(first, last, |_, line| {
+            let n = if line.starts_with('\t') {
                 1
             } else {
-                line.bytes()
-                    .take(self.indent.width)
-                    .take_while(|&b| b == b' ')
-                    .count()
+                line.bytes().take(width).take_while(|&b| b == b' ').count()
             };
-            if remove_len == 0 {
-                continue;
-            }
-            let line_start = self.buffer.line_start_byte(line_idx);
-            if old_sel.anchor > line_start {
-                removed_before_anchor += remove_len.min(old_sel.anchor - line_start);
-            }
-            if old_sel.head > line_start {
-                removed_before_head += remove_len.min(old_sel.head - line_start);
-            }
-            edits.push((line_start..line_start + remove_len, String::new()));
-        }
-        let after = Selection {
-            anchor: old_sel.anchor.saturating_sub(removed_before_anchor),
-            head: old_sel.head.saturating_sub(removed_before_head),
-        };
-        self.apply_batch_edits(edits, after)
+            (n > 0).then_some((0, n, Cow::Borrowed("")))
+        })
     }
 
     pub(super) fn toggle_comment(&mut self, language: Option<&str>) -> Vec<EditDelta> {
-        let Some(syntax) = comment_syntax(language) else {
+        let Some(syntax) = language.and_then(language_spec).and_then(|s| s.comment) else {
             return Vec::new();
         };
-        let (first_line, last_line) = self.selected_line_bounds();
+        let (first, last) = self.selected_line_bounds();
         match syntax {
             CommentSyntax::Line(prefix) => {
-                let mut min_indent = usize::MAX;
-                let mut all_commented = true;
-                let mut has_non_empty = false;
-                for line_idx in first_line..=last_line {
-                    let line = self.buffer.line(line_idx);
+                let (mut min_indent, mut all_commented, mut has_non_empty) =
+                    (usize::MAX, true, false);
+                for li in first..=last {
+                    let line = self.buffer.line(li);
                     if line.trim().is_empty() {
                         continue;
                     }
                     has_non_empty = true;
-                    let indent = line
-                        .bytes()
-                        .take_while(|&b| b == b' ' || b == b'\t')
-                        .count();
+                    let indent = leading_ws_bytes(&line);
                     min_indent = min_indent.min(indent);
-                    if !line[indent..].starts_with(prefix) {
-                        all_commented = false;
-                    }
+                    all_commented &= line[indent..].starts_with(prefix);
                 }
                 if !has_non_empty {
-                    min_indent = 0;
-                    all_commented = false;
+                    (min_indent, all_commented) = (0, false);
                 }
-                let old_sel = self.selection;
-                let mut anchor_delta: isize = 0;
-                let mut head_delta: isize = 0;
-                let mut edits = Vec::new();
-                for line_idx in (first_line..=last_line).rev() {
-                    let line = self.buffer.line(line_idx);
+                self.edit_selected_lines(first, last, |_, line| {
                     if has_non_empty && line.trim().is_empty() {
-                        continue;
+                        return None;
                     }
-                    let line_start = self.buffer.line_start_byte(line_idx);
                     if all_commented {
-                        let indent = line
-                            .bytes()
-                            .take_while(|&b| b == b' ' || b == b'\t')
-                            .count();
-                        let after_prefix = indent + prefix.len();
-                        let remove_len = if line.as_bytes().get(after_prefix) == Some(&b' ') {
-                            prefix.len() + 1
-                        } else {
-                            prefix.len()
-                        };
-                        let edit_pos = line_start + indent;
-                        if old_sel.anchor > edit_pos {
-                            anchor_delta -= remove_len.min(old_sel.anchor - edit_pos) as isize;
-                        }
-                        if old_sel.head > edit_pos {
-                            head_delta -= remove_len.min(old_sel.head - edit_pos) as isize;
-                        }
-                        edits.push((edit_pos..edit_pos + remove_len, String::new()));
+                        let indent = leading_ws_bytes(line);
+                        let sp =
+                            usize::from(line.as_bytes().get(indent + prefix.len()) == Some(&b' '));
+                        Some((indent, prefix.len() + sp, Cow::Borrowed("")))
                     } else {
-                        let insert_pos = line_start + min_indent.min(line.len());
-                        let inserted = format!("{prefix} ");
-                        if old_sel.anchor >= insert_pos {
-                            anchor_delta += inserted.len() as isize;
-                        }
-                        if old_sel.head >= insert_pos {
-                            head_delta += inserted.len() as isize;
-                        }
-                        edits.push((insert_pos..insert_pos, inserted));
+                        Some((
+                            min_indent.min(line.len()),
+                            0,
+                            Cow::Owned(format!("{prefix} ")),
+                        ))
                     }
-                }
-                let after = Selection {
-                    anchor: (old_sel.anchor as isize + anchor_delta).max(0) as usize,
-                    head: (old_sel.head as isize + head_delta).max(0) as usize,
-                };
-                self.apply_batch_edits(edits, after)
+                })
             }
             CommentSyntax::Block(open, close) => {
-                let line_start = self.buffer.line_start_byte(first_line);
-                let line_end = self.buffer.line_byte_range(last_line).end;
-                let text = self.buffer.slice_to_string(line_start..line_end);
+                let (start, end) = (
+                    self.buffer.line_start_byte(first),
+                    self.buffer.line_byte_range(last).end,
+                );
+                let text = self.buffer.slice_to_string(start..end);
+                let leading = &text[..leading_ws_bytes(&text)];
                 let trimmed = text.trim();
-                let replacement = if trimmed.starts_with(open) && trimmed.ends_with(close) {
-                    let inner = &trimmed[open.len()..trimmed.len() - close.len()];
-                    let inner = inner.strip_prefix(' ').unwrap_or(inner);
-                    let inner = inner.strip_suffix(' ').unwrap_or(inner);
-                    let leading: String = text
-                        .chars()
-                        .take_while(|&c| c == ' ' || c == '\t')
-                        .collect();
-                    format!("{leading}{inner}")
+                let replacement = if let Some(inner) = trimmed
+                    .strip_prefix(open)
+                    .and_then(|s| s.strip_suffix(close))
+                {
+                    format!(
+                        "{leading}{}",
+                        inner
+                            .strip_prefix(' ')
+                            .unwrap_or(inner)
+                            .strip_suffix(' ')
+                            .unwrap_or(inner)
+                    )
                 } else {
-                    let leading: String = text
-                        .chars()
-                        .take_while(|&c| c == ' ' || c == '\t')
-                        .collect();
                     format!(
                         "{leading}{open} {} {close}",
                         text[leading.len()..].trim_end()
                     )
                 };
-                let new_head = line_start + replacement.len();
+                let caret = start + replacement.len();
                 vec![self.record_single_edit(
-                    line_start..line_end,
+                    start..end,
                     &replacement,
-                    Selection::caret(new_head),
+                    Selection::caret(caret),
                     EditKind::Other,
                     true,
                 )]
@@ -1732,178 +1423,165 @@ impl EditorDoc {
     }
 
     pub(super) fn move_lines(&mut self, down: bool) -> Option<EditDelta> {
-        let (first_line, last_line) = self.selected_line_bounds();
-        let line_count = self.buffer.line_count();
-        if (!down && first_line == 0) || (down && last_line + 1 >= line_count) {
+        let (first, last) = self.selected_line_bounds();
+        if (!down && first == 0) || (down && last + 1 >= self.buffer.line_count()) {
             return None;
         }
-        let old_sel = self.selection;
-        let (span_first, span_last) = if down {
-            (first_line, last_line + 1)
+        let (sf, sl) = if down {
+            (first, last + 1)
         } else {
-            (first_line - 1, last_line)
+            (first - 1, last)
         };
-        let span_start = self.buffer.line_start_byte(span_first);
-        let span_end = self.buffer.line_byte_range(span_last).end;
+        let (span_start, span_end) = (
+            self.buffer.line_start_byte(sf),
+            self.buffer.line_byte_range(sl).end,
+        );
+        let neighbor = self.buffer.line(if down { last + 1 } else { first - 1 });
+        let shift = (neighbor.len() + 1) as isize * if down { 1 } else { -1 };
         let mut rebuilt = String::with_capacity(span_end - span_start);
-        let shift: isize;
         if down {
-            let moved_below = self.buffer.line(last_line + 1);
-            shift = (moved_below.len() + 1) as isize;
-            rebuilt.push_str(moved_below);
-            for line_idx in first_line..=last_line {
+            rebuilt.push_str(&neighbor);
+            for i in first..=last {
                 rebuilt.push('\n');
-                rebuilt.push_str(self.buffer.line(line_idx));
+                rebuilt.push_str(&self.buffer.line(i));
             }
         } else {
-            let moved_above = self.buffer.line(first_line - 1);
-            shift = -((moved_above.len() + 1) as isize);
-            for (i, line_idx) in (first_line..=last_line).enumerate() {
-                if i > 0 {
+            for i in first..=last {
+                if i > first {
                     rebuilt.push('\n');
                 }
-                rebuilt.push_str(self.buffer.line(line_idx));
+                rebuilt.push_str(&self.buffer.line(i));
             }
             rebuilt.push('\n');
-            rebuilt.push_str(moved_above);
+            rebuilt.push_str(&neighbor);
         }
+        drop(neighbor);
         let after = Selection {
-            anchor: (old_sel.anchor as isize + shift).max(0) as usize,
-            head: (old_sel.head as isize + shift).max(0) as usize,
+            anchor: (self.selection.anchor as isize + shift).max(0) as usize,
+            head: (self.selection.head as isize + shift).max(0) as usize,
         };
         Some(self.record_single_edit(span_start..span_end, &rebuilt, after, EditKind::Other, true))
     }
 
     pub(super) fn duplicate_selection_or_lines(&mut self) -> EditDelta {
         if !self.selection.is_empty() {
-            let range = self.selection.range();
-            let text = self.buffer.slice_to_string(range.clone());
-            let new_start = range.end;
-            let new_end = new_start + text.len();
-            return self.record_single_edit(
-                range.end..range.end,
-                &text,
-                Selection {
-                    anchor: new_start,
-                    head: new_end,
-                },
-                EditKind::Other,
-                true,
-            );
+            let r = self.selection.range();
+            let text = self.buffer.slice_to_string(r.clone());
+            let after = Selection {
+                anchor: r.end,
+                head: r.end + text.len(),
+            };
+            return self.record_single_edit(r.end..r.end, &text, after, EditKind::Other, true);
         }
-        let (first_line, last_line) = self.selected_line_bounds();
-        let block_start = self.buffer.line_start_byte(first_line);
-        let block_end = self.buffer.line_byte_range(last_line).end;
-        let block = self.buffer.slice_to_string(block_start..block_end);
-        let inserted = format!("\n{block}");
+        let (first, last) = self.selected_line_bounds();
+        let (start, end) = (
+            self.buffer.line_start_byte(first),
+            self.buffer.line_byte_range(last).end,
+        );
+        let inserted = format!("\n{}", self.buffer.slice_to_string(start..end));
         let shift = inserted.len();
         let after = Selection {
             anchor: self.selection.anchor + shift,
             head: self.selection.head + shift,
         };
-        self.record_single_edit(
-            block_end..block_end,
-            &inserted,
-            after,
-            EditKind::Other,
-            true,
-        )
+        self.record_single_edit(end..end, &inserted, after, EditKind::Other, true)
+    }
+
+    fn apply_history(&mut self, redo: bool) -> Vec<EditDelta> {
+        let Some(entry) = (if redo {
+            self.redo.pop()
+        } else {
+            self.undo.pop()
+        }) else {
+            return Vec::new();
+        };
+        let mut deltas = Vec::with_capacity(entry.changes.len());
+        if redo {
+            for c in &entry.changes {
+                deltas.push(self.buffer.replace_normalized(
+                    c.start,
+                    c.start + c.old_text.len(),
+                    &c.new_text,
+                ));
+            }
+            (self.selection, self.current_revision) = (
+                self.clamp_selection(entry.after_selection),
+                entry.revision_after,
+            );
+            self.undo.push(entry);
+        } else {
+            for c in entry.changes.iter().rev() {
+                deltas.push(self.buffer.replace_normalized(
+                    c.start,
+                    c.start + c.new_text.len(),
+                    &c.old_text,
+                ));
+            }
+            (self.selection, self.current_revision) = (
+                self.clamp_selection(entry.before_selection),
+                entry.revision_before,
+            );
+            self.redo.push(entry);
+        }
+        self.goal_column = None;
+        deltas
     }
 
     pub(super) fn undo(&mut self) -> Vec<EditDelta> {
-        let Some(entry) = self.undo.pop() else {
-            return Vec::new();
-        };
-        let mut deltas = Vec::with_capacity(entry.changes.len());
-        for change in entry.changes.iter().rev() {
-            let end = change.start + change.new_text.len();
-            deltas.push(
-                self.buffer
-                    .replace_range(change.start..end, &change.old_text),
-            );
-        }
-        self.selection = Selection {
-            anchor: self.buffer.clamp_byte(entry.before_selection.anchor),
-            head: self.buffer.clamp_byte(entry.before_selection.head),
-        };
-        self.goal_column = None;
-        self.current_revision = entry.revision_before;
-        self.redo.push(entry);
-        deltas
+        self.apply_history(false)
+    }
+    pub(super) fn redo(&mut self) -> Vec<EditDelta> {
+        self.apply_history(true)
     }
 
-    pub(super) fn redo(&mut self) -> Vec<EditDelta> {
-        let Some(entry) = self.redo.pop() else {
-            return Vec::new();
-        };
-        let mut deltas = Vec::with_capacity(entry.changes.len());
-        for change in &entry.changes {
-            let end = change.start + change.old_text.len();
-            deltas.push(
-                self.buffer
-                    .replace_range(change.start..end, &change.new_text),
-            );
-        }
-        self.selection = Selection {
-            anchor: self.buffer.clamp_byte(entry.after_selection.anchor),
-            head: self.buffer.clamp_byte(entry.after_selection.head),
-        };
+    fn move_horizontal(&mut self, right: bool, extend: bool, word: bool) {
         self.goal_column = None;
-        self.current_revision = entry.revision_after;
-        self.undo.push(entry);
-        deltas
+        if !extend && !self.selection.is_empty() && !word {
+            self.selection = Selection::caret(if right {
+                self.selection.end()
+            } else {
+                self.selection.start()
+            });
+            return;
+        }
+        let target = match (right, word) {
+            (false, true) => self.buffer.prev_word_byte(self.selection.head),
+            (false, false) => self.buffer.prev_char_byte(self.selection.head),
+            (true, true) => self.buffer.next_word_byte(self.selection.head),
+            (true, false) => self.buffer.next_char_byte(self.selection.head),
+        };
+        self.move_head_to(target, extend);
     }
 
     pub(super) fn move_left(&mut self, extend: bool, word: bool) {
-        self.goal_column = None;
-        if !extend && !self.selection.is_empty() && !word {
-            self.selection = Selection::caret(self.selection.start());
-            return;
-        }
-        let target = if word {
-            self.buffer.prev_word_byte(self.selection.head)
-        } else {
-            self.buffer.prev_char_byte(self.selection.head)
-        };
-        self.move_head_to(target, extend);
+        self.move_horizontal(false, extend, word);
     }
-
     pub(super) fn move_right(&mut self, extend: bool, word: bool) {
-        self.goal_column = None;
-        if !extend && !self.selection.is_empty() && !word {
-            self.selection = Selection::caret(self.selection.end());
-            return;
-        }
-        let target = if word {
-            self.buffer.next_word_byte(self.selection.head)
-        } else {
-            self.buffer.next_char_byte(self.selection.head)
-        };
-        self.move_head_to(target, extend);
+        self.move_horizontal(true, extend, word);
     }
 
     pub(super) fn move_vertical(&mut self, line_delta: isize, extend: bool) {
         let (line_idx, col_byte) = self.buffer.byte_to_line_col(self.selection.head);
         let goal = self.goal_column.unwrap_or_else(|| {
-            visual_column(self.buffer.line(line_idx), col_byte, self.indent.width)
+            visual_column(&self.buffer.line(line_idx), col_byte, self.indent.width)
         });
         let target_line = (line_idx as isize + line_delta)
-            .clamp(0, (self.buffer.line_count().saturating_sub(1)) as isize)
+            .clamp(0, self.buffer.line_count().saturating_sub(1) as isize)
             as usize;
         if target_line == line_idx {
-            let edge = if line_delta < 0 {
-                0
-            } else {
-                self.buffer.len_bytes()
-            };
-            self.move_head_to(edge, extend);
+            self.move_head_to(
+                if line_delta < 0 {
+                    0
+                } else {
+                    self.buffer.len_bytes()
+                },
+                extend,
+            );
             self.goal_column = None;
             return;
         }
-        let target_col =
-            byte_for_visual_column(self.buffer.line(target_line), goal, self.indent.width);
-        let target_byte = self.buffer.line_start_byte(target_line) + target_col;
-        self.move_head_to(target_byte, extend);
+        let col = byte_for_visual_column(&self.buffer.line(target_line), goal, self.indent.width);
+        self.move_head_to(self.buffer.line_start_byte(target_line) + col, extend);
         self.goal_column = Some(goal);
     }
 
@@ -1913,37 +1591,36 @@ impl EditorDoc {
             self.move_head_to(0, extend);
             return;
         }
-        let (line_idx, col) = self.buffer.byte_to_line_col(self.selection.head);
-        let line = self.buffer.line(line_idx);
-        let first_non_ws = line
-            .bytes()
-            .take_while(|&b| b == b' ' || b == b'\t')
-            .count();
-        let target_col = if col == first_non_ws || first_non_ws == line.len() {
+        let (li, col) = self.buffer.byte_to_line_col(self.selection.head);
+        let line = self.buffer.line(li);
+        let first_non_ws = leading_ws_bytes(&line);
+        let target = if col == first_non_ws || first_non_ws == line.len() {
             0
         } else {
             first_non_ws
         };
-        self.move_head_to(self.buffer.line_start_byte(line_idx) + target_col, extend);
+        drop(line);
+        self.move_head_to(self.buffer.line_start_byte(li) + target, extend);
     }
 
     pub(super) fn move_end(&mut self, extend: bool, document: bool) {
         self.goal_column = None;
-        if document {
-            self.move_head_to(self.buffer.len_bytes(), extend);
-            return;
-        }
-        let (line_idx, _) = self.buffer.byte_to_line_col(self.selection.head);
-        let end = self.buffer.line_byte_range(line_idx).end;
-        self.move_head_to(end, extend);
+        let target = if document {
+            self.buffer.len_bytes()
+        } else {
+            self.buffer
+                .line_byte_range(self.buffer.byte_to_line_col(self.selection.head).0)
+                .end
+        };
+        self.move_head_to(target, extend);
     }
 
     pub(super) fn move_head_to(&mut self, byte: usize, extend: bool) {
-        let byte = self.buffer.clamp_byte(byte);
+        let b = self.buffer.clamp_byte(byte);
         if extend {
-            self.selection.head = byte;
+            self.selection.head = b;
         } else {
-            self.selection = Selection::caret(byte);
+            self.selection = Selection::caret(b);
         }
     }
 
@@ -1956,8 +1633,6 @@ impl EditorDoc {
         (first, last)
     }
 
-    /// Replace all `matches` (sorted ascending, non-overlapping) with `replacement`
-    /// as a single atomic undo entry.
     pub(super) fn replace_all_matches(
         &mut self,
         matches: &[Range<usize>],
@@ -1966,12 +1641,13 @@ impl EditorDoc {
         if matches.is_empty() {
             return Vec::new();
         }
-        let mut edits = Vec::with_capacity(matches.len());
-        for m in matches.iter().rev() {
-            edits.push((m.clone(), replacement.to_owned()));
-        }
-        let new_head = matches[0].start + replacement.len();
-        self.apply_batch_edits(edits, Selection::caret(new_head))
+        let norm = normalize_crlf(replacement);
+        let edits = matches
+            .iter()
+            .rev()
+            .map(|m| (m.clone(), norm.as_ref().to_owned()))
+            .collect();
+        self.apply_batch_edits(edits, Selection::caret(matches[0].start + norm.len()))
     }
 }
 
@@ -1986,25 +1662,25 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let mut buffer = TextBuffer::from_str(&text);
-        assert_eq!(buffer.line_count(), 700);
-        assert_eq!(buffer.len_bytes(), text.len());
-
-        let mut expected_start = 0usize;
+        assert_eq!((buffer.line_count(), buffer.len_bytes()), (700, text.len()));
+        let mut expected = 0usize;
         for i in 0..700 {
-            assert_eq!(buffer.line_start_byte(i), expected_start);
-            assert_eq!(buffer.byte_to_line_col(expected_start), (i, 0));
-            let mid = expected_start + 5;
-            assert_eq!(buffer.byte_to_line_col(mid), (i, 5));
-            expected_start += buffer.line(i).len() + 1;
+            assert_eq!(
+                (
+                    buffer.line_start_byte(i),
+                    buffer.byte_to_line_col(expected),
+                    buffer.byte_to_line_col(expected + 5)
+                ),
+                (expected, (i, 0), (i, 5))
+            );
+            expected += buffer.line(i).len() + 1;
         }
-
-        // Single-line fast edit in chunk 1 keeps later chunks exact.
-        let line_300_start = buffer.line_start_byte(300);
-        buffer.replace_range(line_300_start..line_300_start + 4, "UPDATED");
+        let s300 = buffer.line_start_byte(300);
+        buffer.replace_range(s300..s300 + 4, "UPDATED");
         assert_eq!(buffer.line(300), "UPDATED-300-😀");
         assert_eq!(
             buffer.line_start_byte(301),
-            line_300_start + buffer.line(300).len() + 1
+            s300 + buffer.line(300).len() + 1
         );
         assert_eq!(buffer.len_bytes(), buffer.to_string_lossy_joined().len());
     }
@@ -2015,24 +1691,17 @@ mod tests {
         assert!(!doc.is_dirty());
         doc.move_end(false, false);
         doc.insert_text("!", false);
-        assert!(doc.is_dirty());
-        assert_eq!(doc.buffer.to_string_lossy_joined(), "hello!");
-
+        assert!(doc.is_dirty() && doc.buffer.to_string_lossy_joined() == "hello!");
         doc.undo();
-        assert!(!doc.is_dirty());
-        assert_eq!(doc.buffer.to_string_lossy_joined(), "hello");
-
+        assert!(!doc.is_dirty() && doc.buffer.to_string_lossy_joined() == "hello");
         doc.redo();
-        assert!(doc.is_dirty());
-        assert_eq!(doc.buffer.to_string_lossy_joined(), "hello!");
-
+        assert!(doc.is_dirty() && doc.buffer.to_string_lossy_joined() == "hello!");
         let saved_rev = doc.revision();
         doc.insert_text(" world", true);
         doc.mark_saved(saved_rev);
         assert!(doc.is_dirty());
         doc.undo();
-        assert!(!doc.is_dirty());
-        assert_eq!(doc.buffer.to_string_lossy_joined(), "hello!");
+        assert!(!doc.is_dirty() && doc.buffer.to_string_lossy_joined() == "hello!");
     }
 
     #[test]
@@ -2058,7 +1727,6 @@ mod tests {
                 character: 0
             }
         );
-
         doc.select_all();
         doc.indent_selection();
         assert_eq!(
@@ -2070,7 +1738,6 @@ mod tests {
             doc.buffer.to_string_lossy_joined(),
             "    fn a() {}\n    fn b() {}"
         );
-
         doc.toggle_comment(Some("rust"));
         assert_eq!(
             doc.buffer.to_string_lossy_joined(),
@@ -2081,7 +1748,6 @@ mod tests {
             doc.buffer.to_string_lossy_joined(),
             "    fn a() {}\n    fn b() {}"
         );
-
         doc.set_cursor_position(Position {
             line: 0,
             character: 4,
@@ -2115,7 +1781,7 @@ mod tests {
             doc.cursor_position(),
             Position {
                 line: 1,
-                character: 4,
+                character: 4
             }
         );
     }
@@ -2123,8 +1789,7 @@ mod tests {
     #[test]
     fn search_supports_case_sensitivity_whole_word_and_replace_all() {
         let mut doc = EditorDoc::new("foo Foo foobar\nfoo", None);
-        let insens = find_matches(&doc.buffer, "foo", false, false);
-        assert_eq!(insens.len(), 4);
+        assert_eq!(find_matches(&doc.buffer, "foo", false, false).len(), 4);
         let exact = find_matches(&doc.buffer, "foo", true, true);
         assert_eq!(exact.len(), 2);
         doc.replace_all_matches(&exact, "bar");
@@ -2136,11 +1801,11 @@ mod tests {
     #[test]
     fn utf16_round_trips_with_surrogate_pairs() {
         let buffer = TextBuffer::from_str("a😀b\nc");
-        let byte_b = "a😀".len();
-        let u16_b = buffer.byte_to_utf16(byte_b);
-        assert_eq!(u16_b, 3);
-        assert_eq!(buffer.utf16_to_byte(u16_b), byte_b);
-        let byte_c = "a😀b\n".len();
+        let (byte_b, byte_c) = ("a😀".len(), "a😀b\n".len());
+        assert_eq!(
+            (buffer.byte_to_utf16(byte_b), buffer.utf16_to_byte(3)),
+            (3, byte_b)
+        );
         assert_eq!(buffer.utf16_to_byte(buffer.byte_to_utf16(byte_c)), byte_c);
     }
 }

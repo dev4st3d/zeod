@@ -1,8 +1,10 @@
 //! Headerless project outline. The manager owns saving; this view owns editing and undo.
 
+use std::collections::VecDeque;
+
 use gpui::{
-    AnyElement, Context, Div, ElementId, Entity, EventEmitter, FocusHandle, KeyDownEvent, Render,
-    ScrollHandle, SharedString, Stateful, Subscription, Window, div, prelude::*, px, svg,
+    AnyElement, Context, Div, Entity, EventEmitter, FocusHandle, KeyDownEvent, Render,
+    ScrollHandle, SharedString, Stateful, Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -10,17 +12,18 @@ use gpui_component::{
     menu::DropdownMenu,
 };
 
-use super::controls::{FocusVisible, focus_bar, hover_label, menu_item, text_tooltip};
-use crate::theme::terminal_manager as chrome;
-use crate::{
-    services::checklist::{Checklist, Section},
-    theme,
+use super::controls::{
+    ButtonVariant, FocusVisible, button, deferred_menu_item, detail_text, focus_bar, hover_label,
+    icon_button, icon_svg, step_list, text_tooltip,
 };
+use crate::services::checklist::{Checklist, MAX_DEPTH, Section};
+use crate::theme::{self, terminal_manager as chrome};
 
 gpui::actions!(checklist, [IndentReminder, OutdentReminder]);
 
 /// Left padding shared by every row so labels, editors, and add controls align.
 const ROW_INSET: f32 = 10.0;
+const UNDO_LIMIT: usize = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Selection(usize, Option<usize>);
@@ -41,19 +44,21 @@ enum Command {
     Indent,
     Outdent,
     Delete,
-    Undo,
 }
 
 pub(super) struct ChecklistChanged;
 
 pub(super) struct ChecklistView {
     data: Checklist,
+    visible_rows: Vec<Selection>,
+    progress: Vec<Vec<(usize, usize)>>,
+    no_reminders: bool,
     focus: FocusHandle,
     input: Entity<InputState>,
     _input_subscription: Subscription,
     editing: Option<Edit>,
     selected: Option<Selection>,
-    undo: Vec<Checklist>,
+    undo: VecDeque<Checklist>,
     /// Banner copy for the delete that `Undo` can still reverse.
     deleted: Option<&'static str>,
     scroll: ScrollHandle,
@@ -71,28 +76,32 @@ impl ChecklistView {
 
     pub(super) fn new(data: Checklist, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Add a reminder…"));
-        let subscription = cx.subscribe_in(&input, window, |view, _, event, window, cx| {
+        let sub = cx.subscribe_in(&input, window, |view, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 view.submit(window, cx);
             }
         });
-        Self {
+        let mut view = Self {
             data,
+            visible_rows: Vec::new(),
+            progress: Vec::new(),
+            no_reminders: true,
             focus: cx.focus_handle(),
             input,
-            _input_subscription: subscription,
+            _input_subscription: sub,
             editing: None,
             selected: None,
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             deleted: None,
             scroll: ScrollHandle::new(),
-        }
+        };
+        view.recompute_cache();
+        view
     }
 
     pub(super) fn snapshot(&self) -> Checklist {
         self.data.clone()
     }
-
     pub(super) fn open_count(&self) -> usize {
         self.data.open_count()
     }
@@ -105,29 +114,59 @@ impl ChecklistView {
         }
     }
 
-    fn push_undo(&mut self, snapshot: Checklist) {
-        if self.undo.len() == 50 {
-            self.undo.remove(0);
+    fn recompute_cache(&mut self) {
+        self.visible_rows.clear();
+        self.progress.clear();
+        self.no_reminders = true;
+        for (s, section) in self.data.sections.iter().enumerate() {
+            self.no_reminders &= section.tasks.is_empty();
+            self.visible_rows.push(Selection(s, None));
+            self.visible_rows
+                .extend(section.visible().into_iter().map(|t| Selection(s, Some(t))));
+            self.progress.push(section.progress_all());
         }
-        self.undo.push(snapshot);
-        self.deleted = None;
     }
 
     fn checkpoint(&mut self) {
-        let snapshot = self.data.clone();
-        self.push_undo(snapshot);
+        if self.undo.len() == UNDO_LIMIT {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(self.data.clone());
+        self.deleted = None;
     }
 
     fn is_valid_selection(&self, Selection(s, t): Selection) -> bool {
         self.data
             .sections
             .get(s)
-            .is_some_and(|section| t.is_none_or(|index| index < section.tasks.len()))
+            .is_some_and(|sec| t.is_none_or(|i| i < sec.tasks.len()))
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.recompute_cache();
         cx.emit(ChecklistChanged);
         cx.notify();
+    }
+
+    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.editing.take().is_none() {
+            return false;
+        }
+        window.focus(&self.focus);
+        cx.notify();
+        true
+    }
+
+    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(data) = self.undo.pop_back() else {
+            return;
+        };
+        self.data = data;
+        self.selected = None;
+        self.editing = None;
+        self.deleted = None;
+        window.focus(&self.focus);
+        self.changed(cx);
     }
 
     fn begin(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
@@ -139,16 +178,16 @@ impl ChecklistView {
                 task.label.clone()
             }
             Edit::Section(s) => {
-                let Some(section) = self.data.sections.get(s) else {
+                let Some(sec) = self.data.sections.get(s) else {
                     return;
                 };
-                section.label.clone()
+                sec.label.clone()
             }
             Edit::Add(..) | Edit::NewSection => String::new(),
         };
         self.editing = Some(edit);
         self.input.update(cx, |input, cx| {
-            input.set_placeholder(placeholder(edit), window, cx);
+            input.set_placeholder(edit_meta(edit).1, window, cx);
             input.set_value(value, window, cx);
             input.focus(window, cx);
         });
@@ -185,7 +224,7 @@ impl ChecklistView {
         let next = self.editing;
         self.input.update(cx, |input, cx| {
             if let Some(next) = next {
-                input.set_placeholder(placeholder(next), window, cx);
+                input.set_placeholder(edit_meta(next).1, window, cx);
             }
             input.set_value("", window, cx);
         });
@@ -196,46 +235,15 @@ impl ChecklistView {
         self.changed(cx);
     }
 
-    fn rows(&self) -> Vec<Selection> {
-        self.data
-            .sections
-            .iter()
-            .enumerate()
-            .flat_map(|(s, section)| {
-                std::iter::once(Selection(s, None)).chain(
-                    section
-                        .visible()
-                        .into_iter()
-                        .map(move |t| Selection(s, Some(t))),
-                )
-            })
-            .collect()
-    }
-
-    fn select(&mut self, selection: Selection, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected = Some(selection);
-        window.focus(&self.focus);
-        cx.notify();
-    }
-
     fn collapse(&mut self, selection: Selection, cx: &mut Context<Self>) {
         if !self.is_valid_selection(selection) {
             return;
         }
-        let Selection(s, t) = selection;
-        match t {
-            Some(t) => {
-                let section = &mut self.data.sections[s];
-                if section.subtree_end(t) == t + 1 {
-                    return;
-                }
-                let task = &mut section.tasks[t];
-                task.collapsed = !task.collapsed;
-            }
-            None => {
-                let section = &mut self.data.sections[s];
-                section.collapsed = !section.collapsed;
-            }
+        let section = &mut self.data.sections[selection.0];
+        match selection.1 {
+            Some(t) if section.subtree_end(t) > t + 1 => section.tasks[t].collapsed ^= true,
+            Some(_) => return,
+            None => section.collapsed ^= true,
         }
         self.changed(cx);
     }
@@ -254,17 +262,6 @@ impl ChecklistView {
     }
 
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(command, Command::Undo) {
-            if let Some(data) = self.undo.pop() {
-                self.data = data;
-                self.selected = None;
-                self.editing = None;
-                self.deleted = None;
-                window.focus(&self.focus);
-                self.changed(cx);
-            }
-            return;
-        }
         if self.data.sections.is_empty() {
             if matches!(command, Command::Add | Command::Child) {
                 self.begin(Edit::Add(0, None), window, cx);
@@ -273,13 +270,10 @@ impl ChecklistView {
         }
         let selection = match command {
             Command::Add | Command::Child => self.selected.unwrap_or(Selection(0, None)),
-            Command::Rename | Command::Delete | Command::Indent | Command::Outdent => {
-                let Some(selection) = self.selected else {
-                    return;
-                };
-                selection
-            }
-            Command::Undo => return,
+            _ => match self.selected {
+                Some(sel) => sel,
+                None => return,
+            },
         };
         if !self.is_valid_selection(selection) {
             self.selected = None;
@@ -294,18 +288,18 @@ impl ChecklistView {
             ),
             Command::Add => self.begin(Edit::Add(s, None), window, cx),
             Command::Child => {
-                if task.is_none_or(|t| self.data.sections[s].tasks[t].depth < 8) {
+                if task.is_none_or(|t| self.data.sections[s].tasks[t].depth < MAX_DEPTH) {
                     self.begin(Edit::Add(s, task), window, cx);
                 }
             }
             Command::Indent | Command::Outdent => {
-                if let Some(t) = task {
-                    let before = self.data.clone();
-                    if let Some(t) =
-                        self.data.sections[s].indent(t, matches!(command, Command::Outdent))
-                    {
-                        self.push_undo(before);
-                        self.selected = Some(Selection(s, Some(t)));
+                let outdent = matches!(command, Command::Outdent);
+                if let Some(t) = task
+                    && self.data.sections[s].can_indent(t, outdent)
+                {
+                    self.checkpoint();
+                    if let Some(next) = self.data.sections[s].indent(t, outdent) {
+                        self.selected = Some(Selection(s, Some(next)));
                         self.changed(cx);
                     }
                 }
@@ -326,17 +320,24 @@ impl ChecklistView {
                 });
                 self.changed(cx);
             }
-            Command::Undo => {}
+        }
+    }
+
+    fn handle_indent(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus.is_focused(window)
+            && self.editing.is_none()
+            && matches!(self.selected, Some(Selection(_, Some(_))))
+        {
+            self.command(command, window, cx);
+        } else {
+            cx.propagate();
         }
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
-        if key.key == "escape" && self.editing.is_some() {
-            self.editing = None;
-            window.focus(&self.focus);
+        if key.key == "escape" && self.cancel_edit(window, cx) {
             cx.stop_propagation();
-            cx.notify();
             return;
         }
         if !self.focus.is_focused(window) {
@@ -344,20 +345,13 @@ impl ChecklistView {
         }
         match key.key.as_str() {
             "up" | "down" | "home" | "end" => {
-                let rows = self.rows();
-                if rows.is_empty() {
-                    return;
-                }
-                let current = self
+                let cur = self
                     .selected
-                    .and_then(|s| rows.iter().position(|r| *r == s));
-                let next = match key.key.as_str() {
-                    "home" => 0,
-                    "end" => rows.len() - 1,
-                    "up" => current.unwrap_or(0).saturating_sub(1),
-                    _ => current.map_or(0, |i| (i + 1).min(rows.len() - 1)),
+                    .and_then(|s| self.visible_rows.iter().position(|r| *r == s));
+                let Some(next) = step_list(cur, self.visible_rows.len(), key.key.as_str()) else {
+                    return;
                 };
-                self.selected = Some(rows[next]);
+                self.selected = Some(self.visible_rows[next]);
                 self.scroll.scroll_to_item(next);
                 cx.notify();
             }
@@ -367,15 +361,14 @@ impl ChecklistView {
                 }
             }
             "left" | "right" => {
-                if let Some(selection) = self.selected
-                    && self.is_valid_selection(selection)
+                if let Some(sel) = self.selected
+                    && self.is_valid_selection(sel)
                 {
-                    let Selection(s, t) = selection;
-                    let collapsed = t.map_or(self.data.sections[s].collapsed, |t| {
-                        self.data.sections[s].tasks[t].collapsed
+                    let collapsed = sel.1.map_or(self.data.sections[sel.0].collapsed, |t| {
+                        self.data.sections[sel.0].tasks[t].collapsed
                     });
                     if collapsed == (key.key == "right") {
-                        self.collapse(selection, cx);
+                        self.collapse(sel, cx);
                     }
                 }
             }
@@ -390,7 +383,7 @@ impl ChecklistView {
             ),
             "f2" => self.command(Command::Rename, window, cx),
             "delete" => self.command(Command::Delete, window, cx),
-            "z" if key.modifiers.control => self.command(Command::Undo, window, cx),
+            "z" if key.modifiers.control => self.undo(window, cx),
             "n" if key.modifiers.control && key.modifiers.shift => {
                 self.begin(Edit::NewSection, window, cx)
             }
@@ -400,82 +393,134 @@ impl ChecklistView {
         cx.stop_propagation();
     }
 
-    fn menu(&self, selection: Selection, cx: &mut Context<Self>) -> impl IntoElement {
-        let owner = cx.weak_entity();
-        let depth_limit = selection
+    fn disclosure_button(
+        &self,
+        flat_idx: usize,
+        sel: Selection,
+        collapsed: bool,
+        tooltip: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Selection(s, task_index) = sel;
+        let chevron = if collapsed {
+            "icons/chevron-right.svg"
+        } else {
+            "icons/chevron-down.svg"
+        };
+        icon_button(
+            ("checklist-fold", flat_idx),
+            chevron,
+            12.0,
+            chrome::CHECKLIST_CONTROL_SIZE,
+            true,
+        )
+        .debug_selector(move || format!("checklist-fold-{s}-{task_index:?}"))
+        .w(px(chrome::CHECKLIST_DISCLOSURE_WIDTH))
+        .rounded(px(3.0))
+        .tooltip(text_tooltip(tooltip))
+        .on_click(cx.listener(move |v, _, _, cx| {
+            v.collapse(sel, cx);
+            cx.stop_propagation();
+        }))
+    }
+
+    fn menu(&self, flat_idx: usize, sel: Selection, cx: &mut Context<Self>) -> impl IntoElement {
+        let owner = cx.entity();
+        let depth_limit = sel
             .1
-            .is_some_and(|t| self.data.sections[selection.0].tasks[t].depth >= 8);
+            .is_some_and(|t| self.data.sections[sel.0].tasks[t].depth >= MAX_DEPTH);
         div()
-            .id(SharedString::from(format!(
-                "checklist-menu-tip-{}-{:?}",
-                selection.0, selection.1
-            )))
-            .tooltip(text_tooltip(if selection.1.is_some() {
+            .id(("checklist-menu-tip", flat_idx))
+            .tooltip(text_tooltip(if sel.1.is_some() {
                 "Reminder actions"
             } else {
                 "Section actions"
             }))
             .child(
-                Button::new(SharedString::from(format!(
-                    "checklist-menu-{}-{:?}",
-                    selection.0, selection.1
-                )))
-                .ghost()
-                .child(icon("overflow", 14.0))
-                .size(px(chrome::CHECKLIST_CONTROL_SIZE))
-                .p_0()
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (label, command) in [
-                        ("Add subtask", Command::Child),
-                        ("Rename", Command::Rename),
-                        ("Delete", Command::Delete),
-                    ] {
-                        if matches!(command, Command::Child)
-                            && (selection.1.is_none() || depth_limit)
-                        {
-                            continue;
-                        }
-                        let owner = owner.clone();
-                        menu = menu.item(menu_item(label, None).on_click(move |_, window, cx| {
-                            let owner = owner.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = owner.update(cx, |view, cx| {
-                                    if !view.is_valid_selection(selection) {
-                                        return;
+                Button::new(("checklist-menu", flat_idx))
+                    .ghost()
+                    .child(icon_svg("icons/overflow.svg", 14.0, theme::ash()))
+                    .size(px(chrome::CHECKLIST_CONTROL_SIZE))
+                    .p_0()
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (label, cmd) in [
+                            ("Add subtask", Command::Child),
+                            ("Rename", Command::Rename),
+                            ("Delete", Command::Delete),
+                        ] {
+                            if matches!(cmd, Command::Child) && (sel.1.is_none() || depth_limit) {
+                                continue;
+                            }
+                            menu = menu.item(deferred_menu_item(
+                                label,
+                                None,
+                                &owner,
+                                move |v, w, cx| {
+                                    if v.is_valid_selection(sel) {
+                                        v.selected = Some(sel);
+                                        w.focus(&v.focus);
+                                        v.command(cmd, w, cx);
                                     }
-                                    view.selected = Some(selection);
-                                    window.focus(&view.focus);
-                                    view.command(command, window, cx);
-                                });
-                            });
-                        }));
-                    }
-                    menu
-                }),
+                                },
+                            ));
+                        }
+                        menu
+                    }),
             )
     }
 
     fn row(
         &self,
-        selection: Selection,
+        flat_idx: usize,
+        sel: Selection,
         progress: (usize, usize),
         focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Selection(s, task_index) = selection;
+        let Selection(s, task_index) = sel;
         let section = &self.data.sections[s];
         let task = task_index.map(|t| &section.tasks[t]);
-        let label = task.map_or(&section.label, |t| &t.label).clone();
+        let is_section = task.is_none();
+        let label = SharedString::from(task.map_or(&section.label, |t| &t.label).clone());
         let collapsed = task.map_or(section.collapsed, |t| t.collapsed);
-        let has_children = task.is_none() || progress.1 > 0;
-        let selected = self.selected == Some(selection);
+        let selected = self.selected == Some(sel);
+        let done = task.is_some_and(|t| t.done);
+        let inset = ROW_INSET + task.map_or(0.0, |t| t.depth as f32 * chrome::CHECKLIST_INDENT);
+        let leading = if is_section {
+            div()
+                .w(px(chrome::CHECKLIST_DISCLOSURE_WIDTH))
+                .flex_shrink_0()
+                .text_align(gpui::TextAlign::Center)
+                .text_size(px(10.0))
+                .line_height(px(chrome::CONTROL_LINE_HEIGHT))
+                .font_family(theme::mono())
+                .text_color(theme::ash())
+                .child(format!("{:02}", s + 1))
+                .into_any_element()
+        } else {
+            div()
+                .w(px(chrome::CHECKLIST_DISCLOSURE_WIDTH))
+                .h(px(chrome::CHECKLIST_CONTROL_SIZE))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(progress.1 > 0, |r| {
+                    r.child(self.disclosure_button(
+                        flat_idx,
+                        sel,
+                        collapsed,
+                        "Expand or collapse subtasks · Left/Right",
+                        cx,
+                    ))
+                })
+                .into_any_element()
+        };
         div()
-            .id(SharedString::from(format!(
-                "checklist-row-{s}-{task_index:?}"
-            )))
+            .id(("checklist-row", flat_idx))
             .group("checklist-row")
             .debug_selector(move || format!("checklist-row-{s}-{task_index:?}"))
-            .h(px(if task.is_none() {
+            .h(px(if is_section {
                 chrome::CHECKLIST_HEADING_HEIGHT
             } else {
                 chrome::CHECKLIST_ROW_HEIGHT
@@ -485,82 +530,23 @@ impl ChecklistView {
             .flex()
             .items_center()
             .gap(px(chrome::CHECKLIST_GAP))
-            .pl(px(ROW_INSET
-                + task.map_or(0.0, |t| {
-                    t.depth as f32 * chrome::CHECKLIST_INDENT
-                })))
+            .pl(px(inset))
             .pr(px(4.0))
             .rounded(px(3.0))
-            .when(task.is_none() && s > 0, |r| r.mt(px(16.0)))
+            .when(is_section && s > 0, |r| r.mt(px(16.0)))
             .when(selected, |r| r.bg(theme::selection()))
             .when(!selected, |r| r.hover(|r| r.bg(theme::panel_hover())))
-            .on_click(cx.listener(move |view, _, window, cx| view.select(selection, window, cx)))
-            // Keyboard position marker; it takes no space, so rows never shift.
+            .on_click(cx.listener(move |v, _, w, cx| {
+                v.selected = Some(sel);
+                w.focus(&v.focus);
+                cx.notify();
+            }))
             .when(selected && focused, |r| r.child(focus_bar()))
-            .child(if task.is_none() {
-                div()
-                    .w(px(chrome::CHECKLIST_DISCLOSURE_WIDTH))
-                    .flex_shrink_0()
-                    .text_align(gpui::TextAlign::Center)
-                    .text_size(px(10.0))
-                    .line_height(px(chrome::CONTROL_LINE_HEIGHT))
-                    .font_family(theme::mono())
-                    .text_color(theme::ash())
-                    .child(format!("{:02}", s + 1))
-                    .into_any_element()
-            } else {
-                div()
-                    .w(px(chrome::CHECKLIST_DISCLOSURE_WIDTH))
-                    .h(px(chrome::CHECKLIST_CONTROL_SIZE))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(has_children, |r| {
-                        r.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "checklist-fold-{s}-{task_index:?}"
-                                )))
-                                .debug_selector(move || {
-                                    format!("checklist-fold-{s}-{task_index:?}")
-                                })
-                                .w(px(chrome::CHECKLIST_DISCLOSURE_WIDTH))
-                                .h(px(chrome::CHECKLIST_CONTROL_SIZE))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(3.0))
-                                .tab_index(0)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme::panel_lift()))
-                                .border_1()
-                                .border_color(gpui::transparent_black())
-                                .focus_visible(|r| r.border_color(theme::focus()))
-                                .tooltip(text_tooltip("Expand or collapse subtasks · Left/Right"))
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.collapse(selection, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(icon(
-                                    if collapsed {
-                                        "chevron-right"
-                                    } else {
-                                        "chevron-down"
-                                    },
-                                    12.0,
-                                )),
-                        )
-                    })
-                    .into_any_element()
-            })
-            .when_some(task, |r, task| {
+            .child(leading)
+            .when(!is_section, |r| {
                 r.child(
                     div()
-                        .id(SharedString::from(format!(
-                            "checklist-check-{s}-{task_index:?}"
-                        )))
+                        .id(("checklist-check", flat_idx))
                         .debug_selector(move || format!("checklist-check-{s}-{task_index:?}"))
                         .tab_index(0)
                         .cursor_pointer()
@@ -571,63 +557,48 @@ impl ChecklistView {
                         .justify_center()
                         .rounded(px(3.0))
                         .border_1()
-                        .border_color(if task.done {
-                            theme::success()
-                        } else {
-                            theme::ash()
-                        })
-                        .when(task.done, |r| r.bg(theme::success()))
+                        .border_color(if done { theme::success() } else { theme::ash() })
+                        .when(done, |r| r.bg(theme::success()))
                         .focus_visible(|r| r.border_color(theme::focus()))
-                        .tooltip(text_tooltip(if task.done {
+                        .tooltip(text_tooltip(if done {
                             "Mark incomplete · Space"
                         } else {
                             "Complete reminder and subtasks · Space"
                         }))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.toggle(selection, cx);
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.toggle(sel, cx);
                             cx.stop_propagation();
                         }))
-                        .when(task.done, |r| {
-                            r.child(
-                                svg()
-                                    .path("icons/check.svg")
-                                    .size(px(12.0))
-                                    .text_color(theme::floor()),
-                            )
+                        .when(done, |r| {
+                            r.child(icon_svg("icons/check.svg", 12.0, theme::floor()))
                         }),
                 )
             })
             .child(
                 div()
-                    .id(SharedString::from(format!(
-                        "checklist-label-{s}-{task_index:?}"
-                    )))
+                    .id(("checklist-label", flat_idx))
                     .debug_selector(move || format!("checklist-label-{s}-{task_index:?}"))
                     .flex_1()
                     .min_w_0()
-                    .line_height(px(if task.is_none() {
+                    .truncate()
+                    .line_height(px(if is_section {
                         28.0
                     } else {
                         chrome::CONTROL_LINE_HEIGHT
                     }))
-                    .truncate()
-                    .tooltip(text_tooltip(label.clone()))
-                    .text_size(px(if task.is_none() {
+                    .text_size(px(if is_section {
                         chrome::CHECKLIST_HEADING_SIZE
                     } else {
                         13.0
                     }))
-                    .font_family(if task.is_none() {
+                    .font_family(if is_section {
                         chrome::HEADING_FONT
                     } else {
                         chrome::CHROME_FONT
                     })
-                    .text_color(if task.is_some_and(|t| t.done) {
-                        theme::smoke()
-                    } else {
-                        theme::bone()
-                    })
-                    .when(task.is_some_and(|t| t.done), |r| r.line_through())
+                    .text_color(if done { theme::smoke() } else { theme::bone() })
+                    .when(done, |r| r.line_through())
+                    .tooltip(text_tooltip(label.clone()))
                     .child(label),
             )
             .when(progress.1 > 0, |r| {
@@ -640,129 +611,25 @@ impl ChecklistView {
                         .child(format!("{} / {}", progress.0, progress.1)),
                 )
             })
-            .when(task.is_none(), |r| {
-                r.child(
-                    div()
-                        .id(SharedString::from(format!("checklist-section-fold-{s}")))
-                        .w(px(chrome::CHECKLIST_DISCLOSURE_WIDTH))
-                        .h(px(chrome::CHECKLIST_CONTROL_SIZE))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(3.0))
-                        .tab_index(0)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::panel_lift()))
-                        .border_1()
-                        .border_color(gpui::transparent_black())
-                        .focus_visible(|r| r.border_color(theme::focus()))
-                        .tooltip(text_tooltip("Expand or collapse section · Left/Right"))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.collapse(selection, cx);
-                            cx.stop_propagation();
-                        }))
-                        .child(icon(
-                            if collapsed {
-                                "chevron-right"
-                            } else {
-                                "chevron-down"
-                            },
-                            12.0,
-                        )),
-                )
+            .when(is_section, |r| {
+                r.child(self.disclosure_button(
+                    flat_idx,
+                    sel,
+                    collapsed,
+                    "Expand or collapse section · Left/Right",
+                    cx,
+                ))
             })
             .child(
-                // Row actions stay quiet until the row is hovered or selected.
                 div()
                     .flex_shrink_0()
-                    .when(!selected, |slot| slot.invisible())
-                    .group_hover("checklist-row", |slot| slot.visible())
-                    .child(self.menu(selection, cx)),
+                    .when(!selected, |s| s.invisible())
+                    .group_hover("checklist-row", |s| s.visible())
+                    .child(self.menu(flat_idx, sel, cx)),
             )
             .into_any_element()
     }
-}
 
-fn icon(name: &str, size: f32) -> impl IntoElement {
-    svg()
-        .path(SharedString::from(format!("icons/{name}.svg")))
-        .size(px(size))
-        .text_color(theme::ash())
-}
-
-fn placeholder(edit: Edit) -> &'static str {
-    match edit {
-        Edit::Add(_, Some(_)) => "Add a subtask…",
-        Edit::Add(..) => "Add a reminder…",
-        Edit::Task(..) => "Rename reminder",
-        Edit::Section(_) => "Rename section",
-        Edit::NewSection => "Name the section…",
-    }
-}
-
-/// Quiet, left-aligned text control. The transparent border reserves room for the
-/// focus ring, so focusing never shifts the label.
-fn control(id: impl Into<ElementId>) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .rounded(px(3.0))
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .font_family(chrome::CHROME_FONT)
-        .text_size(px(13.0))
-        .line_height(px(chrome::CONTROL_LINE_HEIGHT))
-        .text_color(theme::ash())
-        .tab_index(0)
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::panel_hover()))
-        .active(|s| s.bg(theme::selection()))
-        .focus_visible(|s| s.border_color(theme::focus()).text_color(theme::bone()))
-}
-
-/// Footer action lined up with the checkbox column, with its shortcut spelled out.
-fn footer_action(
-    id: &'static str,
-    label: &'static str,
-    shortcut: &'static str,
-    tooltip: &'static str,
-) -> Stateful<Div> {
-    control(id)
-        .group(id)
-        .debug_selector(move || id.into())
-        .h(px(chrome::CHECKLIST_ROW_HEIGHT))
-        .gap(px(chrome::CHECKLIST_GAP))
-        // The 1px border sits inside the box, so trim the inset to keep labels aligned.
-        .pl(px(ROW_INSET - 1.0))
-        .pr(px(8.0))
-        .tooltip(text_tooltip(tooltip))
-        .child(
-            div()
-                .w(px(chrome::CHECKLIST_DISCLOSURE_WIDTH))
-                .flex_shrink_0(),
-        )
-        .child(
-            svg()
-                .path("icons/plus.svg")
-                .size(px(14.0))
-                .flex_shrink_0()
-                .text_color(theme::ash())
-                .group_hover(id, |s| s.text_color(theme::bone())),
-        )
-        .child(hover_label(id, label))
-        .child(
-            div()
-                .ml_auto()
-                .flex_shrink_0()
-                .text_size(px(11.0))
-                .opacity(0.7)
-                .child(hover_label(id, shortcut)),
-        )
-}
-
-impl ChecklistView {
     fn empty_hint(&self) -> impl IntoElement {
         let no_sections = self.data.sections.is_empty();
         div()
@@ -773,8 +640,8 @@ impl ChecklistView {
             .text_size(px(12.0))
             .line_height(px(18.0))
             .text_color(theme::ash())
-            .when(no_sections, |hint| {
-                hint.px(px(ROW_INSET)).pt(px(4.0)).pb(px(8.0)).child(
+            .when(no_sections, |h| {
+                h.px(px(ROW_INSET)).pt(px(4.0)).pb(px(8.0)).child(
                     div()
                         .text_size(px(13.0))
                         .line_height(px(chrome::CONTROL_LINE_HEIGHT))
@@ -782,34 +649,25 @@ impl ChecklistView {
                         .child("No reminders yet"),
                 )
             })
-            .when(!no_sections, |hint| {
-                hint.h(px(chrome::CHECKLIST_ROW_HEIGHT))
+            .when(!no_sections, |h| {
+                h.h(px(chrome::CHECKLIST_ROW_HEIGHT))
                     .pl(px(chrome::CHECKLIST_TEXT_INSET))
             })
             .child("Keep the next thing to do here.")
     }
 
     fn editor(&self, edit: Edit, cx: &mut Context<Self>) -> AnyElement {
-        let (caption, glyph, save_tooltip) = match edit {
-            Edit::Add(_, Some(_)) => (Some("New subtask"), "plus", "Add subtask · Enter"),
-            Edit::Add(..) => (None, "plus", "Add reminder · Enter"),
-            Edit::Task(..) => (Some("Rename reminder"), "pencil", "Save name · Enter"),
-            Edit::Section(_) => (Some("Rename section"), "pencil", "Save name · Enter"),
-            Edit::NewSection => (Some("New section"), "plus", "Create section · Enter"),
-        };
+        let (caption, _, glyph, save_tip) = edit_meta(edit);
+        let ctrl = chrome::CHECKLIST_CONTROL_SIZE;
         div()
             .mt(px(4.0))
             .pr(px(4.0))
-            .when_some(caption, |editor, caption| {
-                editor.child(
-                    div()
+            .when_some(caption, |el, cap| {
+                el.child(
+                    detail_text(cap)
                         .pl(px(chrome::CHECKLIST_TEXT_INSET))
                         .pt(px(4.0))
-                        .font_family(chrome::CHROME_FONT)
-                        .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                        .line_height(px(chrome::DETAIL_LINE_HEIGHT))
-                        .text_color(theme::ash())
-                        .child(caption),
+                        .font_family(chrome::CHROME_FONT),
                 )
             })
             .child(
@@ -820,12 +678,7 @@ impl ChecklistView {
                     .pl(px(ROW_INSET
                         + chrome::CHECKLIST_DISCLOSURE_WIDTH
                         + chrome::CHECKLIST_GAP))
-                    .child(
-                        div()
-                            .size(px(14.0))
-                            .flex_shrink_0()
-                            .child(icon(glyph, 14.0)),
-                    )
+                    .child(icon_svg(glyph, 14.0, theme::ash()))
                     .child(
                         div()
                             .id("checklist-editor-input")
@@ -850,36 +703,30 @@ impl ChecklistView {
                             .items_center()
                             .gap(px(2.0))
                             .child(
-                                div()
-                                    .id("checklist-save-tip")
-                                    .tooltip(text_tooltip(save_tooltip))
-                                    .child(
-                                        Button::new("checklist-save")
-                                            .ghost()
-                                            .child(icon("queue-return", 14.0))
-                                            .size(px(chrome::CHECKLIST_CONTROL_SIZE))
-                                            .p_0()
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.submit(window, cx)
-                                            })),
-                                    ),
+                                icon_button(
+                                    "checklist-save",
+                                    "icons/queue-return.svg",
+                                    14.0,
+                                    ctrl,
+                                    true,
+                                )
+                                .tooltip(text_tooltip(save_tip))
+                                .on_click(cx.listener(|v, _, w, cx| v.submit(w, cx))),
                             )
                             .child(
-                                div()
-                                    .id("checklist-cancel-tip")
-                                    .tooltip(text_tooltip("Cancel · Escape"))
-                                    .child(
-                                        Button::new("checklist-cancel")
-                                            .ghost()
-                                            .child(icon("close", 12.0))
-                                            .size(px(chrome::CHECKLIST_CONTROL_SIZE))
-                                            .p_0()
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.editing = None;
-                                                window.focus(&view.focus);
-                                                cx.notify();
-                                            })),
-                                    ),
+                                icon_button(
+                                    "checklist-cancel",
+                                    "icons/close.svg",
+                                    12.0,
+                                    ctrl,
+                                    true,
+                                )
+                                .tooltip(text_tooltip("Cancel · Escape"))
+                                .on_click(cx.listener(
+                                    |v, _, w, cx| {
+                                        v.cancel_edit(w, cx);
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -887,8 +734,6 @@ impl ChecklistView {
     }
 
     fn footer(&self, focused: bool, cx: &mut Context<Self>) -> AnyElement {
-        // With no row selected, Enter adds to the first section, so mark that target.
-        let default_target = focused && self.selected.is_none();
         div()
             .child(
                 footer_action(
@@ -898,10 +743,10 @@ impl ChecklistView {
                     "Add a reminder · Enter · Ctrl+Enter adds a subtask",
                 )
                 .mt(px(4.0))
-                .when(default_target, |action| action.border_color(theme::focus()))
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.command(Command::Add, window, cx);
-                })),
+                .when(focused && self.selected.is_none(), |el| {
+                    el.border_color(theme::focus())
+                })
+                .on_click(cx.listener(|v, _, w, cx| v.command(Command::Add, w, cx))),
             )
             .child(
                 footer_action(
@@ -911,9 +756,7 @@ impl ChecklistView {
                     "Add a section · Ctrl+Shift+N",
                 )
                 .mt(px(12.0))
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.begin(Edit::NewSection, window, cx);
-                })),
+                .on_click(cx.listener(|v, _, w, cx| v.begin(Edit::NewSection, w, cx))),
             )
             .into_any_element()
     }
@@ -937,58 +780,145 @@ impl ChecklistView {
             .text_color(theme::bone())
             .child(div().flex_1().min_w_0().truncate().child(label))
             .child(
-                control("checklist-undo")
-                    .group("checklist-undo")
-                    .h(px(28.0))
-                    .px(px(7.0))
-                    .gap(px(6.0))
-                    .text_color(theme::bone())
-                    .tooltip(text_tooltip("Undo · Ctrl+Z"))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.command(Command::Undo, window, cx);
-                    }))
-                    .child(
-                        svg()
-                            .path("icons/undo.svg")
-                            .size(px(12.0))
-                            .text_color(theme::ash())
-                            .group_hover("checklist-undo", |s| s.text_color(theme::bone())),
-                    )
-                    .child("Undo"),
+                button(
+                    "checklist-undo",
+                    "Undo",
+                    ButtonVariant::Quiet,
+                    28.0,
+                    8.0,
+                    true,
+                )
+                .text_color(theme::bone())
+                .tooltip(text_tooltip("Undo · Ctrl+Z"))
+                .on_click(cx.listener(|v, _, w, cx| v.undo(w, cx))),
             )
             .child(
-                control("checklist-undo-dismiss")
-                    .group("checklist-undo-dismiss")
-                    .size(px(28.0))
-                    .justify_center()
-                    .tooltip(text_tooltip("Dismiss"))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.deleted = None;
-                        window.focus(&view.focus);
-                        cx.notify();
-                    }))
-                    .child(
-                        svg()
-                            .path("icons/close.svg")
-                            .size(px(12.0))
-                            .text_color(theme::ash())
-                            .group_hover("checklist-undo-dismiss", |s| s.text_color(theme::bone())),
-                    ),
+                icon_button(
+                    "checklist-undo-dismiss",
+                    "icons/close.svg",
+                    12.0,
+                    28.0,
+                    true,
+                )
+                .tooltip(text_tooltip("Dismiss"))
+                .on_click(cx.listener(|v, _, w, cx| {
+                    v.deleted = None;
+                    w.focus(&v.focus);
+                    cx.notify();
+                })),
             )
     }
+}
+
+/// `(caption, placeholder, leading_icon, save_tooltip)` for each edit mode.
+fn edit_meta(
+    edit: Edit,
+) -> (
+    Option<&'static str>,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
+    match edit {
+        Edit::Add(_, Some(_)) => (
+            Some("New subtask"),
+            "Add a subtask…",
+            "icons/plus.svg",
+            "Add subtask · Enter",
+        ),
+        Edit::Add(..) => (
+            None,
+            "Add a reminder…",
+            "icons/plus.svg",
+            "Add reminder · Enter",
+        ),
+        Edit::Task(..) => (
+            Some("Rename reminder"),
+            "Rename reminder",
+            "icons/pencil.svg",
+            "Save name · Enter",
+        ),
+        Edit::Section(_) => (
+            Some("Rename section"),
+            "Rename section",
+            "icons/pencil.svg",
+            "Save name · Enter",
+        ),
+        Edit::NewSection => (
+            Some("New section"),
+            "Name the section…",
+            "icons/plus.svg",
+            "Create section · Enter",
+        ),
+    }
+}
+
+/// Footer action lined up with the checkbox column, with its shortcut spelled out.
+fn footer_action(
+    id: &'static str,
+    label: &'static str,
+    shortcut: &'static str,
+    tooltip: &'static str,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .group(id)
+        .debug_selector(move || id.into())
+        .h(px(chrome::CHECKLIST_ROW_HEIGHT))
+        .flex()
+        .items_center()
+        .gap(px(chrome::CHECKLIST_GAP))
+        // The 1px border sits inside the box, so trim the inset to keep labels aligned.
+        .pl(px(ROW_INSET - 1.0))
+        .pr(px(8.0))
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .font_family(chrome::CHROME_FONT)
+        .text_size(px(13.0))
+        .line_height(px(chrome::CONTROL_LINE_HEIGHT))
+        .text_color(theme::ash())
+        .tab_index(0)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::panel_hover()))
+        .active(|s| s.bg(theme::selection()))
+        .focus_visible(|s| s.border_color(theme::focus()).text_color(theme::bone()))
+        .tooltip(text_tooltip(tooltip))
+        .child(
+            div()
+                .w(px(chrome::CHECKLIST_DISCLOSURE_WIDTH))
+                .flex_shrink_0(),
+        )
+        .child(
+            icon_svg("icons/plus.svg", 14.0, theme::ash())
+                .group_hover(id, |s| s.text_color(theme::bone())),
+        )
+        .child(hover_label(id, label))
+        .child(
+            div()
+                .ml_auto()
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .opacity(0.7)
+                .child(hover_label(id, shortcut)),
+        )
 }
 
 impl Render for ChecklistView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.contains_focused(window, cx);
-        let rows = self.rows();
-        let progress: Vec<Vec<(usize, usize)>> = self
-            .data
-            .sections
+        let rows: Vec<AnyElement> = self
+            .visible_rows
             .iter()
-            .map(Section::progress_all)
+            .enumerate()
+            .map(|(flat_idx, &row)| {
+                let counts = row
+                    .1
+                    .and_then(|t| self.progress.get(row.0)?.get(t).copied())
+                    .unwrap_or((0, 0));
+                self.row(flat_idx, row, counts, focused, cx)
+            })
             .collect();
-        let no_reminders = self.data.sections.iter().all(|s| s.tasks.is_empty());
         let footer = match self.editing {
             Some(edit) => self.editor(edit, cx),
             None => self.footer(focused, cx),
@@ -1008,48 +938,29 @@ impl Render for ChecklistView {
             .text_color(theme::bone())
             .border_l_1()
             .border_color(theme::edge())
-            .on_action(cx.listener(|view, _: &IndentReminder, window, cx| {
-                if view.focus.is_focused(window)
-                    && view.editing.is_none()
-                    && matches!(view.selected, Some(Selection(_, Some(_))))
-                {
-                    view.command(Command::Indent, window, cx);
+            .on_action(
+                cx.listener(|v, _: &IndentReminder, w, cx| v.handle_indent(Command::Indent, w, cx)),
+            )
+            .on_action(
+                cx.listener(|v, _: &OutdentReminder, w, cx| {
+                    v.handle_indent(Command::Outdent, w, cx)
+                }),
+            )
+            .on_action(cx.listener(|v, _: &gpui_component::input::Enter, _, cx| {
+                // Single-line Input propagates Enter after emitting PressEnter.
+                if v.editing.is_some() {
+                    cx.stop_propagation();
                 } else {
                     cx.propagate();
                 }
             }))
-            .on_action(cx.listener(|view, _: &OutdentReminder, window, cx| {
-                if view.focus.is_focused(window)
-                    && view.editing.is_none()
-                    && matches!(view.selected, Some(Selection(_, Some(_))))
-                {
-                    view.command(Command::Outdent, window, cx);
+            .on_action(cx.listener(|v, _: &gpui_component::input::Escape, w, cx| {
+                if v.cancel_edit(w, cx) {
+                    cx.stop_propagation();
                 } else {
                     cx.propagate();
                 }
             }))
-            .on_action(
-                cx.listener(|view, _: &gpui_component::input::Enter, _, cx| {
-                    // Single-line Input propagates Enter after emitting PressEnter. Consume
-                    // it here so the platform cannot insert a newline into the editor.
-                    if view.editing.is_some() {
-                        cx.stop_propagation();
-                    } else {
-                        cx.propagate();
-                    }
-                }),
-            )
-            .on_action(
-                cx.listener(|view, _: &gpui_component::input::Escape, window, cx| {
-                    if view.editing.take().is_some() {
-                        window.focus(&view.focus);
-                        cx.stop_propagation();
-                        cx.notify();
-                    } else {
-                        cx.propagate();
-                    }
-                }),
-            )
             .on_key_down(cx.listener(Self::key_down))
             .child(
                 div()
@@ -1059,14 +970,8 @@ impl Render for ChecklistView {
                     .flex_1()
                     .min_h_0()
                     .p(px(12.0))
-                    .children(rows.into_iter().map(|row| {
-                        let counts = row
-                            .1
-                            .and_then(|t| progress.get(row.0)?.get(t).copied())
-                            .unwrap_or((0, 0));
-                        self.row(row, counts, focused, cx)
-                    }))
-                    .when(no_reminders, |body| body.child(self.empty_hint()))
+                    .children(rows)
+                    .when(self.no_reminders, |body| body.child(self.empty_hint()))
                     .child(footer),
             )
             .when_some(self.deleted, |panel, label| {

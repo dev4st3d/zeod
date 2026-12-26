@@ -1,50 +1,85 @@
 //! Project ownership and terminal navigation; shells and persistence run off the UI thread.
 
+use std::{
+    fmt::Display,
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use gpui::{
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Div, ElementId,
+    Entity, EntityId, FocusHandle, FontWeight, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, PromptLevel, Render, Rgba,
+    ScrollHandle, SharedString, Stateful, Subscription, Svg, Task, Window, WindowBounds,
+    WindowControlArea, actions, anchored, deferred, div, prelude::*, px, rgba,
+};
 use gpui_component::{
     button::{Button, ButtonVariants},
     input::{InputEvent, InputState},
     menu::{ContextMenuExt, DropdownMenu, PopupMenu},
 };
-use std::path::PathBuf;
 
-use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    PathPromptOptions, Pixels, PromptLevel, Render, ScrollHandle, SharedString, Subscription, Task,
-    Window, WindowBounds, WindowControlArea, actions, anchored, deferred, div, prelude::*, px, svg,
+use super::{
+    checklist::ChecklistView,
+    controls::{
+        FocusVisible, OnClickIf, action_button, check_mark, deferred_menu_item, detail_text,
+        focus_bar, hover_label, icon_button, icon_svg, keyboard_in_use, lazy_tooltip, menu_item,
+        pane_placeholder, popup_shell, text_tooltip, watch_keyboard, watch_pointer,
+    },
+    file_editor::FileEditor,
+    project_panels::{FilesPanel, GitPanel, ProjectPanelEvent, filter_field},
+    settings::{SettingsEvent, SettingsPanel},
+    shortcuts,
+    terminal::{TerminalPanelEvent, TerminalSummary, TerminalView},
 };
-
-use super::checklist::ChecklistView;
-use super::controls::{
-    FocusVisible, action_button, check_mark, focus_bar, hover_label, keyboard_in_use, menu_item,
-    text_tooltip, watch_keyboard, watch_pointer,
+use crate::{
+    fonts,
+    services::{
+        app_update::{self, CheckOutcome, PrepareOutcome, ScheduleOutcome},
+        appearance,
+        keymap::{self, Keymap, Shortcut, ShortcutGroup},
+        paths, project_files,
+        project_git::{GitLineStats, GitStatus},
+        terminal_font::{self, TerminalFont},
+        terminal_shell::{self, TerminalShell},
+        terminal_workspace::TerminalWorkspace,
+        window_state::{self, SavedWindow, WindowMode},
+    },
+    theme::{self, terminal_manager as chrome},
 };
-use super::project_panels::{FilesPanel, GitPanel, ProjectPanelEvent};
-use super::settings::{SettingsEvent, SettingsPanel};
-use super::shortcuts;
-use super::terminal::{TerminalPanelEvent, TerminalView};
-use crate::fonts;
-use crate::services::{
-    app_update::{self, CheckOutcome, PrepareOutcome, ScheduleOutcome},
-    keymap::{self, Keymap, Shortcut, ShortcutGroup},
-    terminal_font::{self, TerminalFont},
-    terminal_shell::{self, TerminalShell},
-    terminal_workspace::TerminalWorkspace,
-    window_state::{self, SavedWindow, WindowMode},
-};
-use crate::theme;
-use crate::theme::terminal_manager as chrome;
 
 const APPEARANCE_SAVE_ERROR: &str =
     "The theme changed, but its preference could not be saved. Choose the theme again to retry.";
-const APPEARANCE_LOAD_ERROR: &str =
-    "The saved theme could not be read. Choose a theme to save a new preference.";
-const FONT_LOAD_ERROR: &str =
-    "The saved terminal font could not be read. Choose a font to save a new preference.";
-const SHELL_LOAD_ERROR: &str = "The saved terminal shell could not be read. Choose a shell in Settings to save a new preference.";
-const KEYMAP_LOAD_ERROR: &str =
-    "The saved shortcuts could not be read. Change a shortcut to save a new set.";
 const PREFERENCES_SAVE_ERROR: &str =
     "A setting changed, but it could not be saved. Change a setting again to retry.";
+const UPDATE_LAYOUT_ERROR: &str = "Zeod needs to save the latest layout before restarting. Resolve the layout warning and try again.";
+const SAVE_FAIL_ERROR: &str =
+    "Layout and checklist changes could not be saved. Check storage access and choose Retry save.";
+
+/// `(filename, log_label, load_error_notice)` indexed by `PrefSlot`.
+const PREF_META: [(&str, &str, &str); 4] = [
+    (
+        "appearance.json",
+        "Appearance",
+        "The saved theme could not be read. Choose a theme to save a new preference.",
+    ),
+    (
+        "terminal-font.json",
+        "Terminal font",
+        "The saved terminal font could not be read. Choose a font to save a new preference.",
+    ),
+    (
+        "terminal-shell.json",
+        "Terminal shell",
+        "The saved terminal shell could not be read. Choose a shell in Settings to save a new preference.",
+    ),
+    (
+        "keybindings.json",
+        "Shortcut",
+        "The saved shortcuts could not be read. Change a shortcut to save a new set.",
+    ),
+];
 
 actions!(
     terminal_manager,
@@ -59,7 +94,7 @@ actions!(
         ToggleProjects,
         ToggleChecklist,
         FocusProjects,
-        OpenSettings,
+        OpenSettings
     ]
 );
 
@@ -78,7 +113,13 @@ enum PendingClose {
     UpdateRestart,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseMode {
+    Window,
+    Update,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 enum UpdateState {
     Checking,
     Current,
@@ -86,40 +127,65 @@ enum UpdateState {
     Downloading,
     Prepared(String),
     Scheduling,
+    #[default]
     Unavailable,
     Error(String),
 }
 
-/// Revisions of the terminal font, shell, and shortcut preferences. A file is written
-/// when its revision is ahead of the last revision known to be on disk.
-#[derive(Default)]
-struct PreferenceSaves {
-    font_revision: u64,
-    font_saved: u64,
-    shell_revision: u64,
-    shell_saved: u64,
-    keymap_revision: u64,
-    keymap_saved: u64,
-    saving: bool,
+#[derive(Clone, Copy)]
+enum PrefSlot {
+    Appearance,
+    Font,
+    Shell,
+    Keymap,
 }
 
-impl PreferenceSaves {
-    fn any_dirty(&self) -> bool {
-        self.font_revision != self.font_saved
-            || self.shell_revision != self.shell_saved
-            || self.keymap_revision != self.keymap_saved
-    }
+type StatusGit = (
+    SharedString,
+    Option<usize>,
+    Option<(usize, usize)>,
+    Option<GitLineStats>,
+);
+
+#[derive(Default)]
+struct ManagerState {
+    project_query: String,
+    notice: Option<String>,
+    restore_warning: Option<String>,
+    save_failed: bool,
+    picker_pending: bool,
+    prompt_pending: bool,
+    saving: bool,
+    resizing_sidebar: bool,
+    _save_debounce: Option<Task<()>>,
+    revision: u64,
+    saved_revision: u64,
+    close_after_save: Option<CloseMode>,
+    selector_open: bool,
+    selector_bounds: Option<Bounds<Pixels>>,
+    selector_selected: usize,
+    pref_revs: [u64; 4],
+    pref_saved: [u64; 4],
+    pref_saving: bool,
+    discard_on_close: bool,
+    pending_close: Option<PendingClose>,
+    update_state: UpdateState,
+    update_generation: u64,
+    window_bounds: Option<SavedWindow>,
+    _window_save_task: Option<Task<()>>,
 }
 
 struct ProjectTerminals {
+    name: SharedString,
+    path_display: SharedString,
+    path_lower: String,
     terminal: Entity<TerminalView>,
-    _subscription: Subscription,
     files: Entity<FilesPanel>,
     checklist: Entity<ChecklistView>,
     git: Entity<GitPanel>,
     sidebar_tab: SidebarTab,
     project_kind: Option<&'static str>,
-    _panel_subscriptions: Vec<Subscription>,
+    _subscriptions: [Subscription; 5],
 }
 
 pub(crate) struct TerminalManager {
@@ -129,42 +195,15 @@ pub(crate) struct TerminalManager {
     focus_handle: FocusHandle,
     sidebar_focus: FocusHandle,
     sidebar_width: f32,
-    resizing_sidebar: bool,
-    project_filter: Option<Entity<InputState>>,
-    project_query: String,
-    _project_filter_subscription: Option<Subscription>,
-    notice: Option<String>,
-    restore_warning: Option<String>,
-    save_failed: bool,
-    picker_pending: bool,
-    prompt_pending: bool,
-    saving: bool,
-    _save_debounce: Option<Task<()>>,
-    revision: u64,
-    saved_revision: u64,
-    close_after_save: bool,
-    selector_open: bool,
+    project_filter: Entity<InputState>,
     selector_focus: FocusHandle,
     selector_trigger_focus: FocusHandle,
-    selector_bounds: Option<Bounds<Pixels>>,
     selector_scroll: ScrollHandle,
-    selector_selected: usize,
     project_tabs_scroll: ScrollHandle,
     project_list_scroll: ScrollHandle,
-    appearance_revision: u64,
-    appearance_saving: bool,
-    settings: Option<Entity<SettingsPanel>>,
-    _settings_subscription: Option<Subscription>,
-    preferences: PreferenceSaves,
-    discard_on_close: bool,
-    pending_close: Option<PendingClose>,
-    update_state: UpdateState,
-    update_generation: u64,
-    update_restart_pending: bool,
-    update_scheduling: bool,
-    window_bounds: Option<SavedWindow>,
-    _window_save_task: Option<Task<()>>,
-    _bounds_subscription: Subscription,
+    settings: Option<(Entity<SettingsPanel>, Subscription)>,
+    s: ManagerState,
+    _subscriptions: [Subscription; 2],
 }
 
 impl TerminalManager {
@@ -176,6 +215,37 @@ impl TerminalManager {
         watch_keyboard(cx);
     }
 
+    fn click(
+        cx: &mut Context<Self>,
+        f: fn(&mut Self, &mut Window, &mut Context<Self>),
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |v, _, w, cx| f(v, w, cx))
+    }
+
+    fn spawn_ui<T: 'static>(
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        fut: impl Future<Output = T> + 'static,
+        on_done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
+        cx.spawn_in(w, async move |view, cx| {
+            let value = fut.await;
+            let _ = cx.update(|w, cx| {
+                let _ = view.update(cx, |v, cx| on_done(v, value, w, cx));
+            });
+        })
+    }
+
+    fn spawn_bg<T: Send + 'static>(
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+        on_done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let task = cx.background_executor().spawn(async move { work() });
+        Self::spawn_ui(w, cx, task, on_done).detach();
+    }
+
     pub(crate) fn new(
         initial: PathBuf,
         requested_project: Option<PathBuf>,
@@ -183,86 +253,81 @@ impl TerminalManager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let load_path = storage_path.clone();
-        let appearance_path = storage_path.with_file_name("appearance.json");
-        let font_path = storage_path.with_file_name("terminal-font.json");
-        let shell_path = storage_path.with_file_name("terminal-shell.json");
-        let keymap_path = storage_path.with_file_name("keybindings.json");
-        let load = cx.background_executor().spawn(async move {
+        let lp = storage_path.clone();
+        let load = move || {
+            let p = |slot: PrefSlot| lp.with_file_name(PREF_META[slot as usize].0);
             (
-                TerminalWorkspace::load(&load_path, &initial),
-                crate::services::appearance::load(&appearance_path),
-                terminal_font::load(&font_path),
-                terminal_shell::load(&shell_path),
-                keymap::load(&keymap_path),
+                TerminalWorkspace::load(&lp, &initial),
+                appearance::load(&p(PrefSlot::Appearance)),
+                terminal_font::load(&p(PrefSlot::Font)),
+                terminal_shell::load(&p(PrefSlot::Shell)),
+                keymap::load(&p(PrefSlot::Keymap)),
             )
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            let ((mut workspace, warning), appearance, font, shell, keymap) = load.await;
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    if view.appearance_revision == 0 {
-                        match appearance {
-                            Ok(appearance) => {
-                                theme::set_appearance(appearance);
-                                super::file_editor::FileEditor::apply_appearance(cx);
-                            }
-                            Err(error) => {
-                                eprintln!("Appearance preference could not be read: {error}");
-                                view.add_notice(APPEARANCE_LOAD_ERROR);
-                            }
-                        }
+        };
+        Self::spawn_bg(
+            window,
+            cx,
+            load,
+            move |v, ((mut ws, warn), app, font, sh, km), w, cx| {
+                if let Some(a) = v.check_pref(PrefSlot::Appearance, app) {
+                    theme::set_appearance(a);
+                    FileEditor::apply_appearance(cx);
+                }
+                if let Some(mut f) = v.check_pref(PrefSlot::Font, font) {
+                    if !fonts::is_installed(cx, &f.family) {
+                        v.add_notice(&format!(
+                            "The terminal font “{}” is not installed, so terminals use {}.",
+                            f.family,
+                            terminal_font::DEFAULT_FAMILY
+                        ));
+                        f = f.with_family(terminal_font::DEFAULT_FAMILY.into());
                     }
-                    // A setting changed before the files arrived wins over the saved one.
-                    if view.preferences.font_revision == 0 {
-                        match font {
-                            Ok(font) => view.install_font(font, cx),
-                            Err(error) => {
-                                eprintln!("Terminal font preference could not be read: {error}");
-                                view.add_notice(FONT_LOAD_ERROR);
-                            }
-                        }
+                    v.apply_font(f, cx);
+                }
+                if let Some(mut s) = v.check_pref(PrefSlot::Shell, sh) {
+                    if !terminal_shell::is_available(&s) {
+                        v.add_notice(&format!(
+                        "The saved shell “{}” is no longer installed, so new terminals use the system default.",
+                        s.label()
+                    ));
+                        s = TerminalShell::default();
                     }
-                    if view.preferences.shell_revision == 0 {
-                        match shell {
-                            Ok(shell) => view.install_shell(shell, cx),
-                            Err(error) => {
-                                eprintln!("Terminal shell preference could not be read: {error}");
-                                view.add_notice(SHELL_LOAD_ERROR);
-                            }
-                        }
-                    }
-                    if view.preferences.keymap_revision == 0 {
-                        match keymap {
-                            Ok(keymap) => view.apply_keymap(keymap, cx),
-                            Err(error) => {
-                                eprintln!("Shortcut preference could not be read: {error}");
-                                view.add_notice(KEYMAP_LOAD_ERROR);
-                            }
-                        }
-                    }
-                    let mutated = if let Some(dir) = requested_project {
-                        workspace.insert_project(dir);
-                        true
-                    } else {
-                        false
-                    };
-                    view.restore_warning = warning;
-                    view.workspace = Some(workspace);
-                    view.restore_terminals(window, cx);
-                    if mutated {
-                        view.start_save(window, cx);
-                    } else {
-                        view.saved_revision = view.revision;
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+                    cx.set_global(s);
+                }
+                if let Some(k) = v.check_pref(PrefSlot::Keymap, km) {
+                    v.apply_keymap(k, cx);
+                }
+                let mutated = requested_project.is_some();
+                if let Some(dir) = requested_project {
+                    ws.insert_project(dir);
+                }
+                v.s.restore_warning = warn;
+                let layouts = ws.projects.clone();
+                v.workspace = Some(ws);
+                for p in layouts {
+                    v.push_terminal(p.path, p.tab_count, p.active_tab, w, cx);
+                }
+                v.resize(w, cx);
+                v.focus_active(w, cx);
+                if mutated {
+                    v.start_save(w, cx);
+                } else {
+                    v.s.saved_revision = v.s.revision;
+                }
+                cx.notify();
+            },
+        );
+
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
-        let initial_bounds = Self::capture_window_bounds(window, None);
+        let project_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find project…"));
+        let filter_sub = cx.subscribe(&project_filter, |v, input, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                v.s.project_query = input.read(cx).value().to_lowercase();
+                cx.notify();
+            }
+        });
+        let bounds_sub = cx.observe_window_bounds(window, |v, w, cx| v.resize(w, cx));
         let mut manager = Self {
             workspace: None,
             projects: Vec::new(),
@@ -270,560 +335,372 @@ impl TerminalManager {
             focus_handle,
             sidebar_focus: cx.focus_handle(),
             sidebar_width: chrome::SIDEBAR_WIDTH,
-            resizing_sidebar: false,
-            project_filter: None,
-            project_query: String::new(),
-            _project_filter_subscription: None,
-            notice: None,
-            restore_warning: None,
-            save_failed: false,
-            picker_pending: false,
-            prompt_pending: false,
-            saving: false,
-            _save_debounce: None,
-            revision: 1,
-            saved_revision: 0,
-            close_after_save: false,
-            selector_open: false,
+            project_filter,
             selector_focus: cx.focus_handle(),
             selector_trigger_focus: cx.focus_handle(),
-            selector_bounds: None,
             selector_scroll: ScrollHandle::new(),
-            selector_selected: 0,
             project_tabs_scroll: ScrollHandle::new(),
             project_list_scroll: ScrollHandle::new(),
-            appearance_revision: 0,
-            appearance_saving: false,
             settings: None,
-            _settings_subscription: None,
-            preferences: PreferenceSaves::default(),
-            discard_on_close: false,
-            pending_close: None,
-            update_state: UpdateState::Unavailable,
-            update_generation: 0,
-            update_restart_pending: false,
-            update_scheduling: false,
-            window_bounds: initial_bounds,
-            _window_save_task: None,
-            _bounds_subscription: cx
-                .observe_window_bounds(window, |view, window, cx| view.resize(window, cx)),
-        };
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find project…"));
-        manager._project_filter_subscription = Some(cx.subscribe(
-            &filter,
-            |view, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    view.project_query = input.read(cx).value().to_lowercase();
-                    cx.notify();
-                }
+            s: ManagerState {
+                revision: 1,
+                window_bounds: Self::capture_window_bounds(window, None),
+                ..Default::default()
             },
-        ));
-        manager.project_filter = Some(filter);
+            _subscriptions: [filter_sub, bounds_sub],
+        };
         manager.check_for_updates(window, cx);
         manager
     }
 
-    fn check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn is_scheduling(&self) -> bool {
+        self.s.update_state == UpdateState::Scheduling
+    }
+
+    fn interaction_locked(&self) -> bool {
+        self.is_scheduling() || self.settings.is_some()
+    }
+
+    fn layout_blocked(&self) -> bool {
+        self.s.restore_warning.is_some() || self.s.save_failed
+    }
+
+    fn is_available(&self) -> bool {
+        self.workspace.is_some()
+            && !self.s.prompt_pending
+            && self.s.close_after_save.is_none()
+            && !self.interaction_locked()
+    }
+
+    fn has_unsaved_files(&self, cx: &App) -> bool {
+        self.projects.iter().any(|p| {
+            let t = p.terminal.read(cx);
+            t.has_dirty_files(cx) || t.has_saving_files(cx)
+        })
+    }
+
+    fn has_running_sessions(&self, cx: &App) -> bool {
+        self.projects
+            .iter()
+            .any(|p| p.terminal.read(cx).has_running_sessions(cx))
+    }
+
+    fn project_for(&self, id: EntityId) -> Option<&ProjectTerminals> {
+        self.projects.iter().find(|p| p.terminal.entity_id() == id)
+    }
+
+    fn active_project(&self) -> Option<&ProjectTerminals> {
+        self.workspace
+            .as_ref()
+            .and_then(|w| self.projects.get(w.active))
+    }
+
+    fn on_term(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut TerminalView, &mut Context<TerminalView>),
+    ) {
+        if !self.interaction_locked()
+            && let Some(p) = self.active_project()
+        {
+            p.terminal.update(cx, f);
+        }
+    }
+
+    fn check_for_updates(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if matches!(
-            self.update_state,
+            self.s.update_state,
             UpdateState::Checking | UpdateState::Downloading | UpdateState::Scheduling
         ) {
             return;
         }
-        self.update_generation = self.update_generation.wrapping_add(1);
-        let generation = self.update_generation;
-        self.update_state = UpdateState::Checking;
-        let check = cx
-            .background_executor()
-            .spawn(async { app_update::check_for_update() });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = check.await;
-            let _ = cx.update(|_, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    if view.update_generation != generation {
-                        return;
-                    }
-                    view.update_state = match result {
-                        Ok(CheckOutcome::Current) => UpdateState::Current,
-                        Ok(CheckOutcome::Available { version }) => UpdateState::Available(version),
-                        Ok(CheckOutcome::Prepared { version }) => UpdateState::Prepared(version),
-                        Ok(CheckOutcome::Unavailable) => UpdateState::Unavailable,
-                        Err(error) => UpdateState::Error(error.message().into()),
-                    };
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+        self.s.update_generation = self.s.update_generation.wrapping_add(1);
+        let gen_id = self.s.update_generation;
+        self.s.update_state = UpdateState::Checking;
+        Self::spawn_bg(w, cx, app_update::check_for_update, move |v, r, _, cx| {
+            if v.s.update_generation != gen_id {
+                return;
+            }
+            v.s.update_state = match r {
+                Ok(CheckOutcome::Current) => UpdateState::Current,
+                Ok(CheckOutcome::Available { version }) => UpdateState::Available(version),
+                Ok(CheckOutcome::Prepared { version }) => UpdateState::Prepared(version),
+                Ok(CheckOutcome::Unavailable) => UpdateState::Unavailable,
+                Err(e) => UpdateState::Error(e.message().into()),
+            };
+            cx.notify();
+        });
     }
 
-    fn prepare_and_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_scheduling || self.prompt_pending || self.picker_pending {
-            return;
-        }
-        if matches!(self.update_state, UpdateState::Prepared(_)) {
-            self.request_update_restart(window, cx);
-            return;
-        }
-        if !matches!(
-            self.update_state,
-            UpdateState::Available(_) | UpdateState::Error(_)
-        ) {
-            return;
-        }
-        self.update_generation = self.update_generation.wrapping_add(1);
-        let generation = self.update_generation;
-        self.update_state = UpdateState::Downloading;
-        let prepare = cx
-            .background_executor()
-            .spawn(async { app_update::prepare_update() });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = prepare.await;
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    if view.update_generation != generation {
+    fn activate_update_action(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        match self.s.update_state {
+            UpdateState::Available(_)
+                if !self.is_scheduling() && !self.s.prompt_pending && !self.s.picker_pending =>
+            {
+                self.s.update_generation = self.s.update_generation.wrapping_add(1);
+                let gen_id = self.s.update_generation;
+                self.s.update_state = UpdateState::Downloading;
+                Self::spawn_bg(w, cx, app_update::prepare_update, move |v, r, w, cx| {
+                    if v.s.update_generation != gen_id {
                         return;
                     }
-                    match result {
+                    match r {
                         Ok(PrepareOutcome::Prepared { version }) => {
-                            view.update_state = UpdateState::Prepared(version);
-                            view.request_update_restart(window, cx);
+                            v.s.update_state = UpdateState::Prepared(version);
+                            v.request_update_restart(w, cx);
                         }
-                        Ok(PrepareOutcome::Current) => view.update_state = UpdateState::Current,
+                        Ok(PrepareOutcome::Current) => v.s.update_state = UpdateState::Current,
                         Ok(PrepareOutcome::Unavailable) => {
-                            view.update_state = UpdateState::Unavailable
+                            v.s.update_state = UpdateState::Unavailable;
                         }
-                        Err(error) => {
-                            view.update_state = UpdateState::Error(error.message().into())
-                        }
+                        Err(e) => v.s.update_state = UpdateState::Error(e.message().into()),
                     }
                     cx.notify();
                 });
-            });
-        })
-        .detach();
+            }
+            UpdateState::Prepared(_) => self.request_update_restart(w, cx),
+            UpdateState::Current | UpdateState::Error(_) => self.check_for_updates(w, cx),
+            _ => {}
+        }
     }
 
-    fn request_update_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.is_none()
-            || self.update_scheduling
-            || self.prompt_pending
-            || self.picker_pending
-            || self.close_after_save
-            || self.pending_close.is_some()
-            || !matches!(self.update_state, UpdateState::Prepared(_))
+    fn request_update_restart(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_available()
+            || self.s.picker_pending
+            || self.s.pending_close.is_some()
+            || !matches!(self.s.update_state, UpdateState::Prepared(_))
         {
             return;
         }
-        self.discard_on_close = false;
-        if self.projects.iter().any(|project| {
-            project.terminal.read(cx).has_dirty_files(cx)
-                || project.terminal.read(cx).has_saving_files(cx)
-        }) {
-            self.confirm_dirty_close(PendingClose::UpdateRestart, window, cx);
+        self.s.discard_on_close = false;
+        if self.has_unsaved_files(cx) {
+            self.confirm_dirty_close(PendingClose::UpdateRestart, w, cx);
         } else {
-            self.finish_close_intent(PendingClose::UpdateRestart, window, cx);
+            self.finish_close_intent(PendingClose::UpdateRestart, w, cx);
         }
     }
 
-    fn begin_update_persistence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restore_warning.is_some() || self.save_failed {
-            self.notice = Some(
-                "Zeod needs to save the latest layout before restarting. Resolve the layout warning and try again."
-                    .into(),
-            );
+    fn close_after_persist(&mut self, mode: CloseMode, w: &mut Window, cx: &mut Context<Self>) {
+        if mode == CloseMode::Update && self.layout_blocked() {
+            self.s.notice = Some(UPDATE_LAYOUT_ERROR.into());
             return;
         }
-        self.update_restart_pending = true;
-        self.close_after_save = true;
-        self.persist(window, cx);
+        self.s.close_after_save = Some(mode);
+        self.persist(w, cx);
     }
 
-    fn schedule_prepared_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let UpdateState::Prepared(version) = &self.update_state else {
-            self.update_restart_pending = false;
-            self.close_after_save = false;
+    fn schedule_prepared_update(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let UpdateState::Prepared(version) = self.s.update_state.clone() else {
+            self.s.close_after_save = None;
             return;
         };
-        let version = version.clone();
-        self.update_scheduling = true;
-        self.update_state = UpdateState::Scheduling;
-        self.selector_open = false;
-        window.focus(&self.focus_handle);
+        self.s.update_state = UpdateState::Scheduling;
+        self.s.selector_open = false;
+        w.focus(&self.focus_handle);
         cx.notify();
-        let schedule_version = version.clone();
-        let schedule = cx
-            .background_executor()
-            .spawn(async move { app_update::schedule_prepared_update(&schedule_version) });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = schedule.await;
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    match result {
-                        Ok(ScheduleOutcome::Scheduled) => {
-                            window.remove_window();
-                            return;
-                        }
-                        Ok(ScheduleOutcome::Unavailable) => {
-                            view.release_update_schedule(UpdateState::Unavailable, None);
-                        }
-                        Ok(ScheduleOutcome::NotPrepared) => {
-                            view.release_update_schedule(
-                                UpdateState::Error(
-                                    "The prepared update is no longer available. Check for updates and try again."
-                                        .into(),
-                                ),
-                                None,
-                            );
-                        }
-                        Err(error) => {
-                            // The cached package stays ready for the next explicit restart.
-                            view.release_update_schedule(
-                                UpdateState::Prepared(version.clone()),
-                                Some(error.message().into()),
-                            );
-                        }
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+        let ver = version.clone();
+        let work = move || app_update::schedule_prepared_update(&ver);
+        Self::spawn_bg(w, cx, work, move |v, res, w, cx| {
+            let (state, notice) = match res {
+                Ok(ScheduleOutcome::Scheduled) => return w.remove_window(),
+                Ok(ScheduleOutcome::Unavailable) => (UpdateState::Unavailable, None),
+                Ok(ScheduleOutcome::NotPrepared) => (
+                    UpdateState::Error(
+                        "The prepared update is no longer available. Check for updates and try again."
+                            .into(),
+                    ),
+                    None,
+                ),
+                Err(e) => (UpdateState::Prepared(version), Some(e.message().into())),
+            };
+            v.s.update_state = state;
+            v.s.notice = notice;
+            v.s.close_after_save = None;
+            v.s.discard_on_close = false;
+            v.s.pending_close = None;
+            cx.notify();
+        });
     }
 
-    fn release_update_schedule(&mut self, state: UpdateState, notice: Option<String>) {
-        self.update_state = state;
-        self.notice = notice;
-        self.update_scheduling = false;
-        self.update_restart_pending = false;
-        self.close_after_save = false;
-        self.discard_on_close = false;
-        self.pending_close = None;
-    }
-
-    /// An update restart or the settings dialog owns input until it finishes.
-    fn interaction_locked(&self) -> bool {
-        self.update_scheduling || self.settings.is_some()
-    }
-
-    fn restore_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(workspace) = &self.workspace else {
-            return;
-        };
-        let layouts = workspace.projects.clone();
-        for project in layouts {
-            self.push_terminal(
-                project.path,
-                project.tab_count,
-                project.active_tab,
-                window,
-                cx,
-            );
-        }
-        self.resize(window, cx);
-        self.focus_active(window, cx);
-    }
-
-    fn choose_appearance(
-        &mut self,
-        appearance: theme::Appearance,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.update_scheduling {
-            return;
-        }
-        theme::set_appearance(appearance);
-        super::file_editor::FileEditor::apply_appearance(cx);
-        for project in &self.projects {
-            project
-                .terminal
-                .update(cx, |pane, cx| pane.apply_appearance(cx));
-            project.files.update(cx, |_, cx| cx.notify());
-            project.git.update(cx, |_, cx| cx.notify());
-            project.checklist.update(cx, |_, cx| cx.notify());
-        }
-        self.appearance_revision = self.appearance_revision.wrapping_add(1);
-        self.save_appearance(window, cx);
-        // Keep keyboard focus inside Settings while the dialog owns input.
-        if self.settings.is_none() {
-            self.focus_active(window, cx);
-        }
-        cx.notify();
-    }
-
-    fn save_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.appearance_saving {
-            return;
-        }
-        self.appearance_saving = true;
-        let revision = self.appearance_revision;
-        let appearance = theme::appearance();
-        let path = self.storage_path.with_file_name("appearance.json");
-        let save = cx
-            .background_executor()
-            .spawn(async move { crate::services::appearance::save(&path, appearance) });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = save.await;
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.appearance_saving = false;
-                    if let Err(error) = result {
-                        eprintln!("Appearance preference could not be saved: {error}");
-                        view.add_notice(APPEARANCE_SAVE_ERROR);
-                        view.close_after_save = false;
-                    } else {
-                        view.remove_notice(APPEARANCE_SAVE_ERROR);
-                        view.remove_notice(APPEARANCE_LOAD_ERROR);
-                    }
-                    // Serialize writes so a slow previous choice cannot overwrite the latest one.
-                    if view.appearance_revision != revision {
-                        view.save_appearance(window, cx);
-                    } else if view.close_after_save {
-                        view.complete_window_close(window, cx);
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
-    }
-
-    fn add_notice(&mut self, message: &str) {
-        match &mut self.notice {
-            Some(existing) if existing.contains(message) => {}
-            Some(existing) => {
-                existing.push(' ');
-                existing.push_str(message);
+    fn add_notice(&mut self, msg: &str) {
+        match &mut self.s.notice {
+            Some(s) if s.contains(msg) => {}
+            Some(s) => {
+                s.push(' ');
+                s.push_str(msg);
             }
-            None => self.notice = Some(message.to_owned()),
+            None => self.s.notice = Some(msg.to_owned()),
         }
     }
 
-    fn remove_notice(&mut self, message: &str) {
-        let Some(existing) = &mut self.notice else {
-            return;
-        };
-        let cleaned = existing
-            .replace(message, "")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if cleaned.is_empty() {
-            self.notice = None;
-        } else {
-            *existing = cleaned;
-        }
+    fn remove_notice(&mut self, msg: &str) {
+        self.s.notice = self.s.notice.as_deref().and_then(|s| {
+            let cleaned = s
+                .replace(msg, "")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!cleaned.is_empty()).then_some(cleaned)
+        });
     }
 
-    /// Use a saved font, falling back for this session when it is no longer installed.
-    /// The file is left alone until the user changes a setting.
-    fn install_font(&mut self, font: TerminalFont, cx: &mut Context<Self>) {
-        let font = if fonts::is_installed(cx, &font.family) {
-            font
-        } else {
-            self.add_notice(&format!(
-                "The terminal font “{}” is not installed, so terminals use {}.",
-                font.family,
-                terminal_font::DEFAULT_FAMILY
-            ));
-            font.with_family(terminal_font::DEFAULT_FAMILY.into())
-        };
-        self.apply_font(font, cx);
+    fn check_pref<T, E: Display>(&mut self, slot: PrefSlot, res: Result<T, E>) -> Option<T> {
+        let i = slot as usize;
+        if self.s.pref_revs[i] != 0 {
+            return None;
+        }
+        res.map_err(|e| {
+            eprintln!("{} preference could not be read: {e}", PREF_META[i].1);
+            self.add_notice(PREF_META[i].2);
+        })
+        .ok()
     }
 
     fn apply_font(&mut self, font: TerminalFont, cx: &mut Context<Self>) {
         cx.set_global(font);
-        for project in &self.projects {
-            project
-                .terminal
+        for p in &self.projects {
+            p.terminal
                 .update(cx, |pane, cx| pane.apply_terminal_font(cx));
         }
     }
 
-    /// Use a saved shell, falling back to the system default if its executable was removed.
-    fn install_shell(&mut self, shell: TerminalShell, cx: &mut Context<Self>) {
-        let shell = if terminal_shell::is_available(&shell) {
-            shell
-        } else {
-            self.add_notice(&format!(
-                "The saved shell “{}” is no longer installed, so new terminals use the system default.",
-                shell.label()
-            ));
-            TerminalShell::default()
-        };
-        self.apply_shell(shell, cx);
-    }
-
-    fn apply_shell(&mut self, shell: TerminalShell, cx: &mut Context<Self>) {
-        cx.set_global(shell);
-    }
-
     fn apply_keymap(&mut self, keymap: Keymap, cx: &mut Context<Self>) {
-        let previous = Keymap::global(cx).clone();
-        let current = keymap.clone();
+        let (prev, next) = (Keymap::global(cx).clone(), keymap.clone());
         cx.set_global(keymap);
-        shortcuts::rebind(cx, &previous, &current);
+        shortcuts::rebind(cx, &prev, &next);
     }
 
-    fn set_font(&mut self, font: TerminalFont, window: &mut Window, cx: &mut Context<Self>) {
-        self.preferences.font_revision = self.preferences.font_revision.wrapping_add(1);
-        self.apply_font(font, cx);
-        self.save_preferences(window, cx);
+    fn bump_pref(&mut self, slot: PrefSlot, w: &mut Window, cx: &mut Context<Self>) {
+        let i = slot as usize;
+        self.s.pref_revs[i] = self.s.pref_revs[i].wrapping_add(1);
+        self.save_preferences(w, cx);
         cx.notify();
     }
 
-    fn set_shell(&mut self, shell: TerminalShell, window: &mut Window, cx: &mut Context<Self>) {
-        self.preferences.shell_revision = self.preferences.shell_revision.wrapping_add(1);
-        self.apply_shell(shell, cx);
-        self.save_preferences(window, cx);
-        cx.notify();
-    }
-
-    fn set_keymap(&mut self, keymap: Keymap, window: &mut Window, cx: &mut Context<Self>) {
-        self.preferences.keymap_revision = self.preferences.keymap_revision.wrapping_add(1);
-        self.apply_keymap(keymap, cx);
-        self.save_preferences(window, cx);
-        cx.notify();
-    }
-
-    /// Write whichever preference files are behind. Writes are serialized, so a
-    /// slow earlier write cannot overwrite a newer choice.
-    fn save_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let saves = &mut self.preferences;
-        let font_dirty = saves.font_revision != saves.font_saved;
-        let shell_dirty = saves.shell_revision != saves.shell_saved;
-        let keymap_dirty = saves.keymap_revision != saves.keymap_saved;
-        if saves.saving || !(font_dirty || shell_dirty || keymap_dirty) {
+    /// Write any dirty preference files in a single serialized background batch.
+    fn save_preferences(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.s.pref_saving || self.s.pref_revs == self.s.pref_saved {
             return;
         }
-        saves.saving = true;
-        let (font_revision, shell_revision, keymap_revision) = (
-            saves.font_revision,
-            saves.shell_revision,
-            saves.keymap_revision,
-        );
-        let font = font_dirty.then(|| TerminalFont::global(cx).clone());
-        let shell = shell_dirty.then(|| TerminalShell::global(cx).clone());
-        let keymap = keymap_dirty.then(|| Keymap::global(cx).clone());
-        let font_path = self.storage_path.with_file_name("terminal-font.json");
-        let shell_path = self.storage_path.with_file_name("terminal-shell.json");
-        let keymap_path = self.storage_path.with_file_name("keybindings.json");
-        let save = cx.background_executor().spawn(async move {
-            (
-                font.map(|font| terminal_font::save(&font_path, &font)),
-                shell.map(|shell| terminal_shell::save(&shell_path, &shell)),
-                keymap.map(|keymap| keymap::save(&keymap_path, &keymap)),
-            )
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            let (font, shell, keymap) = save.await;
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    let mut failed = false;
-                    view.preferences.saving = false;
-                    match font {
-                        Some(Ok(())) => view.preferences.font_saved = font_revision,
-                        Some(Err(error)) => {
-                            eprintln!("Terminal font preference could not be saved: {error}");
-                            failed = true;
-                        }
-                        None => {}
-                    }
-                    match shell {
-                        Some(Ok(())) => view.preferences.shell_saved = shell_revision,
-                        Some(Err(error)) => {
-                            eprintln!("Terminal shell preference could not be saved: {error}");
-                            failed = true;
-                        }
-                        None => {}
-                    }
-                    match keymap {
-                        Some(Ok(())) => view.preferences.keymap_saved = keymap_revision,
-                        Some(Err(error)) => {
-                            eprintln!("Shortcut preference could not be saved: {error}");
-                            failed = true;
-                        }
-                        None => {}
-                    }
-                    if failed {
-                        view.add_notice(PREFERENCES_SAVE_ERROR);
-                    } else {
-                        view.remove_notice(PREFERENCES_SAVE_ERROR);
-                        view.save_preferences(window, cx);
-                        if view.close_after_save {
-                            view.complete_window_close(window, cx);
+        self.s.pref_saving = true;
+        let revs = self.s.pref_revs;
+        let dirty = |s: PrefSlot| self.s.pref_revs[s as usize] != self.s.pref_saved[s as usize];
+        let app_v = dirty(PrefSlot::Appearance).then(theme::appearance);
+        let font_v = dirty(PrefSlot::Font).then(|| TerminalFont::global(cx).clone());
+        let shell_v = dirty(PrefSlot::Shell).then(|| TerminalShell::global(cx).clone());
+        let km_v = dirty(PrefSlot::Keymap).then(|| Keymap::global(cx).clone());
+        let base = self.storage_path.clone();
+        let work = move || -> [Option<io::Result<()>>; 4] {
+            let f = |s: PrefSlot| base.with_file_name(PREF_META[s as usize].0);
+            [
+                app_v.map(|v| appearance::save(&f(PrefSlot::Appearance), v)),
+                font_v.map(|v| terminal_font::save(&f(PrefSlot::Font), &v)),
+                shell_v.map(|v| terminal_shell::save(&f(PrefSlot::Shell), &v)),
+                km_v.map(|v| keymap::save(&f(PrefSlot::Keymap), &v)),
+            ]
+        };
+        Self::spawn_bg(w, cx, work, move |v, results, w, cx| {
+            v.s.pref_saving = false;
+            let mut err = [false; 2];
+            for (i, res) in results.into_iter().enumerate() {
+                let is_app = i == PrefSlot::Appearance as usize;
+                match res {
+                    Some(Ok(())) => {
+                        v.s.pref_saved[i] = revs[i];
+                        if is_app {
+                            v.remove_notice(APPEARANCE_SAVE_ERROR);
+                            v.remove_notice(PREF_META[0].2);
                         }
                     }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
-    }
-
-    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.is_none()
-            || self.interaction_locked()
-            || self.prompt_pending
-            || self.picker_pending
-            || self.close_after_save
-            || self.pending_close.is_some()
-        {
-            return;
-        }
-        self.selector_open = false;
-        let panel = cx.new(SettingsPanel::new);
-        self._settings_subscription = Some(cx.subscribe_in(
-            &panel,
-            window,
-            |view, _, event: &SettingsEvent, window, cx| view.on_settings_event(event, window, cx),
-        ));
-        let focus = panel.read(cx).focus_handle().clone();
-        self.settings = Some(panel);
-        window.focus(&focus);
-        cx.notify();
-    }
-
-    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.take().is_none() {
-            return;
-        }
-        self._settings_subscription = None;
-        self.focus_active(window, cx);
-        cx.notify();
-    }
-
-    fn on_settings_event(
-        &mut self,
-        event: &SettingsEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            SettingsEvent::AppearanceChanged(appearance) => {
-                self.choose_appearance(*appearance, window, cx);
-            }
-            SettingsEvent::FontChanged(font) => self.set_font(font.clone(), window, cx),
-            SettingsEvent::ShellChanged(shell) => self.set_shell(shell.clone(), window, cx),
-            SettingsEvent::Closed => self.close_settings(window, cx),
-            SettingsEvent::ShortcutChanged(shortcut, keystroke) => {
-                let mut keymap = Keymap::global(cx).clone();
-                // The dialog checked this chord already; a late conflict keeps the old binding.
-                if keymap.assign(*shortcut, keystroke).is_ok() {
-                    self.set_keymap(keymap, window, cx);
+                    Some(Err(e)) => {
+                        eprintln!("{} preference could not be saved: {e}", PREF_META[i].1);
+                        err[usize::from(!is_app)] = true;
+                    }
+                    None => {}
                 }
             }
-            SettingsEvent::ShortcutReset(shortcut) => {
-                let mut keymap = Keymap::global(cx).clone();
-                keymap.reset(*shortcut);
-                self.set_keymap(keymap, window, cx);
+            if err[0] {
+                v.add_notice(APPEARANCE_SAVE_ERROR);
+                v.s.close_after_save = None;
             }
-            SettingsEvent::AllShortcutsReset => {
-                let mut keymap = Keymap::global(cx).clone();
-                keymap.reset_all();
-                self.set_keymap(keymap, window, cx);
+            if err[1] {
+                v.add_notice(PREFERENCES_SAVE_ERROR);
+            } else {
+                v.remove_notice(PREFERENCES_SAVE_ERROR);
             }
+            if err == [false, false] {
+                v.save_preferences(w, cx);
+                if v.s.close_after_save.is_some() {
+                    v.complete_window_close(w, cx);
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    fn open_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_available() || self.s.picker_pending || self.s.pending_close.is_some() {
+            return;
+        }
+        self.s.selector_open = false;
+        let panel = cx.new(SettingsPanel::new);
+        let sub = cx.subscribe_in(&panel, w, |v, _, e, w, cx| v.on_settings_event(e, w, cx));
+        let focus = panel.read(cx).focus_handle().clone();
+        self.settings = Some((panel, sub));
+        w.focus(&focus);
+        cx.notify();
+    }
+
+    fn on_settings_event(&mut self, e: &SettingsEvent, w: &mut Window, cx: &mut Context<Self>) {
+        match e {
+            SettingsEvent::AppearanceChanged(a) if !self.is_scheduling() => {
+                theme::set_appearance(*a);
+                FileEditor::apply_appearance(cx);
+                for p in &self.projects {
+                    p.terminal.update(cx, |pane, cx| pane.apply_appearance(cx));
+                    p.files.update(cx, |_, cx| cx.notify());
+                    p.git.update(cx, |_, cx| cx.notify());
+                    p.checklist.update(cx, |_, cx| cx.notify());
+                }
+                self.bump_pref(PrefSlot::Appearance, w, cx);
+                if self.settings.is_none() {
+                    self.focus_active(w, cx);
+                }
+            }
+            SettingsEvent::FontChanged(font) => {
+                self.apply_font(font.clone(), cx);
+                self.bump_pref(PrefSlot::Font, w, cx);
+            }
+            SettingsEvent::ShellChanged(shell) => {
+                cx.set_global(shell.clone());
+                self.bump_pref(PrefSlot::Shell, w, cx);
+            }
+            SettingsEvent::Closed if self.settings.take().is_some() => {
+                self.focus_active(w, cx);
+                cx.notify();
+            }
+            SettingsEvent::ShortcutChanged(..)
+            | SettingsEvent::ShortcutReset(_)
+            | SettingsEvent::AllShortcutsReset => {
+                let mut km = Keymap::global(cx).clone();
+                let ok = match e {
+                    SettingsEvent::ShortcutChanged(s, ks) => km.assign(*s, ks).is_ok(),
+                    SettingsEvent::ShortcutReset(s) => {
+                        km.reset(*s);
+                        true
+                    }
+                    SettingsEvent::AllShortcutsReset => {
+                        km.reset_all();
+                        true
+                    }
+                    _ => false,
+                };
+                if ok {
+                    self.apply_keymap(km, cx);
+                    self.bump_pref(PrefSlot::Keymap, w, cx);
+                }
+            }
+            SettingsEvent::AppearanceChanged(_) | SettingsEvent::Closed => {}
         }
     }
 
@@ -832,373 +709,313 @@ impl TerminalManager {
         path: PathBuf,
         count: usize,
         active: usize,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (grid, tab_titles) = self
+        let (grid, tab_titles, reminders) = self
             .workspace
             .as_ref()
-            .and_then(|workspace| workspace.projects.iter().find(|p| p.path == path))
-            .map(|project| (project.grid.clone(), project.tab_titles.clone()))
+            .and_then(|ws| ws.projects.iter().find(|p| p.path == path))
+            .map(|p| (p.grid.clone(), p.tab_titles.clone(), p.checklist.clone()))
             .unwrap_or_default();
         let terminal = cx.new(|cx| {
-            let mut terminal = TerminalView::new(path.clone(), cx);
-            terminal.restore_layout(count, active, cx);
-            terminal.restore_tab_titles(&tab_titles, cx);
-            terminal.restore_grid(grid, cx);
-            terminal
+            let mut t = TerminalView::new(path.clone(), cx);
+            t.restore_layout(count, active, cx);
+            t.restore_tab_titles(&tab_titles, cx);
+            t.restore_grid(grid, cx);
+            t
         });
-        let project_path = path.clone();
-        let subscription = cx.subscribe_in(
-            &terminal,
-            window,
-            move |view, terminal, event, window, cx| {
-                if let TerminalPanelEvent::Review { file, action } = event {
-                    if let Some(project) = view
-                        .projects
-                        .iter()
-                        .find(|project| project.terminal.entity_id() == terminal.entity_id())
-                    {
-                        project
-                            .git
-                            .update(cx, |git, cx| git.dispatch_review(file, action, window, cx));
-                    }
-                    return;
+        let proj_path = path.clone();
+        let term_sub = cx.subscribe_in(&terminal, w, move |v, term, ev, w, cx| match ev {
+            TerminalPanelEvent::Review { file, action } => {
+                if let Some(p) = v.project_for(term.entity_id()) {
+                    p.git
+                        .update(cx, |g, cx| g.dispatch_review(file, action, w, cx));
                 }
-                if matches!(event, TerminalPanelEvent::FilesSaved) {
-                    if let Some(project) = view
-                        .projects
-                        .iter()
-                        .find(|project| project.terminal.entity_id() == terminal.entity_id())
-                    {
-                        project.git.clone().update(cx, |git, cx| git.refresh(cx));
-                    }
-                    return;
+            }
+            TerminalPanelEvent::FilesSaved => {
+                if let Some(p) = v.project_for(term.entity_id()) {
+                    p.git.update(cx, |g, cx| g.refresh(cx));
                 }
-                if matches!(event, TerminalPanelEvent::ContentChanged) {
-                    view.on_content_changed(window, cx);
-                    cx.notify();
-                    return;
-                }
-                if matches!(event, TerminalPanelEvent::CloseRequested) {
-                    terminal.update(cx, |terminal, cx| terminal.activate(cx));
-                }
-                let (count, active) = terminal.read(cx).layout_snapshot();
-                let tab_titles = terminal.read(cx).tab_titles_snapshot(cx);
-                let grid = terminal.read(cx).grid_snapshot();
-                if let Some(workspace) = &mut view.workspace
-                    && let Some(project) = workspace
-                        .projects
-                        .iter_mut()
-                        .find(|project| project.path == path)
-                {
-                    project.update_layout(count, active);
-                    project.update_tab_titles(tab_titles);
-                    project.grid = grid;
-                }
-                view.persist(window, cx);
+            }
+            TerminalPanelEvent::ContentChanged => {
+                v.on_content_changed(w, cx);
                 cx.notify();
-            },
-        );
-        let reminders = self
-            .workspace
-            .as_ref()
-            .and_then(|workspace| workspace.projects.iter().find(|p| p.path == project_path))
-            .map(|project| project.checklist.clone())
-            .unwrap_or_default();
-        let checklist = cx.new(|cx| ChecklistView::new(reminders, window, cx));
-        let checklist_path = project_path.clone();
-        let checklist_subscription =
-            cx.subscribe_in(&checklist, window, move |view, checklist, _, window, cx| {
-                if let Some(workspace) = &mut view.workspace
-                    && let Some(project) = workspace
-                        .projects
-                        .iter_mut()
-                        .find(|p| p.path == checklist_path)
-                {
-                    project.checklist = checklist.read(cx).snapshot();
+            }
+            TerminalPanelEvent::LayoutChanged | TerminalPanelEvent::CloseRequested => {
+                if matches!(ev, TerminalPanelEvent::CloseRequested) {
+                    term.update(cx, |t, cx| t.activate(cx));
                 }
-                view.on_content_changed(window, cx);
-                view.persist(window, cx);
+                let (c, a, titles, grid) = {
+                    let t = term.read(cx);
+                    let (c, a) = t.layout_snapshot();
+                    (c, a, t.tab_titles_snapshot(cx), t.grid_snapshot())
+                };
+                if let Some(ws) = &mut v.workspace
+                    && let Some(p) = ws.projects.iter_mut().find(|p| p.path == path)
+                {
+                    p.update_layout(c, a);
+                    p.update_tab_titles(titles);
+                    p.grid = grid;
+                }
+                v.on_content_changed(w, cx);
+                v.persist(w, cx);
                 cx.notify();
-            });
-        let files =
-            cx.new(|cx| FilesPanel::new(project_path.clone(), terminal.downgrade(), window, cx));
-        let kind_path = project_path.clone();
-        let git = cx.new(|cx| GitPanel::new(project_path, terminal.downgrade(), window, cx));
-        let file_pane = terminal.clone();
-        let file_subscription =
-            cx.subscribe_in(&files, window, move |view, _, event, window, cx| {
-                view.open_panel_item(&file_pane, event, window, cx);
-            });
-        let git_pane = terminal.clone();
-        let git_subscription = cx.subscribe_in(&git, window, move |view, _, event, window, cx| {
-            view.open_panel_item(&git_pane, event, window, cx);
+            }
         });
-        let observed_files = files.clone();
-        let mut last_status_revision = 0u64;
-        let mut last_sync = None;
-        let git_observation = cx.observe(&git, move |_, git, cx| {
-            let (status_revision, sync, status) = {
-                let git = git.read(cx);
-                let rev = git.status_revision();
-                let sync = git.sync_counts();
-                let status = (rev != last_status_revision).then(|| git.status().cloned());
-                (rev, sync, status)
+        let checklist = cx.new(|cx| ChecklistView::new(reminders, w, cx));
+        let cl_path = proj_path.clone();
+        let cl_sub = cx.subscribe_in(&checklist, w, move |v, list, _, w, cx| {
+            if let Some(ws) = &mut v.workspace
+                && let Some(p) = ws.projects.iter_mut().find(|p| p.path == cl_path)
+            {
+                p.checklist = list.read(cx).snapshot();
+            }
+            v.on_content_changed(w, cx);
+            v.persist(w, cx);
+            cx.notify();
+        });
+        let files = cx.new(|cx| FilesPanel::new(proj_path.clone(), terminal.downgrade(), w, cx));
+        let git = cx.new(|cx| GitPanel::new(proj_path.clone(), terminal.downgrade(), w, cx));
+        let (fp, gp) = (terminal.clone(), terminal.clone());
+        let file_sub = cx.subscribe_in(&files, w, move |v, _, e, w, cx| {
+            v.open_panel_item(&fp, e, w, cx);
+        });
+        let git_sub = cx.subscribe_in(&git, w, move |v, _, e, w, cx| {
+            v.open_panel_item(&gp, e, w, cx);
+        });
+        let obs_files = files.clone();
+        let (mut last_rev, mut last_sync) = (0u64, None);
+        let git_obs = cx.observe(&git, move |_, git, cx| {
+            let (rev, sync, status) = {
+                let g = git.read(cx);
+                let r = g.status_revision();
+                (
+                    r,
+                    g.sync_counts(),
+                    (r != last_rev).then(|| g.status().cloned()),
+                )
             };
             if let Some(status) = status {
-                last_status_revision = status_revision;
-                last_sync = sync;
-                match status {
-                    Some(status) => {
-                        observed_files.update(cx, |files, cx| files.set_git_status(&status, cx));
-                    }
-                    None => {
-                        observed_files.update(cx, |files, cx| files.clear_git_status(cx));
-                    }
-                }
+                (last_rev, last_sync) = (rev, sync);
+                obs_files.update(cx, |f, cx| match status {
+                    Some(s) => f.set_git_status(&s, cx),
+                    None => f.clear_git_status(cx),
+                });
                 cx.notify();
             } else if sync != last_sync {
                 last_sync = sync;
                 cx.notify();
             }
         });
-        let terminal_id = terminal.entity_id();
-        let kind_task = cx
-            .background_executor()
-            .spawn(async move { crate::services::project_files::project_kind(&kind_path) });
-        cx.spawn(async move |view, cx| {
-            let kind = kind_task.await;
-            let _ = view.update(cx, |view, cx| {
-                if let Some(project) = view
+        let (tid, kp) = (terminal.entity_id(), proj_path.clone());
+        Self::spawn_bg(
+            w,
+            cx,
+            move || project_files::project_kind(&kp),
+            move |v, k, _, cx| {
+                if let Some(p) = v
                     .projects
                     .iter_mut()
-                    .find(|project| project.terminal.entity_id() == terminal_id)
+                    .find(|p| p.terminal.entity_id() == tid)
                 {
-                    project.project_kind = kind;
+                    p.project_kind = k;
                     cx.notify();
                 }
-            });
-        })
-        .detach();
+            },
+        );
+        let path_str = proj_path.to_string_lossy().into_owned();
+        let path_lower = path_str.to_lowercase();
         self.projects.push(ProjectTerminals {
+            name: project_name(&proj_path).into(),
+            path_display: path_str.into(),
+            path_lower,
             terminal,
-            _subscription: subscription,
             files,
             checklist,
             git,
             sidebar_tab: SidebarTab::Files,
             project_kind: None,
-            _panel_subscriptions: vec![
-                file_subscription,
-                git_subscription,
-                git_observation,
-                checklist_subscription,
-            ],
+            _subscriptions: [term_sub, file_sub, git_sub, git_obs, cl_sub],
         });
     }
 
-    fn active_terminal(&self) -> Option<Entity<TerminalView>> {
-        self.workspace
-            .as_ref()
-            .and_then(|workspace| self.projects.get(workspace.active))
-            .map(|project| project.terminal.clone())
-    }
-
-    fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(terminal) = self.active_terminal() {
-            terminal.update(cx, |terminal, cx| terminal.focus(window, cx));
-        }
-        self.activate_sidebar(cx);
-        if let Some(project) = self.active_project() {
-            project.git.clone().update(cx, |git, cx| git.activate(cx));
-        }
-        if let Some(workspace) = &self.workspace {
-            let name = project_name(&workspace.projects[workspace.active].path);
-            window.set_window_title(&format!("{name} — Zeod"));
+    fn focus_active(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.active_project() {
+            p.terminal.update(cx, |t, cx| t.focus(w, cx));
+            if p.sidebar_tab == SidebarTab::Files {
+                p.files.update(cx, |f, cx| f.activate(cx));
+            }
+            p.git.update(cx, |g, cx| g.activate(cx));
+            w.set_window_title(&format!("{} — Zeod", p.name));
         }
     }
 
-    fn capture_window_bounds(
-        window: &Window,
-        previous: Option<SavedWindow>,
-    ) -> Option<SavedWindow> {
-        let valid_rect = |bounds: Bounds<Pixels>| {
-            let width = f32::from(bounds.size.width);
-            let height = f32::from(bounds.size.height);
-            (width >= window_state::MIN_WINDOW_WIDTH && height >= window_state::MIN_WINDOW_HEIGHT)
-                .then_some((
-                    f32::from(bounds.origin.x),
-                    f32::from(bounds.origin.y),
-                    width,
-                    height,
-                ))
+    fn capture_window_bounds(w: &Window, prev: Option<SavedWindow>) -> Option<SavedWindow> {
+        let valid = |b: Bounds<Pixels>, mode| {
+            let (bw, bh) = (f32::from(b.size.width), f32::from(b.size.height));
+            (bw >= window_state::MIN_WINDOW_WIDTH && bh >= window_state::MIN_WINDOW_HEIGHT).then(
+                || SavedWindow::new(f32::from(b.origin.x), f32::from(b.origin.y), bw, bh, mode),
+            )
         };
-        match window.window_bounds() {
-            WindowBounds::Windowed(bounds) => valid_rect(bounds)
-                .map(|(x, y, width, height)| SavedWindow {
-                    x,
-                    y,
-                    width,
-                    height,
-                    mode: WindowMode::Windowed,
-                })
-                .or(previous),
-            WindowBounds::Maximized(bounds) => valid_rect(bounds)
-                .map(|(x, y, width, height)| SavedWindow {
-                    x,
-                    y,
-                    width,
-                    height,
+        match w.window_bounds() {
+            WindowBounds::Windowed(b) => valid(b, WindowMode::Windowed).or(prev),
+            WindowBounds::Maximized(b) => valid(b, WindowMode::Maximized).or_else(|| {
+                prev.map(|p| SavedWindow {
+                    rect: p.rect,
                     mode: WindowMode::Maximized,
                 })
-                .or_else(|| {
-                    previous.map(|prev| SavedWindow {
-                        mode: WindowMode::Maximized,
-                        ..prev
-                    })
-                }),
-            WindowBounds::Fullscreen(_) => previous,
+            }),
+            WindowBounds::Fullscreen(_) => prev,
         }
     }
 
-    fn schedule_window_state_save(&mut self, cx: &mut Context<Self>) {
-        if self.storage_path.as_os_str().is_empty() {
-            return;
+    fn resize(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let next = Self::capture_window_bounds(w, self.s.window_bounds);
+        if next != self.s.window_bounds {
+            self.s.window_bounds = next;
+            if let (false, Some(saved)) = (self.storage_path.as_os_str().is_empty(), next) {
+                let path = self.storage_path.with_file_name("window-state.json");
+                self.s._window_save_task = Some(cx.spawn(async move |_, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
+                    let _ = cx
+                        .background_executor()
+                        .spawn(async move { window_state::save(&path, saved) })
+                        .await;
+                }));
+            }
         }
-        let Some(saved) = self.window_bounds else {
-            return;
-        };
-        let path = self.storage_path.with_file_name("window-state.json");
-        self._window_save_task = Some(cx.spawn(async move |_, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(350))
-                .await;
-            let _ = cx
-                .background_executor()
-                .spawn(async move { window_state::save(&path, saved) })
-                .await;
-        }));
-    }
-
-    fn resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = Self::capture_window_bounds(window, self.window_bounds);
-        if next != self.window_bounds {
-            self.window_bounds = next;
-            self.schedule_window_state_save(cx);
-        }
-        // Terminal elements measure their own content bounds before resizing the PTY.
         cx.notify();
     }
 
-    fn select_project(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_project(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         if self.interaction_locked() {
             return;
         }
-        let Some(workspace) = &mut self.workspace else {
+        let Some(ws) = &mut self.workspace else {
             return;
         };
-        let previous = workspace.active;
-        if !workspace.select_project(index) {
+        let prev = ws.active;
+        if !ws.select_project(index) {
             return;
         }
-        self.selector_open = false;
+        self.s.selector_open = false;
         self.project_tabs_scroll.scroll_to_item(index);
         self.project_list_scroll.scroll_to_item(index);
-        self.focus_active(window, cx);
-        if previous != index
-            && let Some(project) = self.active_project()
-            && project.git.read(cx).status().is_some()
+        self.focus_active(w, cx);
+        if prev != index
+            && let Some(p) = self.active_project()
+            && p.git.read(cx).status().is_some()
         {
-            project.git.clone().update(cx, |git, cx| git.refresh(cx));
+            p.git.update(cx, |g, cx| g.refresh(cx));
         }
-        self.persist(window, cx);
+        self.persist(w, cx);
         cx.notify();
     }
 
-    fn cycle_project(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(workspace) = &self.workspace else {
-            return;
-        };
-        let count = workspace.projects.len();
-        if count <= 1 {
-            return;
+    fn cycle_project(&mut self, reverse: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ws) = &self.workspace
+            && ws.projects.len() > 1
+        {
+            let n = ws.projects.len();
+            self.select_project((ws.active + if reverse { n - 1 } else { 1 }) % n, w, cx);
         }
-        let next = if reverse {
-            (workspace.active + count - 1) % count
-        } else {
-            (workspace.active + 1) % count
-        };
-        self.select_project(next, window, cx);
     }
 
-    fn choose_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.interaction_locked()
-            || self.picker_pending
-            || self.prompt_pending
-            || self.close_after_save
-            || self.workspace.is_none()
-        {
+    fn toggle_selector(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.s.selector_open = !self.s.selector_open;
+        self.s.selector_selected = self.workspace.as_ref().map_or(0, |ws| ws.active);
+        if self.s.selector_open {
+            self.selector_scroll
+                .scroll_to_item(self.s.selector_selected);
+            w.focus(&self.selector_focus);
+        } else {
+            w.focus(&self.selector_trigger_focus);
+        }
+        cx.notify();
+    }
+
+    fn choose_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_available() || self.s.picker_pending {
             return;
         }
-        self.picker_pending = true;
-        self.selector_open = false;
+        self.s.picker_pending = true;
+        self.s.selector_open = false;
+        let bg = cx.background_executor().clone();
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Add project".into()),
         });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = match picker.await {
+        let fut = async move {
+            match picker.await {
                 Ok(Ok(Some(paths))) => {
-                    cx.background_executor()
-                        .spawn(async move {
-                            let Some(path) = paths.into_iter().next() else {
-                                return Ok(None);
-                            };
-                            let path = std::fs::canonicalize(path).map_err(|_| ())?;
-                            if !path.is_dir() {
-                                return Err(());
-                            }
-                            Ok(Some(
-                                crate::services::paths::without_windows_verbatim_prefix(&path),
-                            ))
-                        })
-                        .await
+                    bg.spawn(async move {
+                        let Some(p) = paths.into_iter().next() else {
+                            return Ok(None);
+                        };
+                        let p = std::fs::canonicalize(p).map_err(|_| ())?;
+                        p.is_dir()
+                            .then(|| paths::without_windows_verbatim_prefix(&p))
+                            .ok_or(())
+                            .map(Some)
+                    })
+                    .await
                 }
                 Ok(Ok(None)) => Ok(None),
                 _ => Err(()),
-            };
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.picker_pending = false;
-                    match result {
-                        Ok(Some(path)) => {
-                            if let Some(workspace) = &mut view.workspace {
-                                let before = workspace.projects.len();
-                                let index = workspace.insert_project(path);
-                                let path = workspace.projects[index].path.clone();
-                                if workspace.projects.len() > before {
-                                    view.push_terminal(path, 1, 0, window, cx);
-                                }
-                                view.resize(window, cx);
-                                view.focus_active(window, cx);
-                                view.persist(window, cx);
-                            }
+            }
+        };
+        Self::spawn_ui(w, cx, fut, |v, res, w, cx| {
+            v.s.picker_pending = false;
+            match res {
+                Ok(Some(path)) => {
+                    if let Some(ws) = &mut v.workspace {
+                        let before = ws.projects.len();
+                        let i = ws.insert_project(path);
+                        let path = ws.projects[i].path.clone();
+                        if ws.projects.len() > before {
+                            v.push_terminal(path, 1, 0, w, cx);
                         }
-                        Ok(None) => view.focus_active(window, cx),
-                        Err(()) => view.notice = Some(
-                            "The folder could not be opened. Choose an accessible project folder."
-                                .into(),
-                        ),
+                        v.resize(w, cx);
+                        v.focus_active(w, cx);
+                        v.persist(w, cx);
                     }
-                    cx.notify();
-                });
-            });
+                }
+                Ok(None) => v.focus_active(w, cx),
+                Err(()) => {
+                    v.s.notice = Some(
+                        "The folder could not be opened. Choose an accessible project folder."
+                            .into(),
+                    );
+                }
+            }
+            cx.notify();
         })
         .detach();
         cx.notify();
+    }
+
+    fn prompt_choice(
+        &mut self,
+        title: &str,
+        detail: &str,
+        buttons: &[&str],
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        on_result: impl FnOnce(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.s.prompt_pending = true;
+        let prompt = w.prompt(PromptLevel::Warning, title, Some(detail), buttons, cx);
+        Self::spawn_ui(w, cx, prompt, move |v, ans, w, cx| {
+            v.s.prompt_pending = false;
+            on_result(v, ans.unwrap_or(0), w, cx);
+            cx.notify();
+        })
+        .detach();
     }
 
     fn prompt_confirm(
@@ -1206,340 +1023,226 @@ impl TerminalManager {
         title: &str,
         detail: &str,
         buttons: [&str; 2],
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
-        on_result: impl FnOnce(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+        on_accept: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        self.prompt_pending = true;
-        let prompt = window.prompt(PromptLevel::Warning, title, Some(detail), &buttons, cx);
-        cx.spawn_in(window, async move |view, cx| {
-            let accepted = prompt.await == Ok(1);
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.prompt_pending = false;
-                    on_result(view, accepted, window, cx);
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+        self.prompt_choice(title, detail, &buttons, w, cx, move |v, choice, w, cx| {
+            if choice == 1 {
+                on_accept(v, w, cx);
+            } else {
+                v.s.discard_on_close = false;
+            }
+        });
     }
 
-    fn remove_project(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.interaction_locked() {
-            return;
-        }
-        let Some(workspace) = &self.workspace else {
-            return;
-        };
-        if self.prompt_pending || workspace.projects.len() <= 1 {
-            return;
-        }
-        let path = workspace.projects[index].path.clone();
-        if self.projects[index].terminal.read(cx).has_dirty_files(cx)
-            || self.projects[index].terminal.read(cx).has_saving_files(cx)
+    fn remove_project_by_path(&mut self, path: &Path, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ws) = &mut self.workspace
+            && let Some(i) = ws.projects.iter().position(|p| p.path == path)
+            && ws.remove_project(i)
         {
-            self.confirm_dirty_close(PendingClose::Project(path), window, cx);
+            self.projects.remove(i);
+            self.focus_active(w, cx);
+            self.persist(w, cx);
+        }
+    }
+
+    fn remove_project(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.interaction_locked() || self.s.prompt_pending {
             return;
         }
-        let title = format!("Remove {}?", project_name(&path));
-        let count = self.projects[index].terminal.read(cx).terminal_count();
+        let Some(ws) = &self.workspace else { return };
+        if ws.projects.len() <= 1 {
+            return;
+        }
+        let path = ws.projects[index].path.clone();
+        let t = self.projects[index].terminal.read(cx);
+        if t.has_dirty_files(cx) || t.has_saving_files(cx) {
+            return self.confirm_dirty_close(PendingClose::Project(path), w, cx);
+        }
+        let title = format!("Remove {}?", self.projects[index].name);
         let detail = format!(
-            "Its {count} terminal{} will close and its saved reminders will be removed. Files on disk stay in place.",
-            if count == 1 { "" } else { "s" }
+            "Its {} will close and its saved reminders will be removed. Files on disk stay in place.",
+            count_label(t.terminal_count(), "terminal")
         );
         self.prompt_confirm(
             &title,
             &detail,
             ["Keep project", "Remove project"],
-            window,
+            w,
             cx,
-            move |view, accepted, window, cx| {
-                if accepted
-                    && let Some(workspace) = &mut view.workspace
-                    && let Some(index) = workspace
-                        .projects
-                        .iter()
-                        .position(|project| project.path == path)
-                    && workspace.remove_project(index)
-                {
-                    view.projects.remove(index);
-                    view.focus_active(window, cx);
-                    view.persist(window, cx);
-                }
-            },
+            move |v, w, cx| v.remove_project_by_path(&path, w, cx),
         );
     }
 
-    fn persist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.revision += 1;
-        if self.restore_warning.is_some() {
+    fn persist(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.s.revision += 1;
+        if self.s.restore_warning.is_some() {
             return;
         }
-        if self.close_after_save {
-            self._save_debounce = None;
-            self.start_save(window, cx);
-            return;
+        if self.s.close_after_save.is_some() {
+            self.start_save(w, cx);
+        } else if !self.s.saving {
+            let target = self.s.revision;
+            let timer = cx.background_executor().timer(Duration::from_millis(200));
+            self.s._save_debounce = Some(Self::spawn_ui(w, cx, timer, move |v, (), w, cx| {
+                if v.s.revision == target && v.s.saved_revision != target {
+                    v.start_save(w, cx);
+                }
+            }));
         }
-        if self.saving {
-            return;
-        }
-        let target_revision = self.revision;
-        self._save_debounce = Some(cx.spawn_in(window, async move |view, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(200))
-                .await;
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    if view.revision == target_revision && view.saved_revision != target_revision {
-                        view.start_save(window, cx);
-                    }
-                });
-            });
-        }));
     }
 
-    fn start_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || self.restore_warning.is_some() {
-            return;
-        }
-        let Some(workspace) = self.workspace.clone() else {
+    fn start_save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let (false, false, Some(ws)) = (
+            self.s.saving,
+            self.s.restore_warning.is_some(),
+            self.workspace.clone(),
+        ) else {
             return;
         };
-        self._save_debounce = None;
-        self.saving = true;
-        self.save_failed = false;
-        let revision = self.revision;
-        let path = self.storage_path.clone();
-        let window_state_to_save = self
+        self.s._save_debounce = None;
+        self.s.saving = true;
+        self.s.save_failed = false;
+        let (rev, path) = (self.s.revision, self.storage_path.clone());
+        let win_st = self
+            .s
             .close_after_save
-            .then_some(Self::capture_window_bounds(window, self.window_bounds))
+            .is_some()
+            .then(|| Self::capture_window_bounds(w, self.s.window_bounds))
             .flatten()
             .filter(|_| !path.as_os_str().is_empty());
-        let window_path = path.with_file_name("window-state.json");
-        let save = cx.background_executor().spawn(async move {
-            if let Some(state) = window_state_to_save {
-                let _ = window_state::save(&window_path, state);
+        let work = move || {
+            if let Some(st) = win_st {
+                let _ = window_state::save(&path.with_file_name("window-state.json"), st);
             }
-            workspace.save_owned(&path)
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = save.await;
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.saving = false;
-                    match result {
-                        Ok(()) => {
-                            view.save_failed = false;
-                            view.saved_revision = revision;
-                            if view.revision != revision {
-                                view.start_save(window, cx);
-                            } else if view.close_after_save {
-                                view.complete_window_close(window, cx);
-                            }
-                        }
-                        Err(error) => {
-                            eprintln!("Terminal layout save failed: {error}");
-                            view.save_failed = true;
-                            view.close_after_save = false;
-                            view.update_restart_pending = false;
-                        }
+            ws.save_owned(&path)
+        };
+        Self::spawn_bg(w, cx, work, move |v, res, w, cx| {
+            v.s.saving = false;
+            match res {
+                Ok(()) => {
+                    v.s.save_failed = false;
+                    v.s.saved_revision = rev;
+                    if v.s.revision != rev {
+                        v.start_save(w, cx);
+                    } else if v.s.close_after_save.is_some() {
+                        v.complete_window_close(w, cx);
                     }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+                }
+                Err(e) => {
+                    eprintln!("Terminal layout save failed: {e}");
+                    v.s.save_failed = true;
+                    v.s.close_after_save = None;
+                }
+            }
+            cx.notify();
+        });
         cx.notify();
     }
 
     pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.update_scheduling {
-            return false;
-        }
         if self.workspace.is_none() {
-            return true;
+            return !self.is_scheduling();
         }
-        if self.prompt_pending
-            || self.picker_pending
-            || self.close_after_save
-            || self.pending_close.is_some()
+        if self.is_scheduling()
+            || self.s.prompt_pending
+            || self.s.picker_pending
+            || self.s.close_after_save.is_some()
+            || self.s.pending_close.is_some()
         {
             return false;
         }
-        self.discard_on_close = false;
-        if self.projects.iter().any(|project| {
-            project.terminal.read(cx).has_dirty_files(cx)
-                || project.terminal.read(cx).has_saving_files(cx)
-        }) {
+        self.s.discard_on_close = false;
+        if self.has_unsaved_files(cx) {
             self.confirm_dirty_close(PendingClose::Window, window, cx);
-            return false;
-        }
-        if self.restore_warning.is_some() || self.save_failed {
+        } else if self.layout_blocked() {
             self.prompt_confirm(
                 "Close without saving this layout?",
                 "Running shells and commands will stop. The previous saved layout will be kept.",
                 ["Cancel", "Close without saving"],
                 window,
                 cx,
-                |_, accepted, window, _| {
-                    if accepted {
-                        window.remove_window();
-                    }
-                },
+                |_, w, _| w.remove_window(),
             );
-            return false;
+        } else if !self.has_running_sessions(cx) {
+            self.close_after_persist(CloseMode::Window, window, cx);
+        } else {
+            self.prompt_confirm(
+                "Close all terminals?",
+                "Running shells and commands will stop. Your project folders and terminal layout will be saved.",
+                ["Cancel", "Close terminals"],
+                window,
+                cx,
+                |v, w, cx| v.close_after_persist(CloseMode::Window, w, cx),
+            );
         }
-        let running = self
-            .projects
-            .iter()
-            .any(|project| project.terminal.read(cx).has_running_sessions(cx));
-        if !running {
-            self.close_after_save = true;
-            self.persist(window, cx);
-            return false;
-        }
-        self.prompt_confirm(
-            "Close all terminals?",
-            "Running shells and commands will stop. Your project folders and terminal layout will be saved.",
-            ["Cancel", "Close terminals"],
-            window,
-            cx,
-            |view, accepted, window, cx| {
-                if accepted {
-                    view.close_after_save = true;
-                    view.persist(window, cx);
-                }
-            },
-        );
         false
     }
 
-    fn replace_saved_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.prompt_pending || self.picker_pending || self.restore_warning.is_none() {
+    fn replace_saved_layout(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.s.prompt_pending || self.s.picker_pending || self.s.restore_warning.is_none() {
             return;
         }
         self.prompt_confirm(
             "Replace the saved layout?",
             "The saved layout could not be restored. Replace it with the projects and terminal tabs currently open?",
             ["Cancel", "Replace saved layout"],
-            window,
+            w,
             cx,
-            |view, accepted, window, cx| {
-                if accepted {
-                    view.restore_warning = None;
-                    view.persist(window, cx);
-                }
+            |v, w, cx| {
+                v.s.restore_warning = None;
+                v.persist(w, cx);
             },
         );
     }
 
-    fn toggle_checklist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_checklist(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.interaction_locked() {
             return;
         }
-        let Some(workspace) = &mut self.workspace else {
+        let Some(ws) = &mut self.workspace else {
             return;
         };
-        workspace.inspector_visible = !workspace.inspector_visible;
-        if workspace.inspector_visible {
-            if f32::from(window.viewport_size().width) < 720.0 {
-                self.notice = Some("Widen the window to show reminders.".into());
-            } else if let Some(project) = self.active_project() {
-                project
-                    .checklist
-                    .update(cx, |list, cx| list.focus(window, cx));
+        ws.inspector_visible = !ws.inspector_visible;
+        if ws.inspector_visible {
+            if f32::from(w.viewport_size().width) < 720.0 {
+                self.s.notice = Some("Widen the window to show reminders.".into());
+            } else if let Some(p) = self.active_project() {
+                p.checklist.update(cx, |list, cx| list.focus(w, cx));
             }
         } else {
-            self.focus_active(window, cx);
+            self.focus_active(w, cx);
         }
-        self.persist(window, cx);
+        self.persist(w, cx);
         cx.notify();
     }
 
-    fn checklist_toggle(&self, enabled: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self.workspace.as_ref().is_some_and(|w| w.inspector_visible);
-        let open_tasks = self
-            .active_project()
-            .map_or(0, |project| project.checklist.read(cx).open_count());
-        let action = if selected { "Hide" } else { "Show" };
-        let shortcut = Keymap::global(cx).hint(Shortcut::ToggleChecklist);
-        let tooltip = if open_tasks > 0 {
-            format!("{action} reminders ({open_tasks} open) · {shortcut}")
-        } else {
-            format!("{action} reminders · {shortcut}")
-        };
-        div()
-            .id("toggle-checklist")
-            .group("toggle-checklist")
-            .debug_selector(|| "toggle-checklist".into())
-            .h_full()
-            .min_w(px(chrome::WINDOW_CONTROL_WIDTH))
-            .px(px(chrome::INSET))
-            .pt(px(2.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(5.0))
-            .border_b_2()
-            .border_color(if selected {
-                theme::focus()
-            } else {
-                gpui::rgba(0)
-            })
-            .tooltip(text_tooltip(tooltip))
-            .when(enabled, |b| {
-                b.tab_index(0)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::panel_lift()))
-                    .active(|s| s.bg(theme::selection()))
-                    .focus_visible(|s| s.bg(theme::selection()))
-                    .on_click(cx.listener(|view, _, window, cx| view.toggle_checklist(window, cx)))
-            })
-            .when(!enabled, |b| b.opacity(0.5))
-            .child(
-                svg()
-                    .path("icons/checklist.svg")
-                    .size(px(chrome::ICON_SIZE))
-                    .flex_shrink_0()
-                    .text_color(if selected {
-                        theme::bone()
-                    } else {
-                        theme::ash()
-                    })
-                    .when(enabled && !selected, |icon| {
-                        icon.group_hover("toggle-checklist", |style| {
-                            style.text_color(theme::bone())
-                        })
-                    }),
-            )
-            .when(open_tasks > 0, |b| {
-                b.child(
-                    div()
-                        .flex_shrink_0()
-                        .font_family(theme::mono())
-                        .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                        .line_height(px(chrome::DETAIL_LINE_HEIGHT))
-                        .text_color(if selected {
-                            theme::focus()
-                        } else {
-                            theme::ash()
-                        })
-                        .child(open_tasks.to_string()),
-                )
-            })
+    fn toggle_sidebar(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.interaction_locked()
+            && let Some(ws) = &mut self.workspace
+        {
+            ws.sidebar_visible = !ws.sidebar_visible;
+            self.resize(w, cx);
+            self.focus_active(w, cx);
+            self.persist(w, cx);
+        }
     }
 
-    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_sidebar(&mut self, tab: Option<SidebarTab>, w: &mut Window, cx: &mut Context<Self>) {
         if self.interaction_locked() {
             return;
         }
-        if let Some(workspace) = &mut self.workspace {
-            workspace.sidebar_visible = !workspace.sidebar_visible;
-            self.resize(window, cx);
-            self.focus_active(window, cx);
-            self.persist(window, cx);
+        if let Some(ws) = &mut self.workspace {
+            if !ws.sidebar_visible {
+                ws.sidebar_visible = true;
+                self.resize(w, cx);
+                self.persist(w, cx);
+            }
+            match tab {
+                Some(t) => self.select_sidebar(t, w, cx),
+                None => self.focus_sidebar(w, cx),
+            }
         }
     }
 
@@ -1547,279 +1250,412 @@ impl TerminalManager {
         &mut self,
         pane: &Entity<TerminalView>,
         event: &ProjectPanelEvent,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.interaction_locked() {
             return;
         }
-        if matches!(event, ProjectPanelEvent::ToggleSidebar) {
-            self.toggle_sidebar(window, cx);
-            return;
-        }
-        if matches!(
-            event,
-            ProjectPanelEvent::FilesChanged
-                | ProjectPanelEvent::BranchChanged
-                | ProjectPanelEvent::WorktreeChanged
-        ) {
-            if let Some(project) = self
-                .projects
-                .iter()
-                .find(|project| project.terminal.entity_id() == pane.entity_id())
-            {
-                if matches!(event, ProjectPanelEvent::FilesChanged) {
-                    project.git.update(cx, |git, cx| git.refresh(cx));
-                } else {
-                    // GitPanel already refreshes itself on branch/worktree mutations.
-                    project.files.update(cx, |files, cx| files.refresh(cx));
-                    pane.update(cx, |pane, cx| pane.reload_clean_files(window, cx));
+        match event {
+            ProjectPanelEvent::ToggleSidebar => return self.toggle_sidebar(w, cx),
+            ProjectPanelEvent::FilesChanged => {
+                if let Some(p) = self.project_for(pane.entity_id()) {
+                    p.git.update(cx, |g, cx| g.refresh(cx));
                 }
+                return;
             }
-            return;
+            ProjectPanelEvent::BranchChanged | ProjectPanelEvent::WorktreeChanged => {
+                if let Some(p) = self.project_for(pane.entity_id()) {
+                    p.files.update(cx, |f, cx| f.refresh(cx));
+                    pane.update(cx, |pane, cx| pane.reload_clean_files(w, cx));
+                }
+                return;
+            }
+            ProjectPanelEvent::OpenFile(_) | ProjectPanelEvent::OpenDiff { .. } => {}
         }
-        let active = self
-            .active_terminal()
-            .is_some_and(|active| active.entity_id() == pane.entity_id());
-        let focus = window.focused(cx);
+        let is_active = self
+            .active_project()
+            .is_some_and(|p| p.terminal.entity_id() == pane.entity_id());
+        let focus = w.focused(cx);
         pane.update(cx, |pane, cx| match event {
-            ProjectPanelEvent::OpenFile(path) => pane.open_file(path.clone(), window, cx),
+            ProjectPanelEvent::OpenFile(path) => pane.open_file(path.clone(), w, cx),
             ProjectPanelEvent::OpenDiff {
                 file,
                 content,
                 activate,
-            } => pane.open_diff(file.clone(), content.clone(), *activate, window, cx),
-            ProjectPanelEvent::ToggleSidebar
-            | ProjectPanelEvent::FilesChanged
-            | ProjectPanelEvent::WorktreeChanged
-            | ProjectPanelEvent::BranchChanged => {}
+            } => {
+                pane.open_diff(file.clone(), content.clone(), *activate, w, cx);
+            }
+            _ => {}
         });
-        if (!active
+        if (!is_active
             || matches!(event, ProjectPanelEvent::OpenDiff { file, .. } if file.commit.is_some()))
             && let Some(focus) = focus
         {
-            window.focus(&focus);
+            w.focus(&focus);
         }
     }
 
-    fn active_project(&self) -> Option<&ProjectTerminals> {
-        self.workspace
-            .as_ref()
-            .and_then(|workspace| self.projects.get(workspace.active))
-    }
-
-    fn activate_sidebar(&mut self, cx: &mut Context<Self>) {
-        let Some(project) = self.active_project() else {
+    fn focus_sidebar(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.active_project() else {
             return;
         };
-        match project.sidebar_tab {
-            SidebarTab::Files => project
-                .files
-                .clone()
-                .update(cx, |panel, cx| panel.activate(cx)),
-            SidebarTab::Git => project
-                .git
-                .clone()
-                .update(cx, |panel, cx| panel.activate(cx)),
-            SidebarTab::Projects => {}
+        match p.sidebar_tab {
+            SidebarTab::Files => p.files.update(cx, |f, cx| f.focus(w, cx)),
+            SidebarTab::Git => p.git.update(cx, |g, cx| g.focus(w, cx)),
+            SidebarTab::Projects => w.focus(&self.sidebar_focus),
         }
     }
 
-    fn focus_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.active_project() else {
-            return;
-        };
-        match project.sidebar_tab {
-            SidebarTab::Files => project
-                .files
-                .clone()
-                .update(cx, |panel, cx| panel.focus(window, cx)),
-            SidebarTab::Git => project
-                .git
-                .clone()
-                .update(cx, |panel, cx| panel.focus(window, cx)),
-            SidebarTab::Projects => window.focus(&self.sidebar_focus),
-        }
-    }
-
-    /// Status bar Git shortcuts reveal a hidden sidebar before switching tabs.
-    fn open_git_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.interaction_locked() {
-            return;
-        }
-        if let Some(workspace) = &mut self.workspace
-            && !workspace.sidebar_visible
+    fn select_sidebar(&mut self, tab: SidebarTab, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ws) = &self.workspace
+            && let Some(p) = self.projects.get_mut(ws.active)
         {
-            workspace.sidebar_visible = true;
-            self.resize(window, cx);
-            self.persist(window, cx);
+            p.sidebar_tab = tab;
         }
-        self.select_sidebar(SidebarTab::Git, window, cx);
-    }
-
-    fn select_sidebar(&mut self, tab: SidebarTab, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(workspace) = &self.workspace
-            && let Some(project) = self.projects.get_mut(workspace.active)
-        {
-            project.sidebar_tab = tab;
-        }
-        self.focus_sidebar(window, cx);
+        self.focus_sidebar(w, cx);
         if tab == SidebarTab::Git
-            && let Some(project) = self.active_project()
+            && let Some(p) = self.active_project()
         {
-            project.git.clone().update(cx, |git, cx| git.refresh(cx));
+            p.git.update(cx, |g, cx| g.refresh(cx));
         }
         cx.notify();
     }
 
-    /// Quiet live signals for a project: Git branch, dirty change count (when non-zero),
-    /// counts of `(exited, failed)` terminals, and unfocused bell attention count.
-    fn project_signals(
+    fn project_info(
         &self,
         index: usize,
-        cx: &gpui::App,
-    ) -> (Option<String>, Option<usize>, (usize, usize), usize) {
-        let Some(project) = self.projects.get(index) else {
-            return (None, None, (0, 0), 0);
+        path: &Path,
+        cx: &App,
+    ) -> (
+        SharedString,
+        SharedString,
+        Option<SharedString>,
+        Option<usize>,
+        TerminalSummary,
+    ) {
+        match self.projects.get(index) {
+            Some(p) => {
+                let g = p.git.read(cx);
+                (
+                    p.name.clone(),
+                    p.path_display.clone(),
+                    g.branch().map(|b| SharedString::from(b.to_owned())),
+                    g.change_count().filter(|&c| c > 0),
+                    p.terminal.read(cx).terminal_summary(cx),
+                )
+            }
+            None => (
+                project_name(path).into(),
+                path.to_string_lossy().into_owned().into(),
+                None,
+                None,
+                TerminalSummary::default(),
+            ),
+        }
+    }
+
+    fn confirm_dirty_close(
+        &mut self,
+        intent: PendingClose,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.s.prompt_pending || self.s.pending_close.is_some() {
+            return;
+        }
+        let detail = if matches!(intent, PendingClose::Project(_)) {
+            "Removing this project also removes its saved reminders and stops its terminals. Save changed files, discard their edits, or cancel."
+        } else {
+            "Closing also stops the affected terminals. Save all changed files, discard their edits, or cancel."
         };
-        let git = project.git.read(cx);
-        let branch = git.branch().map(ToOwned::to_owned);
-        let changes = git.change_count().filter(|&count| count > 0);
-        let terminal = project.terminal.read(cx);
-        let stopped = terminal.stopped_terminal_counts(cx);
-        let attention = terminal.attention_terminal_count(cx);
-        (branch, changes, stopped, attention)
+        let btns = ["Cancel", "Save all and close", "Discard changes and close"];
+        self.prompt_choice(
+            "Save changed files before closing?",
+            detail,
+            &btns,
+            w,
+            cx,
+            move |v, ans, w, cx| {
+                if ans == 1 || ans == 2 {
+                    v.s.discard_on_close = ans == 2;
+                    v.s.pending_close = Some(intent.clone());
+                    if ans == 1 {
+                        for pane in v.close_panes(&intent) {
+                            pane.update(cx, |p, cx| p.save_all(w, cx));
+                        }
+                    }
+                    v.continue_pending_close(w, cx);
+                }
+            },
+        );
+    }
+
+    fn close_panes(&self, intent: &PendingClose) -> Vec<Entity<TerminalView>> {
+        match intent {
+            PendingClose::Window | PendingClose::UpdateRestart => {
+                self.projects.iter().map(|p| p.terminal.clone()).collect()
+            }
+            PendingClose::Project(path) => self
+                .workspace
+                .as_ref()
+                .and_then(|ws| ws.projects.iter().position(|p| &p.path == path))
+                .and_then(|i| self.projects.get(i))
+                .map(|p| vec![p.terminal.clone()])
+                .unwrap_or_default(),
+        }
+    }
+
+    fn on_content_changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.s.close_after_save.take().is_some() {
+            self.s.discard_on_close = false;
+            self.s.notice =
+                Some("Files changed while closing. Review the changes and close again.".into());
+        }
+        self.continue_pending_close(w, cx);
+    }
+
+    fn complete_window_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(mode) = self.s.close_after_save else {
+            return;
+        };
+        if self.is_scheduling()
+            || self.s.saving
+            || self.s.revision != self.s.saved_revision
+            || self.s.pref_saving
+            || self.s.pref_revs != self.s.pref_saved
+        {
+            return;
+        }
+        if !self.s.discard_on_close && self.has_unsaved_files(cx) {
+            self.s.close_after_save = None;
+            self.s.notice = Some(
+                "Files changed while closing. Save them or close again to review the changes."
+                    .into(),
+            );
+            return cx.notify();
+        }
+        match mode {
+            CloseMode::Update => self.schedule_prepared_update(w, cx),
+            CloseMode::Window => w.remove_window(),
+        }
+    }
+
+    fn continue_pending_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(intent) = self.s.pending_close.clone() else {
+            return;
+        };
+        let panes = self.close_panes(&intent);
+        if panes.iter().any(|p| p.read(cx).has_saving_files(cx)) {
+            return;
+        }
+        self.s.pending_close = None;
+        if !self.s.discard_on_close
+            && let Some(pane) = panes
+                .iter()
+                .find(|p| p.read(cx).has_dirty_files(cx))
+                .cloned()
+        {
+            if let Some(i) = self
+                .projects
+                .iter()
+                .position(|p| p.terminal.entity_id() == pane.entity_id())
+            {
+                self.select_project(i, w, cx);
+            }
+            self.s.notice =
+                Some("Some files could not be saved. Resolve their errors before closing.".into());
+            return pane.update(cx, |p, cx| p.focus_dirty_file(w, cx));
+        }
+        self.finish_close_intent(intent, w, cx);
+    }
+
+    fn finish_close_intent(
+        &mut self,
+        intent: PendingClose,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match intent {
+            PendingClose::Window if self.layout_blocked() => w.remove_window(),
+            PendingClose::Window => self.close_after_persist(CloseMode::Window, w, cx),
+            PendingClose::Project(path) => {
+                self.s.discard_on_close = false;
+                self.remove_project_by_path(&path, w, cx);
+            }
+            PendingClose::UpdateRestart if self.layout_blocked() => {
+                self.s.notice = Some(UPDATE_LAYOUT_ERROR.into());
+                self.s.discard_on_close = false;
+            }
+            PendingClose::UpdateRestart if !self.has_running_sessions(cx) => {
+                self.close_after_persist(CloseMode::Update, w, cx);
+            }
+            PendingClose::UpdateRestart => {
+                self.prompt_confirm(
+                    "Restart Zeod to install the update?",
+                    "Running shells and commands will stop after the latest workspace layout is saved.",
+                    ["Cancel", "Restart to update"],
+                    w,
+                    cx,
+                    |v, w, cx| v.close_after_persist(CloseMode::Update, w, cx),
+                );
+            }
+        }
+    }
+
+    fn finish_sidebar_drag(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.s.resizing_sidebar {
+            self.s.resizing_sidebar = false;
+            self.persist(w, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_sidebar_drag(&mut self, e: &MouseMoveEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.s.resizing_sidebar {
+            return;
+        }
+        if e.pressed_button != Some(MouseButton::Left) {
+            return self.finish_sidebar_drag(w, cx);
+        }
+        let clamped =
+            Some(f32::from(e.position.x).clamp(chrome::SIDEBAR_MIN, chrome::SIDEBAR_MAX) as u16);
+        if let Some(ws) = &mut self.workspace
+            && ws.sidebar_width != clamped
+        {
+            ws.sidebar_width = clamped;
+            cx.notify();
+        }
+    }
+
+    fn on_root_key_down(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.interaction_locked() {
+            return cx.stop_propagation();
+        }
+        if e.keystroke.key == "escape" && self.s.selector_open {
+            self.s.selector_open = false;
+            w.focus(&self.selector_trigger_focus);
+            cx.stop_propagation();
+            return cx.notify();
+        }
+        let m = e.keystroke.modifiers;
+        if !m.control && !m.alt && !m.platform {
+            if e.keystroke.key == "tab" && !m.shift {
+                w.focus_next();
+                cx.stop_propagation();
+            } else if e.keystroke.key == "f6" && m.shift {
+                w.focus_prev();
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    fn checklist_toggle(&self, enabled: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let sel = self.workspace.as_ref().is_some_and(|w| w.inspector_visible);
+        let open = self
+            .active_project()
+            .map_or(0, |p| p.checklist.read(cx).open_count());
+        let hint = Keymap::global(cx).hint(Shortcut::ToggleChecklist);
+        let icon = hover_icon(
+            "icons/checklist.svg",
+            chrome::ICON_SIZE,
+            "toggle-checklist",
+            sel,
+            enabled,
+        );
+        let badge_c = if sel { theme::focus() } else { theme::ash() };
+        underline_tab("toggle-checklist", "toggle-checklist", sel, enabled)
+            .debug_selector(|| "toggle-checklist".into())
+            .min_w(px(chrome::WINDOW_CONTROL_WIDTH))
+            .px(px(chrome::INSET))
+            .gap(px(5.0))
+            .justify_center()
+            .tooltip(lazy_tooltip(move || {
+                let verb = if sel { "Hide" } else { "Show" };
+                if open > 0 {
+                    format!("{verb} reminders ({open} open) · {hint}").into()
+                } else {
+                    format!("{verb} reminders · {hint}").into()
+                }
+            }))
+            .on_click_if(enabled, Self::click(cx, Self::toggle_checklist))
+            .child(icon)
+            .when(open > 0, |b| b.child(mono_count(open, badge_c)))
     }
 
     fn project_strip(&self, available: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let (projects, active_index) = self.workspace.as_ref().map_or((&[][..], 0), |workspace| {
-            (workspace.projects.as_slice(), workspace.active)
-        });
-        let can_remove = available && !self.picker_pending && projects.len() > 1;
-        let tabs = projects
-            .iter()
-            .enumerate()
-            .map(|(index, project)| {
-                let active = index == active_index;
-                let name = project_name(&project.path);
-                let (branch, changes, (exited, failed), attention) =
-                    self.project_signals(index, cx);
-                let mut tooltip = project.path.to_string_lossy().into_owned();
-                if let Some(branch) = &branch {
-                    tooltip.push_str(&format!("\nBranch {branch}"));
-                }
-                if let Some(changes) = changes {
-                    tooltip.push_str(&format!(
-                        " · {changes} change{}",
-                        if changes == 1 { "" } else { "s" }
-                    ));
-                }
-                if attention > 0 {
-                    tooltip.push_str(&format!(
-                        "\n{attention} terminal{} waiting for attention",
-                        if attention == 1 { "" } else { "s" }
-                    ));
-                }
-                if failed > 0 {
-                    tooltip.push_str(&format!(
-                        "\n{failed} terminal{} failed",
-                        if failed == 1 { "" } else { "s" }
-                    ));
-                } else if exited > 0 {
-                    tooltip.push_str(&format!(
-                        "\n{exited} terminal{} exited",
-                        if exited == 1 { "" } else { "s" }
-                    ));
-                }
-                let menu_owner = cx.weak_entity();
-                let menu_path = project.path.clone();
-                let tab = div()
-                    .id(("project-tab", index))
-                    .group("project-tab")
-                    .debug_selector(move || format!("project-tab-{index}"))
-                    .h_full()
-                    .max_w(px(chrome::PROJECT_TAB_MAX_WIDTH))
-                    .px(px(10.0))
-                    .pt(px(2.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(chrome::SMALL_GAP))
-                    .border_b_2()
-                    .border_color(if active {
-                        theme::focus()
-                    } else {
-                        gpui::rgba(0)
-                    })
-                    .font_family(chrome::CHROME_FONT)
-                    .text_size(px(chrome::TITLEBAR_TEXT_SIZE))
-                    .line_height(px(chrome::CHROME_LINE_HEIGHT))
-                    .text_color(if active { theme::bone() } else { theme::ash() })
-                    .tooltip(text_tooltip(tooltip))
-                    .when(!available, |tab| tab.opacity(0.55))
-                    .when(available, |tab| {
-                        tab.tab_index(0)
-                            .cursor_pointer()
-                            .hover(|style| style.bg(theme::panel_hover()))
-                            .active(|style| style.bg(theme::selection()))
-                            .focus_visible(|style| {
-                                style.bg(theme::selection()).text_color(theme::bone())
-                            })
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                // Re-clicking the current project switches nothing, but
-                                // typing should still reach its terminal afterwards.
-                                if active {
-                                    view.focus_active(window, cx)
-                                } else {
-                                    view.select_project(index, window, cx)
-                                }
-                            }))
-                    })
-                    .map(|tab| {
-                        if available {
-                            tab.child(hover_label("project-tab", name).truncate())
-                        } else {
-                            tab.child(div().min_w_0().truncate().child(name))
-                        }
-                    })
-                    .children(project_signal_badges(
+        let (projects, active_i) = self
+            .workspace
+            .as_ref()
+            .map_or((&[][..], 0), |w| (w.projects.as_slice(), w.active));
+        let can_remove = available && !self.s.picker_pending && projects.len() > 1;
+        let owner = cx.entity();
+        let tabs = projects.iter().enumerate().map(|(i, proj)| {
+            let active = i == active_i;
+            let (name, path_disp, branch, changes, summary) = self.project_info(i, &proj.path, cx);
+            let badge_c = if active { theme::focus() } else { theme::ash() };
+            let menu = project_menu_builder(&owner, i, &proj.path, can_remove);
+            let label = if available {
+                hover_label("project-tab", name).truncate()
+            } else {
+                div().min_w_0().truncate().child(name)
+            };
+            let tab = underline_tab(("project-tab", i), "project-tab", active, available)
+                .debug_selector(move || format!("project-tab-{i}"))
+                .max_w(px(chrome::PROJECT_TAB_MAX_WIDTH))
+                .px(px(10.0))
+                .gap(px(chrome::SMALL_GAP))
+                .text_size(px(chrome::TITLEBAR_TEXT_SIZE))
+                .tooltip(lazy_tooltip(move || {
+                    project_tooltip(
+                        &path_disp,
+                        branch.as_ref().map(|b| b.as_ref()),
                         changes,
-                        if active { theme::focus() } else { theme::ash() },
-                        attention,
-                        exited,
-                        failed,
-                    ));
-                div()
-                    .id(("project-tab-wrap", index))
-                    .h_full()
-                    .flex_shrink_0()
-                    .child(tab.context_menu(move |menu, _, _| {
-                        project_menu(
-                            menu,
-                            menu_owner.clone(),
-                            index,
-                            menu_path.clone(),
-                            can_remove,
-                        )
-                    }))
-            })
-            .collect::<Vec<_>>();
-        div()
+                        summary,
+                    )
+                }))
+                .on_click_if(
+                    available,
+                    cx.listener(move |v, _, w, cx| {
+                        if active {
+                            v.focus_active(w, cx)
+                        } else {
+                            v.select_project(i, w, cx)
+                        }
+                    }),
+                )
+                .child(label)
+                .children(project_signal_badges(changes, badge_c, summary));
+            div()
+                .id(("project-tab-wrap", i))
+                .h_full()
+                .flex_shrink_0()
+                .child(tab.context_menu(move |m, _, _| menu(m)))
+        });
+        let add_hint = Keymap::global(cx).hint(Shortcut::AddProject);
+        let open = self.s.selector_open;
+        let chevron = if open {
+            "icons/chevron-up.svg"
+        } else {
+            "icons/chevron-down.svg"
+        };
+        let drag = div()
+            .flex_1()
+            .min_w(px(48.0))
+            .h_full()
+            .window_control_area(WindowControlArea::Drag);
+        hstack()
             .flex_1()
             .min_w_0()
             .h_full()
-            .flex()
-            .items_center()
             .child(
-                div()
+                hstack()
                     .id("project-tabs")
                     .track_scroll(&self.project_tabs_scroll)
                     .flex_initial()
                     .min_w_0()
                     .h_full()
                     .overflow_x_scroll()
-                    .flex()
-                    .items_center()
                     .children(tabs),
             )
             .child(
@@ -1827,130 +1663,96 @@ impl TerminalManager {
                     .relative()
                     .ml(px(4.0))
                     .flex_shrink_0()
-                    .on_children_prepainted(cx.processor(
-                        |view, bounds: Vec<Bounds<Pixels>>, _, _| {
-                            view.selector_bounds = bounds.first().copied();
-                        },
-                    ))
-                    .child(
-                        div()
-                            .id("project-selector")
-                            .group("project-selector")
-                            .debug_selector(|| "project-selector".into())
+                    .on_children_prepainted(cx.processor(|v, b: Vec<Bounds<Pixels>>, _, _| {
+                        v.s.selector_bounds = b.first().copied();
+                    }))
+                    .child({
+                        let btn = tb_icon_btn(
+                            "project-selector",
+                            chevron,
+                            chrome::CONTROL_INSET,
+                            available,
+                        );
+                        btn.debug_selector(|| "project-selector".into())
                             .track_focus(&self.selector_trigger_focus)
-                            .size(px(chrome::TAB_LIST_BUTTON))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(chrome::CONTROL_RADIUS))
-                            .border_1()
-                            .border_color(if self.selector_open {
-                                theme::edge_hard()
-                            } else {
-                                gpui::rgba(0)
+                            .when(open, |b| {
+                                b.bg(theme::selection()).border_color(theme::edge_hard())
                             })
-                            .bg(if self.selector_open {
-                                theme::selection()
-                            } else {
-                                gpui::rgba(0)
-                            })
-                            .tooltip(text_tooltip(format!(
-                                "Switch or add project · {}",
-                                Keymap::global(cx).hint(Shortcut::AddProject)
-                            )))
-                            .when(!available, |button| button.opacity(0.55))
-                            .when(available, |button| {
-                                button
-                                    .tab_index(0)
-                                    .cursor_pointer()
-                                    .hover(move |style| {
-                                        style.bg(if self.selector_open {
-                                            theme::selection()
-                                        } else {
-                                            theme::panel_hover()
-                                        })
-                                    })
-                                    .active(|style| style.bg(theme::selection()))
-                                    .focus_visible(|style| style.border_color(theme::focus()))
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.selector_open = !view.selector_open;
-                                        view.selector_selected = view
-                                            .workspace
-                                            .as_ref()
-                                            .map_or(0, |workspace| workspace.active);
-                                        if view.selector_open {
-                                            view.selector_scroll
-                                                .scroll_to_item(view.selector_selected);
-                                            window.focus(&view.selector_focus);
-                                        } else {
-                                            window.focus(&view.selector_trigger_focus);
-                                        }
-                                        cx.notify();
-                                    }))
-                            })
-                            .child(picker_chevron(self.selector_open, available)),
-                    )
-                    .when(self.selector_open, |wrapper| {
-                        wrapper.child(picker_popup(self.project_selector(cx)))
+                            .tooltip(lazy_tooltip(move || {
+                                format!("Switch or add project · {add_hint}").into()
+                            }))
+                            .on_click_if(available, Self::click(cx, Self::toggle_selector))
+                    })
+                    .when(open, |w| {
+                        let popup = anchored().snap_to_window().child(self.project_selector(cx));
+                        w.child(
+                            div()
+                                .absolute()
+                                .top(px(chrome::TAB_LIST_BUTTON + chrome::MENU_GAP))
+                                .left_0()
+                                .child(deferred(popup).with_priority(1)),
+                        )
                     }),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(48.0))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
+            .child(drag)
     }
 
     fn titlebar(
         &self,
         sidebar_visible: bool,
         available: bool,
-        window: &Window,
+        w: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
-            .h(px(chrome::TITLEBAR_HEIGHT))
-            .w_full()
+        let scheduling = self.is_scheduling();
+        let settings_hint = Keymap::global(cx).hint(Shortcut::OpenSettings);
+        let sidebar_hint = Keymap::global(cx).hint(Shortcut::ToggleProjects);
+        let max_tip = if w.is_maximized() {
+            "Restore window"
+        } else {
+            "Maximize window"
+        };
+        let sep = div()
+            .w(px(1.0))
+            .h(px(16.0))
+            .mr(px(4.0))
             .flex_shrink_0()
-            .flex()
-            .items_center()
-            .bg(theme::chrome())
-            .border_b_1()
-            .border_color(theme::edge())
+            .bg(theme::edge());
+        chrome_bar(chrome::TITLEBAR_HEIGHT, theme::chrome(), false)
             .child(
-                div()
+                hstack()
                     .flex_shrink_0()
                     .h_full()
                     .pl(px(chrome::TITLEBAR_INSET))
                     .pr(px(chrome::INSET))
-                    .flex()
-                    .items_center()
                     .whitespace_nowrap()
                     .line_height(px(31.0))
                     .font_family(chrome::HEADING_FONT)
-                    .font_weight(FontWeight::NORMAL)
                     .text_size(px(chrome::WORDMARK_SIZE))
                     .text_color(theme::focus())
                     .child("Zeod."),
             )
-            .when(!sidebar_visible && !self.update_scheduling, |bar| {
-                bar.child(sidebar_toggle(available, cx))
-            })
-            .when(!self.update_scheduling, |bar| {
+            .when(!sidebar_visible && !scheduling, |bar| {
                 bar.child(
-                    div()
-                        .w(px(1.0))
-                        .h(px(16.0))
-                        .mr(px(4.0))
-                        .flex_shrink_0()
-                        .bg(theme::edge()),
+                    tb_icon_btn(
+                        "toggle-projects",
+                        "icons/sidebar.svg",
+                        chrome::ICON_SIZE,
+                        available,
+                    )
+                    .mr(px(4.0))
+                    .tooltip(lazy_tooltip(move || {
+                        format!("Toggle project sidebar · {sidebar_hint}").into()
+                    }))
+                    .on_click_if(available, Self::click(cx, Self::toggle_sidebar)),
                 )
-                .child(self.project_strip(available, cx))
-                .child(self.checklist_toggle(available, cx))
             })
-            .when(self.update_scheduling, |bar| {
+            .when(!scheduling, |bar| {
+                bar.child(sep)
+                    .child(self.project_strip(available, cx))
+                    .child(self.checklist_toggle(available, cx))
+            })
+            .when(scheduling, |bar| {
                 bar.child(
                     div()
                         .flex_1()
@@ -1959,300 +1761,164 @@ impl TerminalManager {
                 )
             })
             .child(
-                window_control(
-                    "open-settings",
-                    format!(
-                        "Settings · {}",
-                        Keymap::global(cx).hint(Shortcut::OpenSettings)
-                    ),
-                    "icons/cog.svg",
-                    false,
-                )
-                .on_click(cx.listener(|view, _, window, cx| view.open_settings(window, cx))),
+                window_control("open-settings", "icons/cog.svg", false, None)
+                    .tooltip(lazy_tooltip(move || {
+                        format!("Settings · {settings_hint}").into()
+                    }))
+                    .on_click(Self::click(cx, Self::open_settings)),
             )
             .child(
                 window_control(
                     "window-minimize",
-                    "Minimize window",
                     "icons/window-min.svg",
                     false,
+                    Some(WindowControlArea::Min),
                 )
-                // Native hit areas keep the Windows caption behavior; the
-                // click handler remains the keyboard activation path.
-                .window_control_area(WindowControlArea::Min)
-                .on_click(|_, window, _| window.minimize_window()),
+                .tooltip(text_tooltip("Minimize window"))
+                .on_click(|_, w, _| w.minimize_window()),
             )
             .child(
                 window_control(
                     "window-maximize",
-                    if window.is_maximized() {
-                        "Restore window"
-                    } else {
-                        "Maximize window"
-                    },
                     "icons/window-max.svg",
                     false,
+                    Some(WindowControlArea::Max),
                 )
-                // Reporting the maximize hit area enables Windows 11 snap layouts.
-                .window_control_area(WindowControlArea::Max)
-                .on_click(|_, window, _| window.zoom_window()),
+                .tooltip(text_tooltip(max_tip))
+                .on_click(|_, w, _| w.zoom_window()),
             )
             .child(
-                window_control(
-                    "window-close",
-                    "Close window",
-                    "icons/window-close.svg",
-                    true,
-                )
-                .on_click(cx.listener(|view, _, window, cx| {
-                    if view.request_close(window, cx) {
-                        window.remove_window();
-                    }
-                })),
+                window_control("window-close", "icons/window-close.svg", true, None)
+                    .tooltip(text_tooltip("Close window"))
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        if v.request_close(w, cx) {
+                            w.remove_window();
+                        }
+                    })),
             )
     }
 
-    fn update_footer(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let status = match &self.update_state {
-            UpdateState::Unavailable => {
-                format!("Zeod {} · dev build", app_update::CURRENT_VERSION)
-            }
-            UpdateState::Checking => "Checking for updates…".to_owned(),
-            UpdateState::Current => format!("Zeod {}", app_update::CURRENT_VERSION),
-            UpdateState::Available(version) => format!("Update {version} available"),
-            UpdateState::Downloading => "Preparing update…".to_owned(),
-            UpdateState::Prepared(version) => format!("Update {version} ready"),
-            UpdateState::Scheduling => "Starting update…".to_owned(),
-            UpdateState::Error(_) => "Update check failed".to_owned(),
+    fn update_footer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ver = app_update::CURRENT_VERSION;
+        let (status, actionable, is_err): (SharedString, bool, bool) = match &self.s.update_state {
+            UpdateState::Unavailable => (format!("Zeod {ver} · dev build").into(), false, false),
+            UpdateState::Checking => ("Checking for updates…".into(), false, false),
+            UpdateState::Current => (format!("Zeod {ver}").into(), false, false),
+            UpdateState::Available(v) => (format!("Update {v} available").into(), true, false),
+            UpdateState::Downloading => ("Preparing update…".into(), false, false),
+            UpdateState::Prepared(v) => (format!("Update {v} ready").into(), true, false),
+            UpdateState::Scheduling => ("Starting update…".into(), false, false),
+            UpdateState::Error(_) => ("Update check failed".into(), true, true),
         };
-        let owner = cx.weak_entity();
-        let state = self.update_state.clone();
-        div()
+        let (owner, state) = (cx.entity(), self.s.update_state.clone());
+        let (tip_state, tip_status) = (state.clone(), status.clone());
+        let tooltip = lazy_tooltip(move || match &tip_state {
+            UpdateState::Current => "Zeod is up to date".into(),
+            UpdateState::Available(_) => "Download, then restart to update".into(),
+            UpdateState::Prepared(_) => "Restart to finish updating".into(),
+            UpdateState::Error(d) => format!("{d}\nClick to check for updates again").into(),
+            _ => tip_status.clone(),
+        });
+        hstack()
             .id("app-update-status")
             .min_w_0()
-            .flex()
-            .items_center()
             .gap(px(12.0))
-            .child({
-                let actionable = matches!(
-                    self.update_state,
-                    UpdateState::Available(_) | UpdateState::Prepared(_) | UpdateState::Error(_)
-                );
-                let tooltip = match &self.update_state {
-                    UpdateState::Current => "Zeod is up to date".to_owned(),
-                    UpdateState::Available(_) => "Download, then restart to update".to_owned(),
-                    UpdateState::Prepared(_) => "Restart to finish updating".to_owned(),
-                    UpdateState::Error(detail) => {
-                        format!("{detail}\nClick to check for updates again")
-                    }
-                    _ => status.clone(),
-                };
-                if actionable {
-                    status_segment("update-message")
-                        .min_w_0()
-                        .text_color(if matches!(self.update_state, UpdateState::Error(_)) {
+            .child(
+                status_segment("update-message", actionable)
+                    .min_w_0()
+                    .tooltip(tooltip)
+                    .when(actionable, |el| {
+                        el.text_color(if is_err {
                             theme::error()
                         } else {
                             theme::focus()
                         })
-                        .tooltip(text_tooltip(tooltip))
-                        .on_click(cx.listener(|view, _, window, cx| match view.update_state {
-                            UpdateState::Available(_) => view.prepare_and_restart(window, cx),
-                            UpdateState::Prepared(_) => view.request_update_restart(window, cx),
-                            UpdateState::Error(_) => view.check_for_updates(window, cx),
-                            _ => {}
-                        }))
-                        .child(div().min_w_0().truncate().child(status))
-                        .into_any_element()
-                } else {
-                    div()
-                        .id("update-message")
-                        .h(px(22.0))
-                        .px(px(6.0))
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .tooltip(text_tooltip(tooltip))
-                        .child(div().min_w_0().truncate().child(status))
-                        .into_any_element()
-                }
-            })
+                        .on_click(Self::click(cx, Self::activate_update_action))
+                    })
+                    .child(div().min_w_0().truncate().child(status)),
+            )
             .child(
                 div()
                     .id("status-menu-tip")
                     .tooltip(text_tooltip("Version and updates"))
                     .child(
-                        Button::new("status-menu")
-                            .ghost()
-                            .size(px(24.0))
-                            .p_0()
-                            .child(overflow_icon())
-                            .dropdown_menu(move |menu, _, _| {
-                                let owner = owner.clone();
-                                let settings_owner = owner.clone();
-                                let menu = menu.item(
-                                    menu_item(
-                                        format!("Zeod {}", app_update::CURRENT_VERSION),
-                                        None,
-                                    )
-                                    .disabled(true),
-                                );
-                                let menu = menu.item(menu_item("Settings…", None).on_click(
-                                    move |_, window, cx| {
-                                        let owner = settings_owner.clone();
-                                        window.defer(cx, move |window, cx| {
-                                            let _ = owner.update(cx, |view, cx| {
-                                                view.open_settings(window, cx)
-                                            });
-                                        });
-                                    },
-                                ));
-                                let (label, enabled) = match state {
-                                    UpdateState::Available(_) => ("Update and restart", true),
-                                    UpdateState::Prepared(_) => ("Restart to update", true),
-                                    UpdateState::Current | UpdateState::Error(_) => {
-                                        ("Check for updates", true)
-                                    }
-                                    UpdateState::Unavailable => {
-                                        ("Updates are available in installed builds", false)
-                                    }
-                                    _ => ("Update in progress…", false),
-                                };
-                                menu.item(menu_item(label, None).disabled(!enabled).on_click(
-                                    move |_, window, cx| {
-                                        let owner = owner.clone();
-                                        window.defer(cx, move |window, cx| {
-                                            let _ = owner.update(cx, |view, cx| {
-                                                match view.update_state {
-                                                    UpdateState::Available(_) => {
-                                                        view.prepare_and_restart(window, cx)
-                                                    }
-                                                    UpdateState::Prepared(_) => {
-                                                        view.request_update_restart(window, cx)
-                                                    }
-                                                    UpdateState::Current
-                                                    | UpdateState::Error(_) => {
-                                                        view.check_for_updates(window, cx)
-                                                    }
-                                                    _ => {}
-                                                }
-                                            });
-                                        });
-                                    },
-                                ))
-                            }),
+                        overflow_btn("status-menu", 24.0).dropdown_menu(move |menu, _, _| {
+                            let (label, enabled) = match state {
+                                UpdateState::Available(_) => ("Update and restart", true),
+                                UpdateState::Prepared(_) => ("Restart to update", true),
+                                UpdateState::Current | UpdateState::Error(_) => {
+                                    ("Check for updates", true)
+                                }
+                                UpdateState::Unavailable => {
+                                    ("Updates are available in installed builds", false)
+                                }
+                                _ => ("Update in progress…", false),
+                            };
+                            let settings_item =
+                                deferred_menu_item("Settings…", None, &owner, Self::open_settings);
+                            let update_item = deferred_menu_item(
+                                label,
+                                None,
+                                &owner,
+                                Self::activate_update_action,
+                            )
+                            .disabled(!enabled);
+                            menu.item(menu_item(format!("Zeod {ver}"), None).disabled(true))
+                                .item(settings_item)
+                                .item(update_item)
+                        }),
                     ),
             )
             .into_any_element()
     }
 
-    fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(
+        &self,
+        changed: Option<usize>,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        const TABS: [(SidebarTab, &str, &str); 3] = [
+            (SidebarTab::Files, "Files", "icons/files.svg"),
+            (SidebarTab::Projects, "Projects", "icons/folder.svg"),
+            (SidebarTab::Git, "Git", "icons/branch.svg"),
+        ];
         let tab = self
             .active_project()
-            .map_or(SidebarTab::Projects, |project| project.sidebar_tab);
-        // A clean tree needs no badge; "Git 0" only adds noise.
-        let changed = self
-            .active_project()
-            .and_then(|project| project.git.read(cx).change_count())
-            .filter(|count| *count > 0);
+            .map_or(SidebarTab::Projects, |p| p.sidebar_tab);
+        let changed = changed.filter(|&c| c > 0);
         let content = match (tab, self.active_project()) {
-            (SidebarTab::Files, Some(project)) => project.files.clone().into_any_element(),
-            (SidebarTab::Git, Some(project)) => project.git.clone().into_any_element(),
-            _ => self.projects_panel(window, cx).into_any_element(),
+            (SidebarTab::Files, Some(p)) => p.files.clone().into_any_element(),
+            (SidebarTab::Git, Some(p)) => p.git.clone().into_any_element(),
+            _ => self.projects_panel(w, cx).into_any_element(),
         };
-        div()
+        vstack()
             .w(px(self.sidebar_width))
             .h_full()
             .min_w_0()
             .overflow_hidden()
             .flex_shrink_0()
-            .flex()
-            .flex_col()
             .bg(theme::floor())
             .border_r_1()
             .border_color(theme::edge())
             .child(
-                div()
-                    .h(px(chrome::SIDEBAR_NAV_HEIGHT))
-                    .flex_shrink_0()
-                    .flex()
+                chrome_bar(chrome::SIDEBAR_NAV_HEIGHT, theme::floor(), false)
                     .px(px(12.0))
-                    .bg(theme::floor())
-                    .border_b_1()
-                    .border_color(theme::edge())
-                    .children(
-                        [
-                            (SidebarTab::Files, "Files"),
-                            (SidebarTab::Projects, "Projects"),
-                            (SidebarTab::Git, "Git"),
-                        ]
-                        .into_iter()
-                        .map(|(item, label)| {
-                            div()
-                                .id(SharedString::from(format!("sidebar-{label}")))
-                                .group("sidebar-tab")
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .pt(px(2.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(chrome::SMALL_GAP))
-                                .border_b_2()
-                                .border_color(if tab == item {
-                                    theme::focus()
-                                } else {
-                                    gpui::rgba(0x00000000)
-                                })
-                                .text_size(px(12.0))
-                                .text_color(if tab == item {
-                                    theme::bone()
-                                } else {
-                                    theme::ash()
-                                })
-                                .tab_index(0)
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme::panel_hover()))
-                                .focus_visible(|style| {
-                                    style.bg(theme::selection()).border_color(theme::focus())
-                                })
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.select_sidebar(item, window, cx)
-                                }))
-                                .child(
-                                    svg()
-                                        .path(match item {
-                                            SidebarTab::Files => "icons/files.svg",
-                                            SidebarTab::Projects => "icons/folder.svg",
-                                            SidebarTab::Git => "icons/branch.svg",
-                                        })
-                                        .size(px(14.0))
-                                        .text_color(if tab == item {
-                                            theme::bone()
-                                        } else {
-                                            theme::ash()
-                                        })
-                                        .when(tab != item, |icon| {
-                                            icon.group_hover("sidebar-tab", |style| {
-                                                style.text_color(theme::bone())
-                                            })
-                                        }),
-                                )
-                                .child(hover_label("sidebar-tab", label))
-                                .when(item == SidebarTab::Git, |item| {
-                                    item.when_some(changed, |item, count| {
-                                        item.child(
-                                            div()
-                                                .font_family(theme::mono())
-                                                .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                                                .text_color(theme::focus())
-                                                .child(count.to_string()),
-                                        )
-                                    })
-                                })
-                        }),
-                    ),
+                    .children(TABS.into_iter().map(|(item, label, icon)| {
+                        let active = tab == item;
+                        underline_tab(("sidebar-tab", item as usize), "sidebar-tab", active, true)
+                            .flex_1()
+                            .min_w_0()
+                            .justify_center()
+                            .gap(px(chrome::SMALL_GAP))
+                            .text_size(px(12.0))
+                            .on_click(cx.listener(move |v, _, w, cx| v.select_sidebar(item, w, cx)))
+                            .child(hover_icon(icon, 14.0, "sidebar-tab", active, true))
+                            .child(hover_label("sidebar-tab", label))
+                            .when_some(changed.filter(|_| item == SidebarTab::Git), |r, c| {
+                                r.child(mono_count(c, theme::focus()))
+                            })
+                    })),
             )
             .child(
                 div()
@@ -2264,140 +1930,118 @@ impl TerminalManager {
             )
     }
 
-    fn project_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (projects, active_index) = self.workspace.as_ref().map_or((&[][..], 0), |workspace| {
-            (workspace.projects.as_slice(), workspace.active)
-        });
-        let add_selected = self.selector_selected == projects.len();
-        let rows = projects
-            .iter()
-            .enumerate()
-            .map(|(index, project)| {
-                let active = active_index == index;
-                let (branch, changes, (exited, failed), attention) =
-                    self.project_signals(index, cx);
-                div()
-                    .id(("choose-project", index))
-                    .h(px(chrome::MENU_ROW_HEIGHT))
-                    .px(px(chrome::COMPACT_GAP))
-                    .flex()
-                    .items_center()
-                    .gap(px(chrome::COMPACT_GAP))
-                    .rounded(px(chrome::CONTROL_RADIUS))
-                    .border_1()
-                    .border_color(if self.selector_selected == index {
-                        theme::focus()
-                    } else {
-                        gpui::rgba(0)
-                    })
-                    .cursor_pointer()
-                    .map(|row| {
-                        if self.selector_selected == index {
-                            row.bg(theme::selection())
-                        } else {
-                            row.hover(|style| style.bg(theme::panel_hover()))
-                        }
-                    })
-                    .tooltip(text_tooltip(project.path.to_string_lossy().into_owned()))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.select_project(index, window, cx)
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(project_name(&project.path)),
-                    )
-                    .when_some(branch, |row, branch| {
-                        row.child(
-                            div()
-                                .max_w(px(84.0))
-                                .flex_shrink_0()
-                                .truncate()
-                                .font_family(theme::mono())
-                                .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                                .text_color(theme::ash())
-                                .child(branch),
-                        )
-                    })
-                    .children(project_signal_badges(
-                        changes,
-                        theme::focus(),
-                        attention,
-                        exited,
-                        failed,
-                    ))
-                    .child(
-                        div()
-                            .w(px(chrome::ICON_SIZE))
-                            .flex_shrink_0()
-                            .when(active, |mark| mark.child(check_mark())),
-                    )
-            })
-            .collect::<Vec<_>>();
+    fn sidebar_resize_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .id("project-selector-menu")
-            .track_focus(&self.selector_focus)
-            .occlude()
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                let count = view
-                    .workspace
-                    .as_ref()
-                    .map_or(0, |workspace| workspace.projects.len());
-                match event.keystroke.key.as_str() {
-                    "up" => view.selector_selected = (view.selector_selected + count) % (count + 1),
-                    "down" => view.selector_selected = (view.selector_selected + 1) % (count + 1),
-                    "tab" if !event.keystroke.modifiers.shift => {
-                        view.selector_selected = (view.selector_selected + 1) % (count + 1);
-                    }
-                    "enter" | "space" => {
-                        if view.selector_selected < count {
-                            view.select_project(view.selector_selected, window, cx);
-                        } else {
-                            view.choose_project(window, cx);
-                        }
-                    }
-                    "escape" => {
-                        view.selector_open = false;
-                        window.focus(&view.selector_trigger_focus);
-                    }
+            .id("sidebar-resize")
+            .absolute()
+            .right(px(-3.0))
+            .top_0()
+            .bottom_0()
+            .w(px(6.0))
+            .cursor(CursorStyle::ResizeLeftRight)
+            .tab_index(0)
+            .tooltip(text_tooltip(
+                "Resize sidebar · Left/Right arrows · Home to reset",
+            ))
+            .focus_visible(|s| s.bg(theme::edge_hard()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| {
+                    v.s.resizing_sidebar = true;
+                    cx.stop_propagation();
+                }),
+            )
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                let next = match e.keystroke.key.as_str() {
+                    "left" => Some((v.sidebar_width - 16.0).max(chrome::SIDEBAR_MIN) as u16),
+                    "right" => Some((v.sidebar_width + 16.0).min(chrome::SIDEBAR_MAX) as u16),
+                    "home" => None,
                     _ => return,
+                };
+                if let Some(ws) = &mut v.workspace {
+                    ws.sidebar_width = next;
                 }
-                view.selector_scroll.scroll_to_item(view.selector_selected);
+                v.persist(w, cx);
                 cx.stop_propagation();
                 cx.notify();
             }))
+    }
+
+    fn project_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (projects, active_i) = self
+            .workspace
+            .as_ref()
+            .map_or((&[][..], 0), |w| (w.projects.as_slice(), w.active));
+        let add_sel = self.s.selector_selected == projects.len();
+        let rows = projects.iter().enumerate().map(|(i, proj)| {
+            let (name, path_disp, branch, changes, summary) = self.project_info(i, &proj.path, cx);
+            let check = div()
+                .w(px(chrome::ICON_SIZE))
+                .flex_shrink_0()
+                .when(active_i == i, |m| m.child(check_mark()));
+            selector_row(("choose-project", i), self.s.selector_selected == i, true)
+                .tooltip(text_tooltip(path_disp))
+                .on_click(cx.listener(move |v, _, w, cx| v.select_project(i, w, cx)))
+                .child(div().flex_1().min_w_0().truncate().child(name))
+                .when_some(branch, |row, b| {
+                    row.child(
+                        detail_text(b)
+                            .max_w(px(84.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .font_family(theme::mono()),
+                    )
+                })
+                .children(project_signal_badges(changes, theme::focus(), summary))
+                .child(check)
+        });
+        popup_shell(300.0)
+            .id("project-selector-menu")
             .debug_selector(|| "project-selector-menu".into())
-            .w(px(300.0))
+            .track_focus(&self.selector_focus)
+            .occlude()
             .max_h(px(chrome::MENU_MAX_HEIGHT))
             .overflow_y_scroll()
             .track_scroll(&self.selector_scroll)
             .p(px(chrome::SMALL_GAP))
-            .rounded(px(chrome::CONTROL_RADIUS))
-            .font_family(chrome::CHROME_FONT)
-            .font_weight(FontWeight::NORMAL)
             .text_size(px(chrome::CONTROL_TEXT_SIZE))
             .line_height(px(chrome::CONTROL_LINE_HEIGHT))
             .text_color(theme::bone())
-            .bg(theme::panel_lift())
-            .border_1()
             .border_color(theme::edge_hard())
-            .on_mouse_down_out(
-                cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                    if view
-                        .selector_bounds
-                        .is_some_and(|bounds| bounds.contains(&event.position))
-                    {
-                        return;
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                let count = v.workspace.as_ref().map_or(0, |ws| ws.projects.len());
+                match e.keystroke.key.as_str() {
+                    "up" | "down" => {
+                        let d = if e.keystroke.key == "up" { count } else { 1 };
+                        v.s.selector_selected = (v.s.selector_selected + d) % (count + 1);
                     }
-                    view.selector_open = false;
-                    if view.selector_focus.is_focused(window) {
-                        view.focus_active(window, cx);
+                    "tab" if !e.keystroke.modifiers.shift => {
+                        v.s.selector_selected = (v.s.selector_selected + 1) % (count + 1);
                     }
-                    cx.notify();
-                }),
-            )
+                    "enter" | "space" if v.s.selector_selected < count => {
+                        v.select_project(v.s.selector_selected, w, cx);
+                    }
+                    "enter" | "space" => v.choose_project(w, cx),
+                    "escape" => {
+                        v.s.selector_open = false;
+                        w.focus(&v.selector_trigger_focus);
+                    }
+                    _ => return,
+                }
+                v.selector_scroll.scroll_to_item(v.s.selector_selected);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_mouse_down_out(cx.listener(|v, e: &MouseDownEvent, w, cx| {
+                if v.s.selector_bounds.is_some_and(|b| b.contains(&e.position)) {
+                    return;
+                }
+                v.s.selector_open = false;
+                if v.selector_focus.is_focused(w) {
+                    v.focus_active(w, cx);
+                }
+                cx.notify();
+            }))
             .children(rows)
             .child(
                 div()
@@ -2406,468 +2050,144 @@ impl TerminalManager {
                     .border_t_1()
                     .border_color(theme::edge())
                     .child(
-                        div()
-                            .id("selector-add-project")
-                            .h(px(chrome::MENU_ROW_HEIGHT))
-                            .px(px(chrome::COMPACT_GAP))
-                            .flex()
-                            .items_center()
-                            .gap(px(chrome::COMPACT_GAP))
-                            .rounded(px(chrome::CONTROL_RADIUS))
-                            .border_1()
-                            .border_color(gpui::rgba(0))
-                            .when(add_selected, |row| {
-                                row.bg(theme::selection()).border_color(theme::focus())
-                            })
-                            .when(!self.picker_pending, |row| {
-                                row.cursor_pointer()
-                                    .when(!add_selected, |row| {
-                                        row.hover(|style| style.bg(theme::panel_hover()))
-                                    })
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.choose_project(window, cx)
-                                    }))
-                            })
-                            .when(self.picker_pending, |row| row.opacity(0.55))
-                            .child(
-                                svg()
-                                    .path("icons/plus.svg")
-                                    .size(px(14.0))
-                                    .flex_shrink_0()
-                                    .text_color(theme::ash()),
+                        selector_row("selector-add-project", add_sel, !self.s.picker_pending)
+                            .on_click_if(
+                                !self.s.picker_pending,
+                                Self::click(cx, Self::choose_project),
                             )
+                            .child(icon_svg("icons/plus.svg", 14.0, theme::ash()))
                             .child("Add project folder…"),
                     ),
             )
     }
 
-    fn confirm_dirty_close(
-        &mut self,
-        intent: PendingClose,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.prompt_pending || self.pending_close.is_some() {
-            return;
-        }
-        self.prompt_pending = true;
-        let detail = if matches!(intent, PendingClose::Project(_)) {
-            "Removing this project also removes its saved reminders and stops its terminals. Save changed files, discard their edits, or cancel."
-        } else {
-            "Closing also stops the affected terminals. Save all changed files, discard their edits, or cancel."
-        };
-        let prompt = window.prompt(
-            PromptLevel::Warning,
-            "Save changed files before closing?",
-            Some(detail),
-            &["Cancel", "Save all and close", "Discard changes and close"],
-            cx,
-        );
-        cx.spawn_in(window, async move |view, cx| {
-            let answer = prompt.await.unwrap_or(0);
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.prompt_pending = false;
-                    match answer {
-                        1 => {
-                            view.pending_close = Some(intent.clone());
-                            for pane in view.close_panes(&intent) {
-                                pane.update(cx, |pane, cx| pane.save_all(window, cx));
-                            }
-                            view.continue_pending_close(window, cx);
-                        }
-                        2 => {
-                            // A discard decision still waits for any already-running saves so
-                            // restart never races an editor write.
-                            view.discard_on_close = true;
-                            view.pending_close = Some(intent);
-                            view.continue_pending_close(window, cx);
-                        }
-                        _ => {}
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
-    }
-
-    fn close_panes(&self, intent: &PendingClose) -> Vec<Entity<TerminalView>> {
-        match intent {
-            PendingClose::Window | PendingClose::UpdateRestart => self
-                .projects
-                .iter()
-                .map(|project| project.terminal.clone())
-                .collect(),
-            PendingClose::Project(path) => self
-                .workspace
-                .as_ref()
-                .and_then(|workspace| {
-                    workspace
-                        .projects
-                        .iter()
-                        .position(|project| &project.path == path)
-                })
-                .and_then(|index| self.projects.get(index))
-                .map(|project| vec![project.terminal.clone()])
-                .unwrap_or_default(),
-        }
-    }
-
-    fn on_content_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_after_save {
-            self.close_after_save = false;
-            self.update_restart_pending = false;
-            self.discard_on_close = false;
-            self.notice =
-                Some("Files changed while closing. Review the changes and close again.".into());
-        }
-        self.continue_pending_close(window, cx);
-    }
-
-    fn complete_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_scheduling || self.saving || self.revision != self.saved_revision {
-            return;
-        }
-        if self.appearance_saving || self.preferences.saving || self.preferences.any_dirty() {
-            return;
-        }
-        if !self.discard_on_close
-            && self.projects.iter().any(|project| {
-                project.terminal.read(cx).has_dirty_files(cx)
-                    || project.terminal.read(cx).has_saving_files(cx)
-            })
-        {
-            self.close_after_save = false;
-            self.update_restart_pending = false;
-            self.notice = Some(
-                "Files changed while closing. Save them or close again to review the changes."
-                    .into(),
-            );
-            cx.notify();
-            return;
-        }
-        if self.update_restart_pending {
-            self.schedule_prepared_update(window, cx);
-        } else {
-            window.remove_window();
-        }
-    }
-
-    fn continue_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(intent) = self.pending_close.clone() else {
-            return;
-        };
-        let panes = self.close_panes(&intent);
-        if panes.iter().any(|pane| pane.read(cx).has_saving_files(cx)) {
-            return;
-        }
-        self.pending_close = None;
-        if !self.discard_on_close
-            && let Some(pane) = panes
-                .iter()
-                .find(|pane| pane.read(cx).has_dirty_files(cx))
-                .cloned()
-        {
-            if let Some(index) = self
-                .projects
-                .iter()
-                .position(|project| project.terminal.entity_id() == pane.entity_id())
-            {
-                self.select_project(index, window, cx);
-            }
-            self.notice =
-                Some("Some files could not be saved. Resolve their errors before closing.".into());
-            pane.update(cx, |pane, cx| pane.focus_dirty_file(window, cx));
-            return;
-        }
-        self.finish_close_intent(intent, window, cx);
-    }
-
-    fn finish_close_intent(
-        &mut self,
-        intent: PendingClose,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match intent {
-            PendingClose::Window => {
-                if self.restore_warning.is_some() || self.save_failed {
-                    window.remove_window();
-                } else {
-                    self.close_after_save = true;
-                    self.persist(window, cx);
-                }
-            }
-            PendingClose::Project(path) => {
-                self.discard_on_close = false;
-                if let Some(workspace) = &mut self.workspace
-                    && let Some(index) = workspace
-                        .projects
-                        .iter()
-                        .position(|project| project.path == path)
-                    && workspace.remove_project(index)
-                {
-                    self.projects.remove(index);
-                    self.focus_active(window, cx);
-                    self.persist(window, cx);
-                }
-            }
-            PendingClose::UpdateRestart => {
-                if self.restore_warning.is_some() || self.save_failed {
-                    self.notice = Some(
-                        "Zeod needs to save the latest layout before restarting. Resolve the layout warning and try again."
-                            .into(),
-                    );
-                    self.discard_on_close = false;
-                    return;
-                }
-                let running = self
-                    .projects
-                    .iter()
-                    .any(|project| project.terminal.read(cx).has_running_sessions(cx));
-                if !running {
-                    self.begin_update_persistence(window, cx);
-                    return;
-                }
-                self.prompt_confirm(
-                    "Restart Zeod to install the update?",
-                    "Running shells and commands will stop after the latest workspace layout is saved.",
-                    ["Cancel", "Restart to update"],
-                    window,
-                    cx,
-                    |view, accepted, window, cx| {
-                        if accepted {
-                            view.begin_update_persistence(window, cx);
-                        } else {
-                            view.discard_on_close = false;
-                        }
-                    },
-                );
-            }
-        }
-    }
-
-    fn projects_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut rows = Vec::new();
-        // The list itself holds focus during arrow-key navigation.
-        let list_focused = self.sidebar_focus.is_focused(window) && keyboard_in_use();
-        let available = self.workspace.is_some()
-            && !self.prompt_pending
-            && !self.close_after_save
-            && !self.interaction_locked();
-        let can_add = available && !self.picker_pending;
-        let project_count = self
+    fn projects_panel(&self, w: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (projects, active_i) = self
             .workspace
             .as_ref()
-            .map_or(0, |workspace| workspace.projects.len());
-        let can_remove = available && !self.picker_pending && project_count > 1;
-        if let Some(workspace) = &self.workspace {
-            for (index, project) in workspace.projects.iter().enumerate() {
-                if !self.project_query.is_empty()
-                    && !project
-                        .path
-                        .to_string_lossy()
-                        .to_lowercase()
-                        .contains(&self.project_query)
+            .map_or((&[][..], 0), |ws| (ws.projects.as_slice(), ws.active));
+        let list_focused = self.sidebar_focus.is_focused(w) && keyboard_in_use();
+        let can_add = self.is_available() && !self.s.picker_pending;
+        let can_remove = can_add && projects.len() > 1;
+        let owner = cx.entity();
+        let rows: Vec<_> = projects
+            .iter()
+            .enumerate()
+            .filter_map(|(i, proj)| {
+                let live = self.projects.get(i)?;
+                if !self.s.project_query.is_empty()
+                    && !live.path_lower.contains(&self.s.project_query)
                 {
-                    continue;
+                    return None;
                 }
-                let selected = workspace.active == index;
-                let count = self
-                    .projects
-                    .get(index)
-                    .map_or(0, |project| project.terminal.read(cx).terminal_count());
-                let (branch, changes, (exited, failed), attention) =
-                    self.project_signals(index, cx);
-                let mut detail_parts = Vec::with_capacity(3);
-                if let Some(branch) = branch {
-                    detail_parts.push(branch);
-                }
-                detail_parts.push(format!(
-                    "{count} terminal{}",
-                    if count == 1 { "" } else { "s" }
-                ));
-                if let Some(kind) = self
-                    .projects
-                    .get(index)
-                    .and_then(|project| project.project_kind)
-                {
-                    detail_parts.push(kind.to_owned());
-                }
-                let detail = detail_parts.join(" · ");
-                let menu_owner = cx.weak_entity();
-                let menu_path = project.path.clone();
-                let row = div()
-                    .id(("project", index))
+                let sel = active_i == i;
+                let (name, path_disp, branch, changes, summary) =
+                    self.project_info(i, &proj.path, cx);
+                let terms = count_label(summary.count, "terminal");
+                let detail = match (branch.as_ref().map(|b| b.as_ref()), live.project_kind) {
+                    (Some(b), Some(k)) => format!("{b} · {terms} · {k}"),
+                    (Some(b), None) => format!("{b} · {terms}"),
+                    (None, Some(k)) => format!("{terms} · {k}"),
+                    (None, None) => terms,
+                };
+                let btn_menu = project_menu_builder(&owner, i, &proj.path, can_remove);
+                let ctx_menu = project_menu_builder(&owner, i, &proj.path, can_remove);
+                let border = if sel && list_focused {
+                    theme::focus()
+                } else {
+                    rgba(0)
+                };
+                let h = chrome::ROW_HEIGHT;
+                let row = list_row(("project", i), h, sel, border, theme::floor(), true)
                     .group("project-row")
-                    .debug_selector(move || format!("project-row-{index}"))
+                    .debug_selector(move || format!("project-row-{i}"))
                     .tab_index(0)
                     .relative()
-                    .h(px(chrome::ROW_HEIGHT))
                     .pl(px(chrome::INSET))
                     .pr(px(chrome::SMALL_GAP))
-                    .flex()
-                    .items_center()
                     .gap(px(chrome::GAP))
-                    .border_1()
-                    .border_color(if selected && list_focused {
-                        theme::focus()
-                    } else {
-                        gpui::rgba(0)
-                    })
-                    .rounded(px(chrome::CONTROL_RADIUS))
-                    .bg(if selected {
-                        theme::selection()
-                    } else {
-                        theme::floor()
-                    })
-                    .cursor_pointer()
-                    .hover(move |style| {
-                        style.bg(if selected {
-                            theme::selection()
-                        } else {
-                            theme::panel_hover()
-                        })
-                    })
-                    .active(|style| style.bg(theme::selection()))
-                    .focus_visible(|style| style.border_color(theme::focus()))
-                    .tooltip(text_tooltip(project.path.to_string_lossy().into_owned()))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.select_project(index, window, cx)
-                    }))
-                    .when(selected, |row| row.child(focus_bar()))
+                    .active(|s| s.bg(theme::selection()))
+                    .focus_visible(|s| s.border_color(theme::focus()))
+                    .tooltip(text_tooltip(path_disp))
+                    .on_click(cx.listener(move |v, _, w, cx| v.select_project(i, w, cx)))
+                    .when(sel, |r| r.child(focus_bar()))
+                    .child(icon_svg(
+                        "icons/folder.svg",
+                        chrome::ICON_SIZE,
+                        if sel { theme::bone() } else { theme::ash() },
+                    ))
                     .child(
-                        svg()
-                            .path("icons/folder.svg")
-                            .size(px(chrome::ICON_SIZE))
-                            .flex_shrink_0()
-                            .text_color(if selected {
-                                theme::bone()
-                            } else {
-                                theme::ash()
-                            }),
-                    )
-                    .child(
-                        div()
+                        vstack()
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .flex_col()
                             .gap(px(chrome::ROW_DETAIL_GAP))
                             .child(
                                 div()
-                                    .text_ellipsis()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .font_weight(if selected {
+                                    .truncate()
+                                    .font_weight(if sel {
                                         FontWeight::MEDIUM
                                     } else {
                                         FontWeight::NORMAL
                                     })
-                                    .child(project_name(&project.path)),
+                                    .child(name),
                             )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                                    .font_family(chrome::CHROME_FONT)
-                                    .font_weight(FontWeight::NORMAL)
-                                    .line_height(px(chrome::DETAIL_LINE_HEIGHT))
-                                    .text_color(theme::ash())
-                                    .child(detail),
-                            ),
+                            .child(detail_text(detail).min_w_0().truncate()),
                     )
-                    .children(project_signal_badges(
-                        changes,
-                        theme::focus(),
-                        attention,
-                        exited,
-                        failed,
-                    ))
-                    .child({
-                        let owner = cx.weak_entity();
-                        let path = project.path.clone();
-                        // Keep row overflow actions quiet until hover or selection.
+                    .children(project_signal_badges(changes, theme::focus(), summary))
+                    .child(
                         div()
-                            .id(("project-actions-tip", index))
+                            .id(("project-actions-tip", i))
                             .flex_shrink_0()
-                            .when(!selected, |slot| slot.invisible())
-                            .group_hover("project-row", |slot| slot.visible())
+                            .when(!sel, |s| s.invisible())
+                            .group_hover("project-row", |s| s.visible())
                             .tooltip(text_tooltip("Project actions"))
                             .child(
-                                Button::new(("project-actions", index))
-                                    .ghost()
-                                    .size(px(28.0))
-                                    .p_0()
-                                    .child(overflow_icon())
+                                overflow_btn(("project-actions", i), 28.0)
                                     .on_click(|_, _, cx| cx.stop_propagation())
-                                    .dropdown_menu(move |menu, _, _| {
-                                        project_menu(
-                                            menu,
-                                            owner.clone(),
-                                            index,
-                                            path.clone(),
-                                            can_remove,
-                                        )
-                                    }),
-                            )
-                    });
-                // Wrap each row so its context menu keeps per-row element state.
-                rows.push(div().id(("project-row", index)).child(row.context_menu(
-                    move |menu, _, _| {
-                        project_menu(
-                            menu,
-                            menu_owner.clone(),
-                            index,
-                            menu_path.clone(),
-                            can_remove,
-                        )
-                    },
-                )));
-            }
-        }
-        div()
+                                    .dropdown_menu(move |m, _, _| btn_menu(m)),
+                            ),
+                    );
+                let ctx = row.context_menu(move |m, _, _| ctx_menu(m));
+                Some(div().id(("project-row", i)).child(ctx))
+            })
+            .collect();
+        let add_hint = Keymap::global(cx).hint(Shortcut::AddProject);
+        let add_icon = hover_icon(
+            "icons/plus.svg",
+            chrome::ICON_SIZE,
+            "add-project",
+            false,
+            can_add,
+        );
+        vstack()
             .id("project-sidebar")
             .track_focus(&self.sidebar_focus)
             .tab_index(0)
-            .w_full()
-            .h_full()
+            .size_full()
             .min_h_0()
             .bg(theme::floor())
-            .flex()
-            .flex_col()
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if !view.sidebar_focus.is_focused(window) {
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                if !v.sidebar_focus.is_focused(w) {
                     return;
                 }
-                match event.keystroke.key.as_str() {
-                    "down" => {
-                        view.cycle_project(false, window, cx);
-                        view.focus_sidebar(window, cx);
+                match e.keystroke.key.as_str() {
+                    "down" | "up" => {
+                        v.cycle_project(e.keystroke.key == "up", w, cx);
+                        v.focus_sidebar(w, cx);
                     }
-                    "up" => {
-                        view.cycle_project(true, window, cx);
-                        view.focus_sidebar(window, cx);
-                    }
-                    "enter" if view.sidebar_focus.is_focused(window) => {
-                        view.focus_active(window, cx)
-                    }
+                    "enter" => v.focus_active(w, cx),
                     "delete" => {
-                        if let Some(active) = view.workspace.as_ref().map(|w| w.active) {
-                            view.remove_project(active, window, cx);
+                        if let Some(a) = v.workspace.as_ref().map(|ws| ws.active) {
+                            v.remove_project(a, w, cx);
                         }
                     }
                     _ => return,
                 }
                 cx.stop_propagation();
             }))
-            .when_some(self.project_filter.as_ref(), |panel, input| {
-                panel.child(super::project_panels::filter_field(input, 12.0, 8.0))
-            })
+            .child(filter_field(&self.project_filter, 12.0, 8.0))
             .child(
-                div()
+                vstack()
                     .id("project-list")
                     .track_scroll(&self.project_list_scroll)
                     .flex_1()
@@ -2875,8 +2195,6 @@ impl TerminalManager {
                     .py(px(chrome::SMALL_GAP))
                     .px(px(8.0))
                     .gap(px(4.0))
-                    .flex()
-                    .flex_col()
                     .overflow_y_scroll()
                     .when(rows.is_empty(), |list| {
                         list.child(
@@ -2890,18 +2208,14 @@ impl TerminalManager {
             )
             .child(
                 div()
-                    .px(px(12.0))
-                    .py(px(12.0))
+                    .p(px(12.0))
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(theme::edge())
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
                     .child(
                         action_button(
                             "add-project",
-                            if self.picker_pending {
+                            if self.s.picker_pending {
                                 "Opening…"
                             } else {
                                 "Add project…"
@@ -2910,391 +2224,508 @@ impl TerminalManager {
                         )
                         .group("add-project")
                         .w_full()
-                        .justify_center()
                         .bg(theme::panel_hover())
-                        .tooltip(text_tooltip(format!(
-                            "Open a folder as a project · {}",
-                            Keymap::global(cx).hint(Shortcut::AddProject)
-                        )))
-                        .child(
-                            svg()
-                                .path("icons/plus.svg")
-                                .size(px(chrome::ICON_SIZE))
-                                .text_color(theme::ash())
-                                .when(can_add, |icon| {
-                                    icon.group_hover("add-project", |style| {
-                                        style.text_color(theme::bone())
-                                    })
-                                }),
-                        )
-                        .when(can_add, |button| {
-                            button.on_click(cx.listener(Self::choose_project_click))
-                        }),
+                        .tooltip(lazy_tooltip(move || {
+                            format!("Open a folder as a project · {add_hint}").into()
+                        }))
+                        .child(add_icon)
+                        .on_click_if(can_add, Self::click(cx, Self::choose_project)),
                     ),
             )
     }
 
-    fn choose_project_click(
-        &mut self,
-        _: &gpui::ClickEvent,
-        window: &mut Window,
+    fn warning_banner(
+        &self,
+        warning: String,
+        avail: bool,
         cx: &mut Context<Self>,
-    ) {
-        self.choose_project(window, cx);
+    ) -> impl IntoElement {
+        let action = if self.s.restore_warning.is_some() {
+            let ok = avail && !self.s.picker_pending;
+            action_button("replace-layout", "Replace saved layout", ok)
+                .on_click_if(ok, Self::click(cx, Self::replace_saved_layout))
+        } else if self.s.save_failed {
+            let ok = avail && !self.s.saving;
+            action_button("retry-save", "Retry save", ok)
+                .on_click_if(ok, Self::click(cx, Self::persist))
+        } else {
+            action_button("dismiss-notice", "Dismiss", true).on_click(cx.listener(|v, _, _, cx| {
+                v.s.notice = None;
+                cx.notify();
+            }))
+        };
+        let w = chrome::SIDEBAR_WIDTH;
+        let msg = div()
+            .flex_1()
+            .min_w(px(w))
+            .whitespace_normal()
+            .child(warning);
+        hstack()
+            .flex_shrink_0()
+            .px(px(chrome::INSET))
+            .py(px(chrome::CONTROL_INSET))
+            .flex_wrap()
+            .gap(px(chrome::GAP))
+            .bg(theme::error_wash())
+            .border_t_1()
+            .border_color(theme::edge_hard())
+            .child(msg)
+            .child(action)
+    }
+
+    fn status_bar(
+        &self,
+        sidebar_visible: bool,
+        git: StatusGit,
+        terminal_count: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (branch, changed, sync, line_stats) = git;
+        let open_git = cx.listener(|v, _, w, cx| v.show_sidebar(Some(SidebarTab::Git), w, cx));
+        let changes_el = changed.filter(|&c| c > 0).map(|count| {
+            status_segment("status-changes", true)
+                .debug_selector(|| "status-changes".into())
+                .flex_shrink_0()
+                .tooltip(lazy_tooltip(move || match line_stats {
+                    Some(s) => format!(
+                        "+{} additions · −{} deletions · Open Git",
+                        s.additions, s.deletions
+                    )
+                    .into(),
+                    None => "Open Git".into(),
+                }))
+                .on_click(cx.listener(|v, _, w, cx| v.show_sidebar(Some(SidebarTab::Git), w, cx)))
+                .child(hover_label("status-changes", count_label(count, "change")))
+        });
+        let (side_chg, main_chg) = if sidebar_visible {
+            (changes_el, None)
+        } else {
+            (None, changes_el)
+        };
+        let save_status = match (
+            self.workspace.is_none(),
+            self.layout_blocked(),
+            self.s.saving,
+        ) {
+            (true, _, _) => Some("Loading layout…"),
+            (_, true, _) => None,
+            (_, _, true) => Some("Saving layout…"),
+            _ if self.s.revision != self.s.saved_revision => Some("Unsaved layout"),
+            _ => None,
+        };
+        let sync_text = sync
+            .filter(|(a, b)| *a + *b > 0)
+            .map(|(a, b)| match (a, b) {
+                (a, b) if a > 0 && b > 0 => format!("↑{a} ↓{b}"),
+                (a, 0) => format!("↑{a}"),
+                (_, b) => format!("↓{b}"),
+            });
+        let branch_tip = branch.clone();
+        let left_w = if sidebar_visible {
+            self.sidebar_width
+        } else {
+            chrome::COLLAPSED_BRAND_WIDTH
+        };
+        let branch_lbl = hover_label("status-branch", branch)
+            .truncate()
+            .font_family(theme::mono());
+        let term_lbl = hover_label("status-terminals", count_label(terminal_count, "terminal"));
+        chrome_bar(chrome::FOOTER_HEIGHT, theme::chrome(), true)
+            .id("workspace-status")
+            .min_w_0()
+            .text_size(px(chrome::DETAIL_TEXT_SIZE))
+            .line_height(px(chrome::DETAIL_LINE_HEIGHT))
+            .text_color(theme::ash())
+            .child(
+                hstack()
+                    .w(px(left_w))
+                    .flex_shrink_0()
+                    .h_full()
+                    .border_r_1()
+                    .border_color(theme::edge())
+                    .px(px(chrome::SIDEBAR_INSET))
+                    .gap(px(chrome::COMPACT_GAP))
+                    .child(
+                        status_chip("status-branch", "icons/branch.svg", branch_lbl)
+                            .min_w_0()
+                            .tooltip(lazy_tooltip(move || {
+                                format!("Branch {branch_tip} · Open Git").into()
+                            }))
+                            .on_click(open_git)
+                            .when_some(sync_text, |seg, counts| {
+                                seg.child(
+                                    hover_label("status-branch", counts)
+                                        .flex_shrink_0()
+                                        .font_family(theme::mono()),
+                                )
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .when_some(side_chg, |f, badge| f.child(badge)),
+            )
+            .child(
+                hstack()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(chrome::TOOLBAR_INSET))
+                    .gap(px(chrome::GAP))
+                    .child(
+                        status_chip("status-terminals", "icons/terminal.svg", term_lbl)
+                            .flex_shrink_0()
+                            .tooltip(text_tooltip("Focus terminal"))
+                            .on_click(Self::click(cx, Self::focus_active)),
+                    )
+                    .when_some(main_chg, |f, badge| f.child(badge))
+                    .when_some(save_status, |f, s| f.child(div().flex_shrink_0().child(s)))
+                    .child(div().flex_1())
+                    .child(self.update_footer(cx)),
+            )
     }
 }
 
-/// Shared by the row's ⋯ button and its right-click menu.
-fn project_menu(
-    menu: PopupMenu,
-    owner: gpui::WeakEntity<TerminalManager>,
-    index: usize,
-    path: PathBuf,
-    can_remove: bool,
-) -> PopupMenu {
-    let open_owner = owner.clone();
-    let terminal_owner = owner.clone();
-    let reveal_path = path.clone();
-    menu.item(
-        menu_item("Open project", None).on_click(move |_, window, cx| {
-            let owner = open_owner.clone();
-            window.defer(cx, move |window, cx| {
-                let _ = owner.update(cx, |view, cx| view.select_project(index, window, cx));
-            });
-        }),
-    )
-    .item(
-        menu_item("New terminal", None).on_click(move |_, window, cx| {
-            let owner = terminal_owner.clone();
-            window.defer(cx, move |window, cx| {
-                let _ = owner.update(cx, |view, cx| {
-                    if view.interaction_locked() {
-                        return;
-                    }
-                    view.select_project(index, window, cx);
-                    if let Some(terminal) = view.active_terminal() {
-                        terminal.update(cx, |terminal, cx| terminal.add_tab(window, cx));
-                    }
-                });
-            });
-        }),
-    )
-    .separator()
-    .item(
-        menu_item("Reveal in File Explorer", None)
-            .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
-    )
-    .item(menu_item("Copy path", None).on_click(move |_, _, cx| {
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-            path.to_string_lossy().into_owned(),
-        ))
-    }))
-    .separator()
-    .item(
-        menu_item("Remove from Zeod…", None)
-            .disabled(!can_remove)
-            .on_click(move |_, window, cx| {
-                let owner = owner.clone();
-                window.defer(cx, move |window, cx| {
-                    let _ = owner.update(cx, |view, cx| view.remove_project(index, window, cx));
-                });
-            }),
-    )
+fn hstack() -> Div {
+    div().flex().items_center()
 }
 
-fn project_name(path: &std::path::Path) -> String {
+fn vstack() -> Div {
+    div().flex().flex_col()
+}
+
+fn chrome_bar(h: f32, bg: Rgba, top_border: bool) -> Div {
+    let b = hstack().h(px(h)).w_full().flex_shrink_0().bg(bg);
+    if top_border {
+        b.border_t_1().border_color(theme::edge())
+    } else {
+        b.border_b_1().border_color(theme::edge())
+    }
+}
+
+fn tb_icon_btn(id: &'static str, icon: &'static str, size: f32, enabled: bool) -> Stateful<Div> {
+    icon_button(id, icon, size, chrome::TAB_LIST_BUTTON, enabled)
+}
+
+fn overflow_btn(id: impl Into<ElementId>, size: f32) -> Button {
+    Button::new(id).ghost().size(px(size)).p_0().child(icon_svg(
+        "icons/overflow.svg",
+        chrome::ICON_SIZE,
+        theme::ash(),
+    ))
+}
+
+fn count_label(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+fn mono_count(count: usize, color: Rgba) -> Div {
+    detail_text(count.to_string())
+        .flex_shrink_0()
+        .font_family(theme::mono())
+        .text_color(color)
+}
+
+fn hover_icon(path: &'static str, size: f32, group: &'static str, lit: bool, hover: bool) -> Svg {
+    icon_svg(path, size, if lit { theme::bone() } else { theme::ash() }).when(hover && !lit, |i| {
+        i.group_hover(group, |s| s.text_color(theme::bone()))
+    })
+}
+
+fn list_row(
+    id: impl Into<ElementId>,
+    h: f32,
+    selected: bool,
+    border: Rgba,
+    bg: Rgba,
+    enabled: bool,
+) -> Stateful<Div> {
+    hstack()
+        .id(id)
+        .h(px(h))
+        .rounded(px(chrome::CONTROL_RADIUS))
+        .border_1()
+        .border_color(border)
+        .bg(if selected { theme::selection() } else { bg })
+        .when(enabled, |r| {
+            r.cursor_pointer()
+                .when(!selected, |r| r.hover(|s| s.bg(theme::panel_hover())))
+        })
+        .when(!enabled, |r| r.opacity(0.55))
+}
+
+fn selector_row(id: impl Into<ElementId>, selected: bool, enabled: bool) -> Stateful<Div> {
+    let border = if selected { theme::focus() } else { rgba(0) };
+    list_row(
+        id,
+        chrome::MENU_ROW_HEIGHT,
+        selected,
+        border,
+        rgba(0),
+        enabled,
+    )
+    .px(px(chrome::COMPACT_GAP))
+    .gap(px(chrome::COMPACT_GAP))
+}
+
+fn status_chip(id: &'static str, icon: &'static str, label: Div) -> Stateful<Div> {
+    status_segment(id, true)
+        .child(hover_icon(icon, 12.0, id, false, true))
+        .child(label)
+}
+
+fn project_tooltip(
+    path: &str,
+    branch: Option<&str>,
+    changes: Option<usize>,
+    s: TerminalSummary,
+) -> SharedString {
+    let mut out = path.to_owned();
+    if let Some(b) = branch {
+        out.push_str("\nBranch ");
+        out.push_str(b);
+    }
+    if let Some(c) = changes {
+        out.push_str(&format!(" · {}", count_label(c, "change")));
+    }
+    for (n, suffix) in [
+        (s.attention, "waiting for attention"),
+        (s.failed, "failed"),
+        (if s.failed == 0 { s.exited } else { 0 }, "exited"),
+    ] {
+        if n > 0 {
+            out.push_str(&format!("\n{} {suffix}", count_label(n, "terminal")));
+        }
+    }
+    out.into()
+}
+
+fn project_menu_builder(
+    owner: &Entity<TerminalManager>,
+    index: usize,
+    path: &Path,
+    can_remove: bool,
+) -> impl Fn(PopupMenu) -> PopupMenu + 'static {
+    let (owner, path) = (owner.clone(), path.to_path_buf());
+    move |menu| {
+        let (reveal_path, copy_path) = (path.clone(), path.clone());
+        menu.item(deferred_menu_item(
+            "Open project",
+            None,
+            &owner,
+            move |v, w, cx| {
+                v.select_project(index, w, cx);
+            },
+        ))
+        .item(deferred_menu_item(
+            "New terminal",
+            None,
+            &owner,
+            move |v, w, cx| {
+                if !v.interaction_locked() {
+                    v.select_project(index, w, cx);
+                    v.on_term(cx, |t, cx| t.add_tab(w, cx));
+                }
+            },
+        ))
+        .separator()
+        .item(
+            menu_item("Reveal in File Explorer", None)
+                .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
+        )
+        .item(menu_item("Copy path", None).on_click(move |_, _, cx| {
+            let text = copy_path.to_string_lossy().into_owned();
+            cx.write_to_clipboard(ClipboardItem::new_string(text))
+        }))
+        .separator()
+        .item(
+            deferred_menu_item("Remove from Zeod…", None, &owner, move |v, w, cx| {
+                v.remove_project(index, w, cx);
+            })
+            .disabled(!can_remove),
+        )
+    }
+}
+
+fn project_name(path: &Path) -> String {
     path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+        .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-/// Accent diamond for an unfocused terminal that rang the bell; distinct in shape from stopped dots.
+/// Accent diamond for an unfocused terminal that rang the bell (distinct from stopped dots).
 pub(super) fn attention_mark() -> impl IntoElement {
-    svg()
-        .path("icons/agent-diamond.svg")
-        .size(px(10.0))
-        .flex_shrink_0()
-        .text_color(theme::focus())
-}
-
-/// Filled dot for a failed terminal, hollow ring for an exited one: differs by shape as well as color.
-fn stopped_shell_mark(failed: bool) -> impl IntoElement {
-    div()
-        .size(px(6.0))
-        .flex_shrink_0()
-        .rounded_full()
-        .when(failed, |dot| dot.bg(theme::error()))
-        .when(!failed, |dot| {
-            dot.border_1().border_color(theme::modified())
-        })
+    icon_svg("icons/agent-diamond.svg", 10.0, theme::focus())
 }
 
 fn project_signal_badges(
     changes: Option<usize>,
-    change_color: gpui::Rgba,
-    attention: usize,
-    exited: usize,
-    failed: usize,
-) -> Vec<gpui::AnyElement> {
+    change_color: Rgba,
+    summary: TerminalSummary,
+) -> Vec<AnyElement> {
     let mut badges = Vec::with_capacity(3);
-    if let Some(changes) = changes {
-        badges.push(
-            div()
-                .flex_shrink_0()
-                .font_family(theme::mono())
-                .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                .text_color(change_color)
-                .child(changes.to_string())
-                .into_any_element(),
-        );
+    if let Some(c) = changes {
+        badges.push(mono_count(c, change_color).into_any_element());
     }
-    if attention > 0 {
+    if summary.attention > 0 {
         badges.push(attention_mark().into_any_element());
     }
-    if failed > 0 || exited > 0 {
-        badges.push(stopped_shell_mark(failed > 0).into_any_element());
+    if summary.failed > 0 || summary.exited > 0 {
+        let failed = summary.failed > 0;
+        badges.push(
+            div()
+                .size(px(6.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .when(failed, |d| d.bg(theme::error()))
+                .when(!failed, |d| d.border_1().border_color(theme::modified()))
+                .into_any_element(),
+        );
     }
     badges
 }
 
-fn picker_chevron(open: bool, enabled: bool) -> impl IntoElement {
-    svg()
-        .path(if open {
-            "icons/chevron-up.svg"
-        } else {
-            "icons/chevron-down.svg"
-        })
-        .size(px(chrome::CONTROL_INSET))
+fn underline_tab(
+    id: impl Into<ElementId>,
+    group: &'static str,
+    active: bool,
+    enabled: bool,
+) -> Stateful<Div> {
+    hstack()
+        .id(id)
+        .group(group)
+        .h_full()
+        .pt(px(2.0))
         .flex_shrink_0()
-        .text_color(if open { theme::bone() } else { theme::ash() })
-        .when(enabled && !open, |icon| {
-            icon.group_hover("project-selector", |style| style.text_color(theme::bone()))
+        .border_b_2()
+        .border_color(if active { theme::focus() } else { rgba(0) })
+        .text_color(if active { theme::bone() } else { theme::ash() })
+        .when(!enabled, |t| t.opacity(0.5))
+        .when(enabled, |t| {
+            t.tab_index(0)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::panel_hover()))
+                .active(|s| s.bg(theme::selection()))
+                .focus_visible(|s| s.bg(theme::selection()).text_color(theme::bone()))
         })
 }
 
-fn picker_popup(menu: impl IntoElement) -> impl IntoElement {
-    // A separate absolute sibling keeps the popup out of trigger sizing and click bubbling.
-    div()
-        .absolute()
-        .top(px(chrome::TAB_LIST_BUTTON + chrome::MENU_GAP))
-        .left_0()
-        .child(deferred(anchored().snap_to_window().child(menu)).with_priority(1))
-}
-
-/// Status bar item that acts on click; keyboard-reachable with a visible focus state.
-fn status_segment(id: &'static str) -> gpui::Stateful<gpui::Div> {
-    div()
+fn status_segment(id: &'static str, interactive: bool) -> Stateful<Div> {
+    hstack()
         .id(id)
         .group(id)
         .h(px(22.0))
         .px(px(6.0))
-        .flex()
-        .items_center()
         .gap(px(chrome::COMPACT_GAP))
         .rounded(px(chrome::CONTROL_RADIUS))
-        .tab_index(0)
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::panel_hover()))
-        .focus_visible(|style| style.bg(theme::selection()).text_color(theme::bone()))
-}
-
-fn sidebar_toggle(enabled: bool, cx: &mut Context<TerminalManager>) -> impl IntoElement {
-    div()
-        .id("toggle-projects")
-        .group("toggle-projects")
-        .size(px(chrome::TAB_LIST_BUTTON))
-        .mr(px(4.0))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(chrome::CONTROL_RADIUS))
-        .border_1()
-        .border_color(gpui::rgba(0x00000000))
-        .tooltip(text_tooltip(format!(
-            "Toggle project sidebar · {}",
-            Keymap::global(cx).hint(Shortcut::ToggleProjects)
-        )))
-        .when(enabled, |control| {
-            control
-                .tab_index(0)
+        .when(interactive, |s| {
+            s.tab_index(0)
                 .cursor_pointer()
-                .hover(|style| style.bg(theme::panel_hover()))
-                .active(|style| style.bg(theme::selection()))
-                .focus_visible(|style| style.border_color(theme::focus()))
-                .on_click(cx.listener(|view, _, window, cx| view.toggle_sidebar(window, cx)))
+                .hover(|s| s.bg(theme::panel_hover()))
+                .focus_visible(|s| s.bg(theme::selection()).text_color(theme::bone()))
         })
-        .child(
-            svg()
-                .path("icons/sidebar.svg")
-                .size(px(chrome::ICON_SIZE))
-                .text_color(theme::ash())
-                .when(enabled, |icon| {
-                    icon.group_hover("toggle-projects", |style| style.text_color(theme::bone()))
-                }),
-        )
 }
 
 fn window_control(
     id: &'static str,
-    label: impl Into<SharedString>,
     icon: &'static str,
     close: bool,
-) -> gpui::Stateful<gpui::Div> {
-    div()
+    area: Option<WindowControlArea>,
+) -> Stateful<Div> {
+    hstack()
         .id(id)
         .group(id)
         .w(px(chrome::WINDOW_CONTROL_WIDTH))
         .h_full()
         .flex_shrink_0()
-        .flex()
-        .items_center()
         .justify_center()
         .border_1()
-        .border_color(gpui::rgba(0x00000000))
+        .border_color(rgba(0))
         .text_color(theme::ash())
         .tab_index(0)
         .cursor_pointer()
-        .tooltip(text_tooltip(label))
-        .hover(move |style| {
-            style.bg(if close {
+        .when_some(area, |el, a| el.window_control_area(a))
+        .hover(move |s| {
+            s.bg(if close {
                 theme::error()
             } else {
                 theme::panel_lift()
             })
         })
-        .active(move |style| {
+        .active(move |s| {
             if close {
-                style.bg(theme::error()).opacity(0.82)
+                s.bg(theme::error()).opacity(0.82)
             } else {
-                style.bg(theme::selection())
+                s.bg(theme::selection())
             }
         })
-        .focus_visible(|style| style.border_color(theme::focus()).text_color(theme::bone()))
-        // GPUI 0.2.2 SVG painting requires an explicit color on the SVG itself.
+        .focus_visible(|s| s.border_color(theme::focus()).text_color(theme::bone()))
         .child(
-            svg()
-                .path(icon)
-                .size(px(chrome::ICON_SIZE))
-                .text_color(theme::ash())
-                .group_hover(id, move |style| {
-                    style.text_color(if close {
-                        theme::on_accent()
-                    } else {
-                        theme::bone()
-                    })
-                }),
+            icon_svg(icon, chrome::ICON_SIZE, theme::ash()).group_hover(id, move |s| {
+                s.text_color(if close {
+                    theme::on_accent()
+                } else {
+                    theme::bone()
+                })
+            }),
         )
-}
-
-fn overflow_icon() -> impl IntoElement {
-    svg()
-        .path("icons/overflow.svg")
-        .size(px(chrome::ICON_SIZE))
-        .text_color(theme::ash())
 }
 
 impl Render for TerminalManager {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport = f32::from(window.viewport_size().width);
-        // Files, Projects, and Git share one sidebar width so switching tabs
-        // does not jump the workbench layout.
-        let default_width = if viewport <= 1100.0 {
+        macro_rules! on_actions {
+            ($el:expr, $($act:ty => |$v:ident, $w:ident, $c:ident| $body:expr),* $(,)?) => {
+                $el $(.on_action(cx.listener(|$v, _: &$act, $w, $c| $body)))*
+            };
+        }
+        let vp = f32::from(window.viewport_size().width);
+        let def_w = if vp <= 1100.0 {
             chrome::SIDEBAR_MIN
         } else {
             chrome::SIDEBAR_WIDTH
         };
+        let max_w = chrome::SIDEBAR_MAX.min((vp - 380.0).max(chrome::SIDEBAR_MIN));
         self.sidebar_width = self
             .workspace
             .as_ref()
-            .and_then(|workspace| workspace.sidebar_width)
-            .map_or(default_width, f32::from)
-            .clamp(
-                chrome::SIDEBAR_MIN,
-                chrome::SIDEBAR_MAX.min((viewport - 380.0).max(chrome::SIDEBAR_MIN)),
-            );
+            .and_then(|w| w.sidebar_width)
+            .map_or(def_w, f32::from)
+            .clamp(chrome::SIDEBAR_MIN, max_w);
+        let scheduling = self.is_scheduling();
         let inspector_visible = self.workspace.as_ref().is_some_and(|w| w.inspector_visible)
-            && viewport >= 720.0
-            && !self.update_scheduling;
-        let inspector_width = chrome::CHECKLIST_WIDTH.min((viewport - 480.0).max(240.0));
+            && vp >= 720.0
+            && !scheduling;
+        let inspector_w = chrome::CHECKLIST_WIDTH.min((vp - 480.0).max(240.0));
         let sidebar_visible = self.workspace.as_ref().is_some_and(|w| w.sidebar_visible)
-            && (!inspector_visible || viewport >= self.sidebar_width + inspector_width + 480.0);
-        let terminal = self.active_terminal();
-        let available = self.workspace.is_some()
-            && !self.prompt_pending
-            && !self.close_after_save
-            && !self.interaction_locked();
-        let branch = self
+            && (!inspector_visible || vp >= self.sidebar_width + inspector_w + 480.0);
+        let terminal = self.active_project().map(|p| p.terminal.clone());
+        let available = self.is_available();
+
+        // Single read of active project's Git state per frame.
+        let git = self
             .active_project()
-            .and_then(|project| project.git.read(cx).branch())
-            .unwrap_or("—")
-            .to_owned();
-        let changed = self
-            .active_project()
-            .and_then(|project| project.git.read(cx).change_count());
-        let sync = self
-            .active_project()
-            .and_then(|project| project.git.read(cx).sync_counts());
-        let line_stats = self
-            .active_project()
-            .and_then(|project| project.git.read(cx).status())
-            .and_then(crate::services::project_git::GitStatus::line_stats);
-        let terminal_count = terminal
-            .as_ref()
-            .map_or(0, |terminal| terminal.read(cx).terminal_count());
+            .map(|p| {
+                let g = p.git.read(cx);
+                (
+                    SharedString::from(g.branch().unwrap_or("—").to_owned()),
+                    g.change_count(),
+                    g.sync_counts(),
+                    g.status().and_then(GitStatus::line_stats),
+                )
+            })
+            .unwrap_or_else(|| (SharedString::new_static("—"), None, None, None));
+        let terminal_count = terminal.as_ref().map_or(0, |t| t.read(cx).terminal_count());
         let warning = self
+            .s
             .restore_warning
             .clone()
-            .or_else(|| {
-                self.save_failed.then(|| {
-                    "Layout and checklist changes could not be saved. Check storage access and choose Retry save.".into()
-                })
-            })
-            .or_else(|| self.notice.clone());
-        let status_changes = changed.filter(|count| *count > 0).map(|count| {
-            status_segment("status-changes")
-                .debug_selector(|| "status-changes".into())
-                .flex_shrink_0()
-                .tooltip(text_tooltip(match line_stats {
-                    Some(stats) => format!(
-                        "+{} additions · −{} deletions · Open Git",
-                        stats.additions, stats.deletions
-                    ),
-                    None => "Open Git".to_owned(),
-                }))
-                .on_click(cx.listener(|view, _, window, cx| view.open_git_sidebar(window, cx)))
-                .child(hover_label(
-                    "status-changes",
-                    format!("{count} change{}", if count == 1 { "" } else { "s" }),
-                ))
-        });
-        let (sidebar_changes, main_changes) = if sidebar_visible {
-            (status_changes, None)
-        } else {
-            (None, status_changes)
-        };
-        let update_footer = self.update_footer(cx);
-        // Saved is the normal state, so only transitional or failed states are shown.
-        let save_status = if self.workspace.is_none() {
-            Some("Loading layout…")
-        } else if self.restore_warning.is_some() || self.save_failed {
-            None
-        } else if self.saving {
-            Some("Saving layout…")
-        } else if self.revision != self.saved_revision {
-            Some("Unsaved layout")
-        } else {
-            None
-        };
-        div()
+            .or_else(|| self.s.save_failed.then(|| SAVE_FAIL_ERROR.into()))
+            .or_else(|| self.s.notice.clone());
+
+        let root = vstack()
             .id("terminal-manager")
             .key_context("TerminalManager")
             .track_focus(&self.focus_handle)
             .tab_group()
             .relative()
             .size_full()
-            .flex()
-            .flex_col()
             .bg(theme::canvas())
             .text_color(theme::bone())
             .font_family(chrome::CHROME_FONT)
@@ -3302,427 +2733,86 @@ impl Render for TerminalManager {
             .text_size(px(chrome::CHROME_TEXT_SIZE))
             .line_height(px(chrome::CHROME_LINE_HEIGHT))
             .child(watch_pointer())
-            .on_mouse_move(
-                cx.listener(|view, event: &gpui::MouseMoveEvent, window, cx| {
-                    if view.resizing_sidebar {
-                        if event.pressed_button != Some(gpui::MouseButton::Left) {
-                            view.resizing_sidebar = false;
-                            view.persist(window, cx);
-                            cx.notify();
-                            return;
-                        }
-                        if let Some(workspace) = &mut view.workspace {
-                            workspace.sidebar_width = Some(
-                                f32::from(event.position.x)
-                                    .clamp(chrome::SIDEBAR_MIN, chrome::SIDEBAR_MAX)
-                                    as u16,
-                            );
-                        }
-                        cx.notify();
-                    }
-                }),
-            )
+            .on_mouse_move(cx.listener(Self::on_sidebar_drag))
             .on_mouse_up(
-                gpui::MouseButton::Left,
-                cx.listener(|view, _, window, cx| {
-                    if view.resizing_sidebar {
-                        view.resizing_sidebar = false;
-                        view.persist(window, cx);
-                        cx.notify();
-                    }
-                }),
+                MouseButton::Left,
+                cx.listener(|v, _, w, cx| v.finish_sidebar_drag(w, cx)),
             )
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if view.interaction_locked() {
-                    cx.stop_propagation();
-                    return;
-                }
-                if event.keystroke.key == "escape" && view.selector_open {
-                    view.selector_open = false;
-                    window.focus(&view.selector_trigger_focus);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                let modifiers = event.keystroke.modifiers;
-                // Shift+Tab belongs to the terminal, so Shift+F6 is the reverse-focus chord.
-                if event.keystroke.key == "tab"
-                    && !modifiers.shift
-                    && !modifiers.control
-                    && !modifiers.alt
-                    && !modifiers.platform
-                {
-                    window.focus_next();
-                    cx.stop_propagation();
-                } else if event.keystroke.key == "f6"
-                    && modifiers.shift
-                    && !modifiers.control
-                    && !modifiers.alt
-                    && !modifiers.platform
-                {
-                    window.focus_prev();
-                    cx.stop_propagation();
-                }
-            }))
-            .on_action(
-                cx.listener(|view, _: &AddProject, window, cx| view.choose_project(window, cx)),
-            )
-            .on_action(cx.listener(|view, _: &NewTerminal, window, cx| {
-                if !view.interaction_locked()
-                    && let Some(terminal) = view.active_terminal()
-                {
-                    terminal.update(cx, |terminal, cx| terminal.add_tab(window, cx));
-                }
-            }))
-            .on_action(cx.listener(|view, _: &CloseTerminal, window, cx| {
-                if !view.interaction_locked()
-                    && let Some(terminal) = view.active_terminal()
-                {
-                    terminal.update(cx, |terminal, cx| terminal.close_active_tab(window, cx));
-                }
-            }))
-            .on_action(cx.listener(|view, _: &NextTerminal, window, cx| {
-                if !view.interaction_locked()
-                    && let Some(terminal) = view.active_terminal()
-                {
-                    terminal.update(cx, |terminal, cx| terminal.cycle_tab(false, window, cx));
-                }
-            }))
-            .on_action(cx.listener(|view, _: &PreviousTerminal, window, cx| {
-                if !view.interaction_locked()
-                    && let Some(terminal) = view.active_terminal()
-                {
-                    terminal.update(cx, |terminal, cx| terminal.cycle_tab(true, window, cx));
-                }
-            }))
-            .on_action(cx.listener(|view, _: &NextProject, window, cx| {
-                view.cycle_project(false, window, cx)
-            }))
-            .on_action(cx.listener(|view, _: &PreviousProject, window, cx| {
-                view.cycle_project(true, window, cx)
-            }))
-            .on_action(
-                cx.listener(|view, _: &ToggleProjects, window, cx| view.toggle_sidebar(window, cx)),
-            )
-            .on_action(cx.listener(|view, _: &ToggleChecklist, window, cx| {
-                view.toggle_checklist(window, cx)
-            }))
-            .on_action(
-                cx.listener(|view, _: &OpenSettings, window, cx| view.open_settings(window, cx)),
-            )
-            .on_action(cx.listener(|view, _: &FocusProjects, window, cx| {
-                if !view.interaction_locked()
-                    && let Some(workspace) = &mut view.workspace
-                {
-                    workspace.sidebar_visible = true;
-                    view.resize(window, cx);
-                    view.persist(window, cx);
-                    view.focus_sidebar(window, cx);
-                }
-            }))
-            .child(self.titlebar(sidebar_visible, available, window, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .flex()
-                    .when(sidebar_visible && !self.update_scheduling, |body| {
-                        body.child(
-                            div()
-                                .relative()
-                                .h_full()
-                                .flex_shrink_0()
-                                .child(self.sidebar(window, cx))
-                                .child(
-                                    div()
-                                        .id("sidebar-resize")
-                                        .absolute()
-                                        .right(px(-3.0))
-                                        .top_0()
-                                        .bottom_0()
-                                        .w(px(6.0))
-                                        .cursor(gpui::CursorStyle::ResizeLeftRight)
-                                        .tab_index(0)
-                                        .tooltip(text_tooltip(
-                                            "Resize sidebar · Left/Right arrows · Home to reset",
-                                        ))
-                                        .focus_visible(|style| style.bg(theme::edge_hard()))
-                                        .on_mouse_down(
-                                            gpui::MouseButton::Left,
-                                            cx.listener(|view, _, _, cx| {
-                                                view.resizing_sidebar = true;
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .on_key_down(cx.listener(
-                                            |view, event: &KeyDownEvent, window, cx| {
-                                                let next = match event.keystroke.key.as_str() {
-                                                    "left" => Some(
-                                                        (view.sidebar_width - 16.0)
-                                                            .max(chrome::SIDEBAR_MIN)
-                                                            as u16,
-                                                    ),
-                                                    "right" => Some(
-                                                        (view.sidebar_width + 16.0)
-                                                            .min(chrome::SIDEBAR_MAX)
-                                                            as u16,
-                                                    ),
-                                                    "home" => None,
-                                                    _ => return,
-                                                };
-                                                if let Some(workspace) = &mut view.workspace {
-                                                    workspace.sidebar_width = next;
-                                                }
-                                                view.persist(window, cx);
-                                                cx.stop_propagation();
-                                                cx.notify();
-                                            },
-                                        )),
-                                ),
-                        )
-                    })
-                    .child(
+            .on_key_down(cx.listener(Self::on_root_key_down));
+        on_actions!(
+            root,
+            AddProject => |v, w, cx| v.choose_project(w, cx),
+            NewTerminal => |v, w, cx| v.on_term(cx, |t, cx| t.add_tab(w, cx)),
+            CloseTerminal => |v, w, cx| v.on_term(cx, |t, cx| t.close_active_tab(w, cx)),
+            NextTerminal => |v, w, cx| v.on_term(cx, |t, cx| t.cycle_tab(false, w, cx)),
+            PreviousTerminal => |v, w, cx| v.on_term(cx, |t, cx| t.cycle_tab(true, w, cx)),
+            NextProject => |v, w, cx| v.cycle_project(false, w, cx),
+            PreviousProject => |v, w, cx| v.cycle_project(true, w, cx),
+            ToggleProjects => |v, w, cx| v.toggle_sidebar(w, cx),
+            ToggleChecklist => |v, w, cx| v.toggle_checklist(w, cx),
+            OpenSettings => |v, w, cx| v.open_settings(w, cx),
+            FocusProjects => |v, w, cx| v.show_sidebar(None, w, cx),
+        )
+        .child(self.titlebar(sidebar_visible, available, window, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .when(sidebar_visible && !scheduling, |body| {
+                    body.child(
                         div()
-                            .id("terminal-content-slot")
-                            .debug_selector(|| "terminal-content-slot".into())
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
+                            .relative()
                             .h_full()
-                            .when(!self.update_scheduling, |body| {
-                                body.when_some(terminal, |body, terminal| body.child(terminal))
-                            })
-                            .when(self.update_scheduling, |body| {
-                                body.flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(theme::ash())
-                                    .child("Starting the update…")
-                            })
-                            .when(
-                                self.workspace.is_none() && !self.update_scheduling,
-                                |body| {
-                                    body.flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(chrome::GAP))
-                                        .child(
-                                            svg()
-                                                .path("icons/terminal.svg")
-                                                .size(px(chrome::ICON_SIZE))
-                                                .text_color(theme::ash()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(theme::ash())
-                                                .child("Opening projects…"),
-                                        )
-                                },
-                            ),
-                    )
-                    .when(inspector_visible, |body| {
-                        body.when_some(
-                            self.active_project().map(|p| p.checklist.clone()),
-                            |body, checklist| {
-                                body.child(
-                                    div()
-                                        .w(px(inspector_width))
-                                        .flex_shrink_0()
-                                        .h_full()
-                                        .min_h_0()
-                                        .child(checklist),
-                                )
-                            },
-                        )
-                    }),
-            )
-            .when_some(warning, |workbench, warning| {
-                workbench.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(chrome::INSET))
-                        .py(px(chrome::CONTROL_INSET))
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(chrome::GAP))
-                        .bg(theme::error_wash())
-                        .border_t_1()
-                        .border_color(theme::edge_hard())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(chrome::SIDEBAR_WIDTH))
-                                .whitespace_normal()
-                                .child(warning),
-                        )
-                        .when(self.restore_warning.is_some(), |banner| {
-                            banner.child(
-                                action_button(
-                                    "replace-layout",
-                                    "Replace saved layout",
-                                    available && !self.picker_pending,
-                                )
-                                .when(
-                                    available && !self.picker_pending,
-                                    |button| {
-                                        button.on_click(cx.listener(|view, _, window, cx| {
-                                            view.replace_saved_layout(window, cx)
-                                        }))
-                                    },
-                                ),
-                            )
-                        })
-                        .when(
-                            self.save_failed && self.restore_warning.is_none(),
-                            |banner| {
-                                banner.child(
-                                    action_button(
-                                        "retry-save",
-                                        "Retry save",
-                                        available && !self.saving,
-                                    )
-                                    .when(
-                                        available && !self.saving,
-                                        |button| {
-                                            button.on_click(cx.listener(|view, _, window, cx| {
-                                                view.persist(window, cx)
-                                            }))
-                                        },
-                                    ),
-                                )
-                            },
-                        )
-                        .when(
-                            self.restore_warning.is_none() && !self.save_failed,
-                            |banner| {
-                                banner.child(
-                                    action_button("dismiss-notice", "Dismiss", true).on_click(
-                                        cx.listener(|view, _, _, cx| {
-                                            view.notice = None;
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                            },
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .id("workspace-status")
-                    .h(px(chrome::FOOTER_HEIGHT))
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .bg(theme::chrome())
-                    .border_t_1()
-                    .border_color(theme::edge())
-                    .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                    .line_height(px(chrome::DETAIL_LINE_HEIGHT))
-                    .text_color(theme::ash())
-                    .child(
-                        div()
-                            .w(px(if sidebar_visible {
-                                self.sidebar_width
-                            } else {
-                                chrome::COLLAPSED_BRAND_WIDTH
-                            }))
                             .flex_shrink_0()
-                            .h_full()
-                            .border_r_1()
-                            .border_color(theme::edge())
-                            .px(px(chrome::SIDEBAR_INSET))
-                            .flex()
-                            .items_center()
-                            .gap(px(chrome::COMPACT_GAP))
-                            .child(
-                                status_segment("status-branch")
-                                    .min_w_0()
-                                    .tooltip(text_tooltip(format!("Branch {branch} · Open Git")))
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.open_git_sidebar(window, cx)
-                                    }))
-                                    .child(
-                                        svg()
-                                            .path("icons/branch.svg")
-                                            .size(px(12.0))
-                                            .flex_shrink_0()
-                                            .text_color(theme::ash())
-                                            .group_hover("status-branch", |style| {
-                                                style.text_color(theme::bone())
-                                            }),
-                                    )
-                                    .child(
-                                        hover_label("status-branch", branch)
-                                            .truncate()
-                                            .font_family(theme::mono()),
-                                    )
-                                    .when_some(
-                                        sync.filter(|(ahead, behind)| *ahead + *behind > 0),
-                                        |segment, (ahead, behind)| {
-                                            let counts = [("↑", ahead), ("↓", behind)]
-                                                .into_iter()
-                                                .filter(|(_, count)| *count > 0)
-                                                .map(|(arrow, count)| format!("{arrow}{count}"))
-                                                .collect::<Vec<_>>()
-                                                .join(" ");
-                                            segment.child(
-                                                hover_label("status-branch", counts)
-                                                    .flex_shrink_0()
-                                                    .font_family(theme::mono()),
-                                            )
-                                        },
-                                    ),
-                            )
-                            .child(div().flex_1())
-                            .when_some(sidebar_changes, |footer, badge| footer.child(badge)),
+                            .child(self.sidebar(git.1, window, cx))
+                            .child(self.sidebar_resize_handle(cx)),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .px(px(chrome::TOOLBAR_INSET))
-                            .flex()
-                            .items_center()
-                            .gap(px(chrome::GAP))
-                            .child(
-                                status_segment("status-terminals")
-                                    .flex_shrink_0()
-                                    .tooltip(text_tooltip("Focus terminal"))
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.focus_active(window, cx)
-                                    }))
-                                    .child(
-                                        svg()
-                                            .path("icons/terminal.svg")
-                                            .size(px(12.0))
-                                            .text_color(theme::ash())
-                                            .group_hover("status-terminals", |style| {
-                                                style.text_color(theme::bone())
-                                            }),
-                                    )
-                                    .child(hover_label(
-                                        "status-terminals",
-                                        format!(
-                                            "{terminal_count} terminal{}",
-                                            if terminal_count == 1 { "" } else { "s" }
-                                        ),
-                                    )),
-                            )
-                            .when_some(main_changes, |footer, badge| footer.child(badge))
-                            .when_some(save_status, |footer, status| {
-                                footer.child(div().flex_shrink_0().child(status))
-                            })
-                            .child(div().flex_1())
-                            .child(update_footer),
-                    ),
-            )
-            .when_some(self.settings.clone(), |root, settings| {
-                root.child(deferred(settings).with_priority(2))
-            })
+                })
+                .child(
+                    div()
+                        .id("terminal-content-slot")
+                        .debug_selector(|| "terminal-content-slot".into())
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .h_full()
+                        .when(!scheduling, |b| b.when_some(terminal, |b, t| b.child(t)))
+                        .when(scheduling, |b| {
+                            b.child(pane_placeholder("Starting the update…"))
+                        })
+                        .when(self.workspace.is_none() && !scheduling, |b| {
+                            b.flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(chrome::GAP))
+                                .text_color(theme::ash())
+                                .child(icon_svg(
+                                    "icons/terminal.svg",
+                                    chrome::ICON_SIZE,
+                                    theme::ash(),
+                                ))
+                                .child("Opening projects…")
+                        }),
+                )
+                .when(inspector_visible, |body| {
+                    body.when_some(
+                        self.active_project().map(|p| p.checklist.clone()),
+                        |b, cl| {
+                            let pane = div().w(px(inspector_w)).flex_shrink_0().h_full().min_h_0();
+                            b.child(pane.child(cl))
+                        },
+                    )
+                }),
+        )
+        .when_some(warning, |root, w| {
+            root.child(self.warning_banner(w, available, cx))
+        })
+        .child(self.status_bar(sidebar_visible, git, terminal_count, cx))
+        .when_some(self.settings.as_ref(), |root, (settings, _)| {
+            root.child(deferred(settings.clone()).with_priority(2))
+        })
     }
 }

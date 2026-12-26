@@ -1,7 +1,35 @@
 pub(super) use super::git_history::HistoryState;
 use super::*;
-use crate::views::controls::FocusVisible;
 use project_git::ReviewAction;
+
+const DISCLOSURE_WIDTH: f32 = 12.0;
+const ROW_ACTION_SIZE: f32 = 24.0;
+const ROW_ACTION_GAP: f32 = 2.0;
+const ROW_ACTIONS_WIDTH: f32 = ROW_ACTION_SIZE * 2.0 + ROW_ACTION_GAP;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncOp {
+    Pull,
+    Push,
+}
+
+impl SyncOp {
+    fn busy_label(self) -> &'static str {
+        if self == Self::Pull {
+            "Pulling…"
+        } else {
+            "Pushing…"
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        if self == Self::Pull {
+            "icons/arrow-down.svg"
+        } else {
+            "icons/arrow-up.svg"
+        }
+    }
+}
 
 enum WriteAction {
     Stage(Vec<GitEntry>, bool),
@@ -11,6 +39,8 @@ enum WriteAction {
     Pull(workflow::PullPlan),
     Fetch(workflow::Repository, String),
     Discard(workflow::DiscardPlan),
+    SwitchBranch(String),
+    CreateBranch(String),
     Init,
 }
 
@@ -24,52 +54,89 @@ impl WriteAction {
             Self::Pull(..) => "Pulling…",
             Self::Fetch(..) => "Fetching…",
             Self::Discard(..) => "Discarding…",
+            Self::SwitchBranch(..) => "Switching…",
+            Self::CreateBranch(..) => "Creating branch…",
             Self::Init => "Initializing…",
         }
     }
-    fn run(self, root: &std::path::Path) -> Result<String, String> {
+
+    fn run(self, root: &Path) -> Result<Option<String>, String> {
         match self {
             Self::Stage(entries, staged) => workflow::stage(root, &entries, staged).map(|()| {
-                if staged {
-                    "Changes staged."
-                } else {
-                    "Changes unstaged."
-                }
-                .into()
+                Some(
+                    if staged {
+                        "Changes staged."
+                    } else {
+                        "Changes unstaged."
+                    }
+                    .into(),
+                )
             }),
-            Self::Commit(repository, message, unstaged) => {
+            Self::Commit(repo, msg, unstaged) => {
                 let saved = if unstaged.is_empty() {
-                    workflow::commit(root, &repository, &message)
+                    workflow::commit(root, &repo, &msg)
                 } else {
-                    workflow::commit_all(root, &repository, &unstaged, &message)
+                    workflow::commit_all(root, &repo, &unstaged, &msg)
                 };
-                saved.map(|id| format!("Commit saved · {}", &id[..7]))
+                saved.map(|id| Some(format!("Commit saved · {}", &id[..7])))
             }
-            Self::Push(plan) => {
-                workflow::push(&plan).map(|()| format!("Pushed to {}.", plan.label()))
-            }
-            Self::Pull(plan) => workflow::pull(&plan),
-            Self::Fetch(repository, remote) => workflow::fetch(&repository, &remote)
-                .map(|()| "Fetched. Review incoming commits before merging.".into()),
+            Self::Push(p) => workflow::push(&p).map(|()| Some(format!("Pushed to {}.", p.label()))),
+            Self::Pull(p) => workflow::pull(&p).map(Some),
+            Self::Fetch(repo, remote) => workflow::fetch(&repo, &remote)
+                .map(|()| Some("Fetched. Review incoming commits before merging.".into())),
             Self::Discard(plan) => workflow::discard(&plan).map(|()| {
-                let files = plan.files.len();
-                match (files, plan.untracked_count()) {
+                let n = plan.files.len();
+                Some(match (n, plan.untracked_count()) {
                     (1, 1) => "New file moved to the Recycle Bin.".into(),
                     (1, _) => "Unstaged changes discarded.".into(),
-                    (_, 0) => format!("Discarded changes in {files} files."),
-                    (_, _) => format!(
-                        "Discarded changes in {files} files. New files are in the Recycle Bin."
-                    ),
-                }
+                    (_, 0) => format!("Discarded changes in {n} files."),
+                    (_, _) => {
+                        format!("Discarded changes in {n} files. New files are in the Recycle Bin.")
+                    }
+                })
             }),
-            Self::Init => workflow::init(root).map(|()| "Git repository created.".into()),
+            Self::SwitchBranch(b) => project_git::switch_branch(root, &b)
+                .map(|()| None)
+                .map_err(|e| e.to_string()),
+            Self::CreateBranch(name) => project_git::create_branch(root, &name)
+                .map(|()| Some(format!("Switched to new branch {name}."))),
+            Self::Init => workflow::init(root).map(|()| Some("Git repository created.".into())),
         }
     }
 }
 
 impl GitPanel {
     pub(super) fn git_busy(&self) -> bool {
-        self.operation.is_some() || self.switching || self.pending_discard.is_some()
+        self.s.operation.is_some() || self.s.pending_discard.is_some()
+    }
+
+    fn ready_repo(&self) -> Option<workflow::Repository> {
+        (!self.git_busy() && !self.s.loading)
+            .then(|| self.s.repository.clone())
+            .flatten()
+    }
+
+    fn untruncated_entries(&self, kind: DiffKind) -> Option<Vec<GitEntry>> {
+        self.s
+            .status
+            .as_deref()
+            .is_some_and(|st| !st.truncated)
+            .then(|| self.review_entries(kind))
+    }
+
+    fn run_plan(
+        &mut self,
+        plan: Result<WriteAction, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match plan {
+            Ok(action) => self.perform_git(action, window, cx),
+            Err(err) => {
+                self.s.operation_error = Some(err);
+                cx.notify();
+            }
+        }
     }
 
     fn perform_git(&mut self, action: WriteAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -81,59 +148,113 @@ impl GitPanel {
         };
         let allow_dirty = matches!(
             action,
-            WriteAction::Push(_) | WriteAction::Fetch(..) | WriteAction::Init
+            WriteAction::Push(_)
+                | WriteAction::Fetch(..)
+                | WriteAction::Init
+                | WriteAction::CreateBranch(_)
         );
-        if !terminal.update(cx, |terminal, cx| {
-            terminal.begin_file_change(allow_dirty, cx)
-        }) {
-            self.operation_error = Some(
-                "Save changed editor files and wait for other file operations, then retry.".into(),
-            );
-            cx.notify();
-            return;
+        let is_switch = matches!(action, WriteAction::SwitchBranch(_));
+        let is_create = matches!(action, WriteAction::CreateBranch(_));
+        if !terminal.update(cx, |t, cx| t.begin_file_change(allow_dirty, cx)) {
+            if is_create {
+                self.s.branch_picker.error =
+                    Some("Wait for other file operations, then retry.".into());
+            } else {
+                self.s.operation_error = Some(
+                    if is_switch {
+                        "Save or close changed editor files before switching branches."
+                    } else {
+                        "Save changed editor files and wait for other file operations, then retry."
+                    }
+                    .into(),
+                );
+            }
+            return cx.notify();
         }
         let is_commit = matches!(action, WriteAction::Commit(..));
+        let changes_branch = is_switch || is_create;
         let changes_disk = matches!(
             action,
             WriteAction::Discard(_) | WriteAction::Pull(_) | WriteAction::Init
         );
-        self.operation = Some(action.label());
-        self.operation_error = None;
-        self.notice = None;
-        self.publish_picker = false;
-        self.generation += 1;
-        self.diff_generation += 1;
-        self.loading = false;
-        self.refresh_pending = false;
+        self.s.operation = Some(action.label());
+        self.s.operation_error = None;
+        self.s.notice = None;
+        self.s.publish_picker = false;
+        if is_switch {
+            self.s.branch_picker.open = false;
+        } else if is_create {
+            self.s.branch_picker.error = None;
+        }
+        self.s.generation += 1;
+        self.s.diff_generation += 1;
+        self.s.loading = false;
+        self.s.refresh_pending = false;
         let root = self.root.clone();
         let work = cx
             .background_executor()
             .spawn(async move { action.run(&root) });
         cx.spawn_in(window, async move |view, cx| {
             let result = work.await;
-            let _ = terminal.update(cx, |terminal, cx| terminal.end_file_change(cx));
-            let _ = view.update_in(cx, |view, window, cx| {
-                view.operation = None;
+            let _ = terminal.update(cx, |t, cx| t.end_file_change(cx));
+            let _ = view.update_in(cx, |v, w, cx| {
+                v.s.operation = None;
                 match result {
                     Ok(notice) => {
-                        view.notice = Some(notice);
+                        v.s.notice = notice;
                         if is_commit {
-                            view.commit_input
-                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            v.s.commit_has_text = false;
+                            v.commit_input.update(cx, |i, cx| i.set_value("", w, cx));
                         }
-                        if changes_disk {
+                        if is_create {
+                            v.s.branch_picker.close();
+                            v.branch_input.update(cx, |i, cx| i.set_value("", w, cx));
+                            w.focus(&v.focus);
+                        }
+                        if changes_branch {
+                            cx.emit(ProjectPanelEvent::BranchChanged);
+                        } else if changes_disk {
                             cx.emit(ProjectPanelEvent::WorktreeChanged);
                         }
                     }
-                    Err(error) => view.operation_error = Some(error),
+                    Err(err) if is_create => v.s.branch_picker.error = Some(err),
+                    Err(err) => v.s.operation_error = Some(err),
                 }
-                view.refresh_review = true;
-                view.refresh(cx);
-                cx.notify();
+                if !is_create || v.s.branch_picker.error.is_none() {
+                    v.s.refresh_review = !changes_branch;
+                    v.refresh(cx);
+                } else {
+                    cx.notify();
+                }
             });
         })
         .detach();
         cx.notify();
+    }
+
+    pub(super) fn choose_branch(
+        &mut self,
+        branch: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.git_busy() || self.branch() == Some(branch.as_str()) {
+            self.s.branch_picker.open = false;
+            return cx.notify();
+        }
+        self.perform_git(WriteAction::SwitchBranch(branch), window, cx);
+    }
+
+    pub(super) fn submit_create_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.git_busy() || self.s.loading || self.s.not_repository {
+            return;
+        }
+        let name = self.branch_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.s.branch_picker.error = Some("Write a branch name first.".into());
+            return cx.notify();
+        }
+        self.perform_git(WriteAction::CreateBranch(name), window, cx);
     }
 
     pub(super) fn stage_entries(
@@ -143,177 +264,124 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A background refresh does not block staging: `perform_git` supersedes it
-        // and refreshes again afterwards, so a click is never silently dropped.
         self.perform_git(WriteAction::Stage(entries, staged), window, cx);
     }
 
-    fn initialize_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.not_repository || self.loading {
-            return;
-        }
-        self.perform_git(WriteAction::Init, window, cx);
-    }
-
-    /// Commits the staged changes, or every listed change when nothing is staged.
     pub(super) fn commit_staged(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_commit(cx) {
+        if !self.can_commit() {
             return;
         }
-        let Some(repository) = self.repository.clone() else {
+        let Some(repo) = self.s.repository.clone() else {
             return;
         };
-        let unstaged = if self.staged_count() == 0 {
+        let unstaged = if self.s.status_cache.staged_count == 0 {
             self.review_entries(DiffKind::WorkingTree)
         } else {
             Vec::new()
         };
-        let message = self.commit_input.read(cx).value().to_string();
-        self.perform_git(
-            WriteAction::Commit(repository, message, unstaged),
-            window,
-            cx,
-        );
+        let msg = self.commit_input.read(cx).value().to_string();
+        self.perform_git(WriteAction::Commit(repo, msg, unstaged), window, cx);
     }
 
-    fn staged_count(&self) -> usize {
-        self.status.as_ref().map_or(0, |status| {
-            status.entries.iter().filter(|entry| entry.staged()).count()
-        })
-    }
-
-    fn can_commit(&self, cx: &gpui::App) -> bool {
+    fn can_commit(&self) -> bool {
         !self.git_busy()
-            && !self.loading
-            && self.repository.is_some()
-            && !self.commit_input.read(cx).value().trim().is_empty()
-            && self.status.as_ref().is_some_and(|status| {
-                !status.truncated
-                    && !status.entries.is_empty()
-                    && !status.entries.iter().any(|entry| entry.conflicted)
-            })
+            && !self.s.loading
+            && self.s.repository.is_some()
+            && self.s.commit_has_text
+            && self
+                .s
+                .status
+                .as_deref()
+                .is_some_and(|st| !st.truncated && !st.entries.is_empty())
+            && !self.s.status_cache.has_conflicts
     }
 
-    pub(super) fn push_current(
+    fn push_current(
         &mut self,
         remote: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.git_busy() || self.loading {
-            return;
-        }
-        let Some(repository) = self.repository.clone() else {
+        let Some(repo) = self.ready_repo() else {
             return;
         };
-        if repository.head.is_none() || repository.remotes.is_empty() || repository.ahead == Some(0)
-        {
+        if repo.head.is_none() || repo.remotes.is_empty() || repo.ahead == Some(0) {
             return;
         }
-        if repository.upstream.is_none() && remote.is_none() {
-            self.publish_picker = !self.publish_picker;
-            cx.notify();
-            return;
+        if repo.upstream.is_none() && remote.is_none() {
+            self.s.publish_picker = !self.s.publish_picker;
+            return cx.notify();
         }
-        match workflow::push_plan(&repository, remote.as_deref()) {
-            Ok(plan) => self.perform_git(WriteAction::Push(plan), window, cx),
-            Err(error) => {
-                self.operation_error = Some(error);
-                cx.notify();
-            }
-        }
+        self.run_plan(
+            workflow::push_plan(&repo, remote.as_deref()).map(WriteAction::Push),
+            window,
+            cx,
+        );
     }
 
-    pub(super) fn pull_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.git_busy() || self.loading {
-            return;
-        }
-        let Some(repository) = self.repository.clone() else {
+    fn pull_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.ready_repo() else {
             return;
         };
-        match workflow::pull_plan(&repository) {
-            Ok(plan) => self.perform_git(WriteAction::Pull(plan), window, cx),
-            Err(error) => {
-                self.operation_error = Some(error);
-                cx.notify();
-            }
-        }
+        self.run_plan(
+            workflow::pull_plan(&repo).map(WriteAction::Pull),
+            window,
+            cx,
+        );
     }
 
-    pub(super) fn fetch_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(repository) = self.repository.clone() else {
+    fn fetch_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.s.repository.clone() else {
             return;
         };
-        let remote = repository
+        let remote = repo
             .upstream
             .as_ref()
-            .map(|upstream| upstream.remote.clone())
-            .or_else(|| (repository.remotes.len() == 1).then(|| repository.remotes[0].clone()));
-        if let Some(remote) = remote {
-            self.perform_git(WriteAction::Fetch(repository, remote), window, cx);
-        } else {
-            self.operation_error = Some("Choose a branch with an upstream remote to fetch.".into());
-            cx.notify();
-        }
+            .map(|u| u.remote.clone())
+            .or_else(|| (repo.remotes.len() == 1).then(|| repo.remotes[0].clone()));
+        let plan = remote
+            .map(|r| WriteAction::Fetch(repo, r))
+            .ok_or_else(|| "Choose a branch with an upstream remote to fetch.".into());
+        self.run_plan(plan, window, cx);
     }
 
-    /// Prepares a confirmation for discarding the unstaged changes in `entries`.
     pub(super) fn request_discard(
         &mut self,
         entries: Vec<GitEntry>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Preparing re-reads Git state itself, so an in-flight refresh need not block it.
         if self.git_busy() || entries.is_empty() {
             return;
         }
-        self.operation = Some("Preparing discard…");
-        self.operation_error = None;
-        self.notice = None;
+        self.s.operation = Some("Preparing discard…");
+        self.s.operation_error = None;
+        self.s.notice = None;
         window.focus(&self.focus);
         let root = self.root.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { workflow::prepare_discard(&root, &entries) });
-        cx.spawn(async move |view, cx| {
-            let result = work.await;
-            let _ = view.update(cx, |view, cx| {
-                view.operation = None;
+        spawn_bg(
+            cx,
+            move || workflow::prepare_discard(&root, &entries),
+            |v, result, cx| {
+                v.s.operation = None;
                 match result {
-                    Ok(plan) => view.pending_discard = Some(plan),
-                    Err(error) => view.operation_error = Some(error),
+                    Ok(plan) => v.s.pending_discard = Some(plan),
+                    Err(err) => v.s.operation_error = Some(err),
                 }
-                if view.refresh_pending {
-                    view.refresh(cx);
+                if v.s.refresh_pending {
+                    v.refresh(cx);
                 }
                 cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 
-    fn confirm_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(plan) = self.pending_discard.take() {
-            self.perform_git(WriteAction::Discard(plan), window, cx);
-        }
-    }
-
     pub(super) fn refresh_active_review(&mut self, cx: &mut Context<Self>) {
-        let Some(file) = self
-            .review_file
-            .clone()
-            .filter(|file| file.commit.is_none())
-        else {
+        let Some(file) = self.s.review_file.clone().filter(|f| f.commit.is_none()) else {
             return;
         };
-        let entry = self
-            .status
-            .as_ref()
-            .and_then(|status| status.entries.iter().find(|entry| entry.path == file.path))
-            .cloned();
-        if let Some(entry) = entry {
+        if let Some(entry) = self.entry_by_path(&file.path) {
             let kind = if (file.kind == DiffKind::Staged && entry.staged()) || !entry.unstaged() {
                 DiffKind::Staged
             } else {
@@ -321,17 +389,12 @@ impl GitPanel {
             };
             self.open_entry(entry, kind, false, cx);
         } else {
-            let file = ReviewFile {
+            let empty = ReviewFile {
                 total: 0,
                 position: 0,
                 ..file
             };
-            self.review_file = Some(file.clone());
-            cx.emit(ProjectPanelEvent::OpenDiff {
-                file,
-                content: DiffContent::Ready(String::new()),
-                activate: false,
-            });
+            self.emit_diff(empty, DiffContent::Ready(String::new()), false, cx);
         }
     }
 
@@ -344,357 +407,155 @@ impl GitPanel {
     ) {
         if let Some(details) = &file.commit {
             match action {
-                ReviewAction::Navigate(direction) => {
-                    if *direction == 0 {
-                        self.open_history_file(details.clone(), file.position, false, cx);
-                    } else if let Some(index) = file
+                ReviewAction::Navigate(dir) => {
+                    if let Some(i) = file
                         .position
-                        .checked_add_signed(*direction as isize)
-                        .filter(|index| *index < details.files.len())
+                        .checked_add_signed(*dir as isize)
+                        .filter(|&i| i < details.files.len())
                     {
-                        self.open_history_file(details.clone(), index, false, cx);
+                        self.open_history_file(details.clone(), i, false, cx);
                     }
                 }
-                ReviewAction::SelectFile(index) => {
-                    self.open_history_file(details.clone(), *index, false, cx)
+                ReviewAction::SelectFile(i) => {
+                    self.open_history_file(details.clone(), *i, false, cx)
                 }
-                ReviewAction::SelectParent(index) => {
-                    self.open_history_commit(details.summary.clone(), *index, cx)
+                ReviewAction::SelectParent(i) => {
+                    self.open_history_commit(details.summary.clone(), *i, cx)
                 }
                 ReviewAction::Stage | ReviewAction::Discard => {}
             }
             return;
         }
         match action {
-            ReviewAction::Navigate(direction) => {
-                self.navigate_review(&file.path, file.kind, *direction, cx)
-            }
+            ReviewAction::Navigate(dir) => self.navigate_review(&file.path, file.kind, *dir, cx),
             ReviewAction::Stage | ReviewAction::Discard => {
-                let entry = self
-                    .status
-                    .as_ref()
-                    .and_then(|status| status.entries.iter().find(|entry| entry.path == file.path))
-                    .cloned();
-                if let Some(entry) = entry {
+                if let Some(e) = self.entry_by_path(&file.path) {
                     if *action == ReviewAction::Discard {
-                        self.request_discard(vec![entry], window, cx);
+                        self.request_discard(vec![e], window, cx);
                     } else {
-                        self.stage_entries(
-                            vec![entry],
-                            file.kind == DiffKind::WorkingTree,
-                            window,
-                            cx,
-                        );
+                        self.stage_entries(vec![e], file.kind == DiffKind::WorkingTree, window, cx);
                     }
                 }
             }
             ReviewAction::SelectFile(_) | ReviewAction::SelectParent(_) => {}
         }
     }
-}
 
-pub(super) fn git_control(
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<SharedString>,
-    icon: Option<&'static str>,
-    enabled: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let label = label.into();
-    div()
-        .id(id)
-        .h(px(32.0))
-        .px(px(10.0))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(8.0))
-        .rounded(px(4.0))
-        .border_1()
-        .border_color(theme::edge())
-        .bg(theme::chrome())
-        .text_size(px(12.0))
-        .text_color(if enabled { theme::bone() } else { theme::ash() })
-        .when(!enabled, |control| control.opacity(0.45))
-        .when(!label.is_empty(), |control| {
-            control.tooltip(text_tooltip(label.to_string()))
-        })
-        .when(enabled, |control| {
-            control
-                .tab_index(0)
-                .cursor_pointer()
-                .hover(|style| style.bg(theme::panel_hover()))
-                .focus_visible(|style| style.border_color(theme::focus()))
-        })
-        .when_some(icon, |control, icon| {
-            control.child(svg().path(icon).size(px(14.0)).text_color(theme::ash()))
-        })
-        .when(!label.is_empty(), |control| control.child(label))
-}
-
-/// Accent action; falls back to a quiet outline while unavailable.
-fn git_primary(
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<SharedString>,
-    icon: &'static str,
-    enabled: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let foreground = if enabled {
-        theme::on_accent()
-    } else {
-        theme::ash()
-    };
-    div()
-        .id(id)
-        .h(px(28.0))
-        .px(px(12.0))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .rounded(px(4.0))
-        .border_1()
-        .text_size(px(12.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(foreground)
-        .when(enabled, |button| {
-            button
-                .border_color(theme::focus())
-                .bg(theme::focus())
-                .tab_index(0)
-                .cursor_pointer()
-                .hover(|style| {
-                    style
-                        .bg(theme::accent_hover())
-                        .border_color(theme::accent_hover())
-                })
-                .focus_visible(|style| style.border_color(theme::on_accent()))
-        })
-        .when(!enabled, |button| {
-            button.border_color(theme::edge()).opacity(0.45)
-        })
-        .child(
-            svg()
-                .path(icon)
-                .size(px(14.0))
-                .flex_shrink_0()
-                .text_color(foreground),
-        )
-        .child(label.into())
-}
-
-pub(super) fn git_quiet(control: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
-    control.border_color(rgba(0)).bg(rgba(0))
-}
-
-fn git_icon_button(
-    id: impl Into<gpui::ElementId>,
-    icon: Option<&'static str>,
-    enabled: bool,
-) -> gpui::Stateful<gpui::Div> {
-    git_quiet(git_control(id, "", None, enabled))
-        .size(px(28.0))
-        .flex_shrink_0()
-        .px_0()
-        .when_some(icon, |control, icon| {
-            control.child(svg().path(icon).size(px(16.0)).text_color(if enabled {
-                theme::bone_dim()
-            } else {
-                theme::smoke()
-            }))
-        })
-}
-
-fn stage_icon(kind: DiffKind) -> &'static str {
-    if kind == DiffKind::WorkingTree {
-        "icons/plus.svg"
-    } else {
-        "icons/minus.svg"
+    fn can_sync(&self, op: SyncOp) -> bool {
+        !self.git_busy()
+            && !self.s.loading
+            && self.s.repository.as_ref().is_some_and(|r| match op {
+                SyncOp::Push => r.head.is_some() && !r.remotes.is_empty() && r.ahead != Some(0),
+                SyncOp::Pull => {
+                    r.branch.is_some() && r.upstream.is_some() && r.behind.is_some_and(|n| n > 0)
+                }
+            })
     }
-}
 
-const SECTION_ROW_HEIGHT: f32 = 32.0;
-const SECTION_GAP: f32 = 8.0;
-// Tree metrics match the Files panel so both sidebars read as one tree.
-const DISCLOSURE_WIDTH: f32 = 12.0;
-const ROW_INSET: f32 = 8.0;
-const ROW_ACTION_SIZE: f32 = 24.0;
-const ROW_ACTION_GAP: f32 = 2.0;
-const ROW_ACTIONS_WIDTH: f32 = ROW_ACTION_SIZE * 2.0 + ROW_ACTION_GAP;
+    fn sync_active(&self, op: SyncOp) -> bool {
+        self.s.operation == Some(op.busy_label())
+    }
 
-fn disclosure(expanded: bool) -> impl IntoElement {
-    div()
-        .w(px(DISCLOSURE_WIDTH))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .child(panel_icon(if expanded {
-            "icons/chevron-down.svg"
+    fn sync_button(
+        &self,
+        op: SyncOp,
+        id: &'static str,
+        variant: ButtonVariant,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let on = self.can_sync(op);
+        let repo = self.s.repository.as_ref();
+        let label: SharedString = if self.sync_active(op) {
+            op.busy_label().into()
         } else {
-            "icons/chevron-right.svg"
-        }))
-}
+            match op {
+                SyncOp::Pull => repo
+                    .and_then(|r| r.behind)
+                    .filter(|&n| n > 0)
+                    .map_or_else(|| "Pull".into(), |n| format!("Pull {n}").into()),
+                SyncOp::Push if repo.is_some_and(|r| r.upstream.is_none()) => "Publish".into(),
+                SyncOp::Push => repo
+                    .and_then(|r| r.ahead)
+                    .filter(|&n| n > 0)
+                    .map_or_else(|| "Push".into(), |n| format!("Push {n}").into()),
+            }
+        };
+        let tip: SharedString = match op {
+            SyncOp::Pull => repo.and_then(|r| r.upstream.as_ref()).map_or_else(
+                || "Pull from upstream".into(),
+                |u| format!("Fast-forward pull from {}", u.label).into(),
+            ),
+            SyncOp::Push if repo.is_some_and(|r| r.remotes.is_empty()) => {
+                "No Git remote configured. Add a remote before pushing.".into()
+            }
+            SyncOp::Push => repo.and_then(|r| r.upstream.as_ref()).map_or_else(
+                || "Publish this branch to a configured Git remote".into(),
+                |u| format!("Push to {}", u.label).into(),
+            ),
+        };
+        icon_btn(id, op.icon(), label, variant, height, on)
+            .tooltip(text_tooltip(tip))
+            .on_act(on, cx, move |v, w, cx| match op {
+                SyncOp::Pull => v.pull_current(w, cx),
+                SyncOp::Push => v.push_current(None, w, cx),
+            })
+            .into_any_element()
+    }
 
-fn count_label(count: usize) -> impl IntoElement {
-    div()
-        .flex_shrink_0()
-        .font_family(theme::mono())
-        .text_size(px(chrome::DETAIL_TEXT_SIZE))
-        .line_height(px(chrome::DETAIL_LINE_HEIGHT))
-        .text_color(theme::ash())
-        .child(count.to_string())
-}
-
-/// Added and removed line counts; zero sides are omitted and unknown counts show nothing.
-fn line_counts(stats: Option<project_git::GitLineStats>, conflicted: bool) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .font_family(theme::mono())
-        .text_size(px(chrome::DETAIL_TEXT_SIZE))
-        .line_height(px(chrome::DETAIL_LINE_HEIGHT))
-        .when(conflicted, |counts| {
-            counts.child(div().text_color(theme::error()).child("Conflict"))
-        })
-        .when_some(stats.filter(|_| !conflicted), |counts, stats| {
-            counts
-                .when(stats.additions > 0, |counts| {
-                    counts.child(
-                        div()
-                            .text_color(theme::success())
-                            .child(format!("+{}", stats.additions)),
-                    )
-                })
-                .when(stats.deletions > 0, |counts| {
-                    counts.child(
-                        div()
-                            .text_color(theme::error())
-                            .child(format!("−{}", stats.deletions)),
-                    )
-                })
-        })
-}
-
-/// Compact icon action for change rows and section headings; its tooltip names it.
-fn row_action(
-    id: impl Into<gpui::ElementId>,
-    icon: &'static str,
-    enabled: bool,
-    focusable: bool,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .size(px(ROW_ACTION_SIZE))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.0))
-        .border_1()
-        .border_color(rgba(0))
-        .when(!enabled, |control| control.opacity(0.45))
-        .when(enabled, |control| {
-            control
-                .when(focusable, |control| control.tab_index(0))
-                .cursor_pointer()
-                .hover(|style| style.bg(theme::panel_hover()))
-                .focus_visible(|style| style.border_color(theme::focus()))
-        })
-        .child(svg().path(icon).size(px(14.0)).text_color(if enabled {
-            theme::bone_dim()
-        } else {
-            theme::smoke()
-        }))
-}
-
-/// Holds the discard column on rows that cannot discard, keeping actions aligned.
-fn action_spacer() -> impl IntoElement {
-    div().w(px(ROW_ACTION_SIZE)).flex_shrink_0()
-}
-
-impl GitPanel {
     pub(super) fn render_change_row(
         &self,
         index: usize,
         focused: bool,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let row = &self.rows[index];
+    ) -> AnyElement {
+        let row = &self.s.rows[index];
         let section = row.path.as_os_str().is_empty();
-        let selected = (self.selection_visible || focused) && self.selected == index;
-        let entry = row
-            .entry
-            .and_then(|entry| self.status.as_ref()?.entries.get(entry));
-        let content = div()
-            .id(("git-row", index))
-            .group("git-change-row")
-            .debug_selector(move || format!("git-row-{index}"))
-            .size_full()
-            .min_w_0()
-            .overflow_hidden()
-            .pl(px(
-                chrome::SMALL_GAP + row.depth.saturating_sub(1) as f32 * chrome::TREE_INDENT
-            ))
-            .pr(px(4.0))
-            .flex()
-            .items_center()
-            .gap(px(chrome::SMALL_GAP))
-            .rounded(px(ROW_RADIUS))
-            .border_1()
-            .border_color(if selected && focused {
-                theme::focus()
-            } else {
-                rgba(0)
-            })
-            .bg(if selected && focused {
-                theme::selection()
-            } else if selected {
-                theme::panel_hover()
-            } else {
-                rgba(0)
-            })
-            .when(!selected, |row| {
-                row.hover(|style| style.bg(theme::panel_hover()))
-            })
-            .cursor_pointer()
-            .on_click(cx.listener(move |view, _, window, cx| {
-                window.focus(&view.focus);
-                view.selection_visible = true;
-                view.open_change(index, cx);
-            }));
+        let selected = (self.s.selection_visible || focused) && self.s.selected == index;
+        let pl = chrome::SMALL_GAP + row.depth.saturating_sub(1) as f32 * chrome::TREE_INDENT;
+        let content = list_row_surface(
+            ("git-row", index),
+            selected,
+            focused,
+            pl,
+            4.0,
+            chrome::SMALL_GAP,
+        )
+        .group("git-change-row")
+        .debug_selector(move || format!("git-row-{index}"))
+        .on_act(true, cx, move |v, w, cx| {
+            w.focus(&v.focus);
+            v.s.selection_visible = true;
+            v.open_change(index, cx);
+            cx.notify();
+        });
         let content = if section {
             self.section_content(content, index, cx)
-        } else if let Some(entry) = entry {
-            self.file_content(content, index, entry, selected, cx)
+        } else if let Some(entry_idx) = row.entry {
+            self.file_content(content, index, entry_idx, selected, cx)
         } else {
             self.folder_content(content, index)
         };
-        // Later sections get breathing room so each heading starts a new group.
         let spaced = section && index > 0;
+        let height = if section {
+            32.0 + if spaced { 8.0 } else { 0.0 }
+        } else {
+            chrome::TREE_ROW_HEIGHT
+        };
+        let guide_base =
+            chrome::COMPACT_GAP + 1.0 + chrome::SMALL_GAP + DISCLOSURE_WIDTH / 2.0 - 0.5;
         div()
-            .h(px(match (section, spaced) {
-                (true, true) => SECTION_ROW_HEIGHT + SECTION_GAP,
-                (true, false) => SECTION_ROW_HEIGHT,
-                _ => GIT_ROW_HEIGHT,
-            }))
-            .when(spaced, |row| row.pt(px(SECTION_GAP)))
+            .h(px(height))
+            .when(spaced, |r| r.pt(px(8.0)))
             .w_full()
             .min_w_0()
-            .px(px(ROW_INSET))
+            .px(px(chrome::COMPACT_GAP))
             .relative()
-            // Guides run under each ancestor's chevron: row inset, border, content
-            // inset, and half the chevron slot, less half the line width.
-            .children((1..row.depth).map(|depth| {
+            .children((1..row.depth).map(|d| {
+                let left = guide_base + (d - 1) as f32 * chrome::TREE_INDENT;
                 div()
                     .absolute()
-                    .left(px(ROW_INSET
-                        + 1.0
-                        + chrome::SMALL_GAP
-                        + DISCLOSURE_WIDTH / 2.0
-                        - 0.5
-                        + (depth - 1) as f32 * chrome::TREE_INDENT))
+                    .left(px(left))
                     .top_0()
                     .bottom_0()
                     .w(px(1.0))
@@ -704,398 +565,233 @@ impl GitPanel {
             .into_any_element()
     }
 
-    /// Section heading in the History day-row style: label, count, rule, bulk actions.
-    /// The actions share the file rows' action columns.
     fn section_content(
         &self,
-        content: gpui::Stateful<gpui::Div>,
+        content: Stateful<Div>,
         index: usize,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let row = &self.rows[index];
+    ) -> Stateful<Div> {
+        let row = &self.s.rows[index];
         let kind = row.kind;
         let working = kind == DiffKind::WorkingTree;
-        let expanded = !self.collapsed.contains(&(kind, PathBuf::new()));
-        let status = self.status.as_ref();
-        // Background refreshes do not dim the actions; their handlers ignore clicks
-        // until the refresh lands, so the always-visible headings stay still.
-        let available = !self.git_busy() && status.is_some_and(|status| !status.truncated);
-        let conflicted = status.is_some_and(|status| {
-            status
-                .entries
-                .iter()
-                .any(|entry| entry.conflicted && entry.unstaged())
+        let expanded = !self.s.collapsed.contains(&(kind, PathBuf::new()));
+        let available =
+            !self.git_busy() && self.s.status.as_deref().is_some_and(|st| !st.truncated);
+        let conflicted = self.s.status_cache.has_unstaged_conflicts;
+        let discard = working.then(|| {
+            let ok = available && !conflicted;
+            let tip = if conflicted {
+                "Resolve merge conflicts before discarding"
+            } else {
+                "Discard all changes"
+            };
+            row_btn("git-discard-all", "icons/undo.svg", tip, ok)
+                .debug_selector(|| "git-discard-all".into())
+                .on_row_act(ok, cx, |v, w, cx| {
+                    if let Some(entries) = v.untruncated_entries(DiffKind::WorkingTree) {
+                        v.request_discard(entries, w, cx);
+                    }
+                })
+        });
+        let stage_tip = if working {
+            "Stage all changes"
+        } else {
+            "Unstage all changes"
+        };
+        let stage = row_btn(
+            ("git-section-stage", index),
+            stage_icon(kind),
+            stage_tip,
+            available,
+        )
+        .on_row_act(available, cx, move |v, w, cx| {
+            if let Some(entries) = v.untruncated_entries(kind) {
+                v.stage_entries(entries, working, w, cx);
+            }
         });
         content
             .child(disclosure(expanded))
             .child(
-                div()
+                detail_text(if working { "Changes" } else { "Staged" })
                     .flex_shrink_0()
-                    .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                    .line_height(px(chrome::DETAIL_LINE_HEIGHT))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::ash())
-                    .child(if working { "Changes" } else { "Staged" }),
+                    .font_weight(FontWeight::SEMIBOLD),
             )
             .child(count_label(row.count))
-            .child(div().flex_1().min_w(px(8.0)).h(px(1.0)).bg(theme::edge()))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(ROW_ACTION_GAP))
-                    .child(if working {
-                        let discard_enabled = available && !conflicted;
-                        row_action("git-discard-all", "icons/undo.svg", discard_enabled, true)
-                            .debug_selector(|| "git-discard-all".into())
-                            .tooltip(text_tooltip(if conflicted {
-                                "Resolve merge conflicts before discarding"
-                            } else {
-                                "Discard all changes"
-                            }))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .when(discard_enabled, |button| {
-                                button.on_click(cx.listener(move |view, _, window, cx| {
-                                    cx.stop_propagation();
-                                    if view.status.as_ref().is_none_or(|status| status.truncated) {
-                                        return;
-                                    }
-                                    let entries = view.review_entries(DiffKind::WorkingTree);
-                                    view.request_discard(entries, window, cx);
-                                }))
-                            })
-                            .into_any_element()
-                    } else {
-                        action_spacer().into_any_element()
-                    })
-                    .child(
-                        row_action(
-                            ("git-section-stage", index),
-                            stage_icon(kind),
-                            available,
-                            true,
-                        )
-                        .tooltip(text_tooltip(if working {
-                            "Stage all changes"
-                        } else {
-                            "Unstage all changes"
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .when(available, |button| {
-                            button.on_click(cx.listener(move |view, _, window, cx| {
-                                cx.stop_propagation();
-                                if view.status.as_ref().is_none_or(|status| status.truncated) {
-                                    return;
-                                }
-                                let entries = view.review_entries(kind);
-                                view.stage_entries(entries, working, window, cx);
-                            }))
-                        }),
-                    ),
-            )
+            .child(section_divider())
+            .child(row_action_pair(discard, stage))
     }
 
-    /// Folder rows mirror the Files tree; a collapsed folder shows how many changes it hides.
-    fn folder_content(
-        &self,
-        content: gpui::Stateful<gpui::Div>,
-        index: usize,
-    ) -> gpui::Stateful<gpui::Div> {
-        let row = &self.rows[index];
-        let expanded = !self.collapsed.contains(&(row.kind, row.path.clone()));
+    fn folder_content(&self, content: Stateful<Div>, index: usize) -> Stateful<Div> {
+        let row = &self.s.rows[index];
+        let expanded = !self.s.collapsed.contains(&(row.kind, row.path.clone()));
+        let tip_path = row.path.clone();
         content
-            .tooltip(text_tooltip(row.path.to_string_lossy().into_owned()))
+            .tooltip(lazy_tooltip(move || {
+                tip_path.to_string_lossy().into_owned().into()
+            }))
             .child(disclosure(expanded))
             .child(project_icon(&row.path, true, expanded))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .flex_min()
                     .truncate()
                     .text_color(theme::bone_dim())
                     .child(row.label.clone()),
             )
-            .when(!expanded, |item| item.child(count_label(row.count)))
+            .children((!expanded).then(|| count_label(row.count)))
     }
 
-    /// File names take the Files panel's status colors. Line counts sit flush right;
-    /// on hover or selection the stage and discard actions take their place.
     fn file_content(
         &self,
-        content: gpui::Stateful<gpui::Div>,
+        content: Stateful<Div>,
         index: usize,
-        entry: &GitEntry,
+        entry_idx: usize,
         selected: bool,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let row = &self.rows[index];
+    ) -> Stateful<Div> {
+        let Some(status) = self.s.status.as_ref() else {
+            return content;
+        };
+        let Some(entry) = status.entries.get(entry_idx) else {
+            return content;
+        };
+        let row = &self.s.rows[index];
         let kind = row.kind;
         let working = kind == DiffKind::WorkingTree;
         let marker = entry.marker(kind);
-        // Like the headings, row actions ignore background refreshes visually.
         let enabled = !self.git_busy();
-        let mut tooltip = format!(
-            "{} · {}",
-            entry.relative_path.display(),
-            git_status_label(marker)
+        let (tip_status, tip_root) = (Arc::clone(status), Arc::clone(&self.root));
+        let discard = working.then(|| {
+            let tip = if entry.untracked {
+                "Discard new file · move to Recycle Bin"
+            } else {
+                "Discard unstaged changes"
+            };
+            let ok = enabled && !entry.conflicted;
+            row_btn(("git-discard", index), "icons/undo.svg", tip, ok).on_row_act(
+                ok,
+                cx,
+                move |v, w, cx| {
+                    if let Some(e) = v.entry_at(entry_idx) {
+                        v.request_discard(vec![e], w, cx);
+                    }
+                },
+            )
+        });
+        let stage_tip = if working { "Stage" } else { "Unstage" };
+        let stage = row_btn(("git-stage", index), stage_icon(kind), stage_tip, enabled).on_row_act(
+            enabled,
+            cx,
+            move |v, w, cx| {
+                if let Some(e) = v.entry_at(entry_idx) {
+                    v.stage_entries(vec![e], working, w, cx);
+                }
+            },
         );
-        if let Some(original) = entry.original_path.as_ref().filter(|_| marker == "R") {
-            let original = original.strip_prefix(&self.root).unwrap_or(original);
-            tooltip.push_str(&format!(" from {}", original.display()));
-        }
-        let discard_entry = entry.clone();
-        let stage_entry = entry.clone();
         content
-            .tooltip(text_tooltip(tooltip))
+            .tooltip(lazy_tooltip(move || {
+                let Some(e) = tip_status.entries.get(entry_idx) else {
+                    return SharedString::default();
+                };
+                let mut tip = format!("{} · {}", e.relative_path.display(), marker_meta(marker).1);
+                if let Some(orig) = e.original_path.as_ref().filter(|_| marker == "R") {
+                    let rel = orig.strip_prefix(&*tip_root).unwrap_or(orig);
+                    tip.push_str(&format!(" from {}", rel.display()));
+                }
+                tip.into()
+            }))
             .child(div().w(px(DISCLOSURE_WIDTH)).flex_shrink_0())
             .child(project_icon(&row.path, false, false))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .flex_min()
                     .flex()
-                    .text_color(marker_color(marker))
-                    .when(marker == "D", |name| name.line_through())
+                    .text_color(marker_meta(marker).0)
+                    .when(marker == "D", |n| n.line_through())
                     .child(filename(&row.path)),
             )
             .child(
                 div()
+                    .row(0.0)
                     .relative()
                     .flex_shrink_0()
                     .min_w(px(ROW_ACTIONS_WIDTH))
                     .h_full()
-                    .flex()
-                    .items_center()
                     .justify_end()
                     .child(
                         line_counts(entry.stats(kind), entry.conflicted)
-                            .when(selected, |counts| counts.invisible())
-                            .group_hover("git-change-row", |style| style.invisible()),
+                            .when(selected, |c| c.invisible())
+                            .group_hover("git-change-row", |s| s.invisible()),
                     )
                     .child(
-                        div()
+                        row_action_pair(discard, stage)
                             .absolute()
                             .top_0()
                             .bottom_0()
                             .right_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(ROW_ACTION_GAP))
-                            .when(!selected, |actions| actions.invisible())
-                            .group_hover("git-change-row", |style| style.visible())
-                            .child(if working {
-                                let discard_enabled = enabled && !entry.conflicted;
-                                row_action(
-                                    ("git-discard", index),
-                                    "icons/undo.svg",
-                                    discard_enabled,
-                                    selected,
-                                )
-                                .tooltip(text_tooltip(if entry.untracked {
-                                    "Discard new file · move to Recycle Bin"
-                                } else {
-                                    "Discard unstaged changes"
-                                }))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .when(discard_enabled, |button| {
-                                    button.on_click(cx.listener(move |view, _, window, cx| {
-                                        cx.stop_propagation();
-                                        view.request_discard(
-                                            vec![discard_entry.clone()],
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                })
-                                .into_any_element()
-                            } else {
-                                action_spacer().into_any_element()
-                            })
-                            .child(
-                                row_action(
-                                    ("git-stage", index),
-                                    stage_icon(kind),
-                                    enabled,
-                                    selected,
-                                )
-                                .tooltip(text_tooltip(if working { "Stage" } else { "Unstage" }))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .when(enabled, |button| {
-                                    button.on_click(cx.listener(move |view, _, window, cx| {
-                                        cx.stop_propagation();
-                                        view.stage_entries(
-                                            vec![stage_entry.clone()],
-                                            working,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                }),
-                            ),
+                            .when(!selected, |a| a.invisible())
+                            .group_hover("git-change-row", |s| s.visible()),
                     ),
             )
     }
 
-    /// Whether any folder in the change tree is open, so Collapse all has work to do.
     fn has_expanded_folder(&self) -> bool {
-        self.rows.windows(2).any(|pair| {
-            pair[0].entry.is_none() && pair[0].depth > 0 && pair[1].depth > pair[0].depth
-        })
+        self.s
+            .rows
+            .windows(2)
+            .any(|p| p[0].entry.is_none() && p[0].depth > 0 && p[1].depth > p[0].depth)
     }
 
-    fn can_push(&self) -> bool {
-        let repository = self.repository.as_ref();
-        !self.git_busy()
-            && !self.loading
-            && repository.is_some_and(|repo| {
-                repo.head.is_some() && !repo.remotes.is_empty() && repo.ahead != Some(0)
-            })
-    }
-
-    fn push_label(&self) -> String {
-        let repository = self.repository.as_ref();
-        if self.operation == Some("Pushing…") {
-            "Pushing…".to_string()
-        } else if repository.is_some_and(|repo| repo.upstream.is_none()) {
-            "Publish".to_string()
-        } else if let Some(count) = repository
-            .and_then(|repo| repo.ahead)
-            .filter(|count| *count > 0)
-        {
-            format!("Push {count}")
-        } else {
-            "Push".to_string()
-        }
-    }
-
-    fn push_tooltip(&self) -> String {
-        let repository = self.repository.as_ref();
-        if repository.is_some_and(|repo| repo.remotes.is_empty()) {
-            "No Git remote configured. Add a remote before pushing.".to_string()
-        } else {
-            repository
-                .and_then(|repo| repo.upstream.as_ref())
-                .map(|upstream| format!("Push to {}", upstream.label))
-                .unwrap_or_else(|| "Publish this branch to a configured Git remote".to_string())
-        }
-    }
-
-    fn can_pull(&self) -> bool {
-        !self.git_busy()
-            && !self.loading
-            && self.repository.as_ref().is_some_and(|repo| {
-                repo.branch.is_some()
-                    && repo.upstream.is_some()
-                    && repo.behind.is_some_and(|behind| behind > 0)
-            })
-    }
-
-    fn pull_label(&self) -> String {
-        if self.operation == Some("Pulling…") {
-            "Pulling…".to_string()
-        } else if let Some(count) = self
-            .repository
-            .as_ref()
-            .and_then(|repo| repo.behind)
-            .filter(|count| *count > 0)
-        {
-            format!("Pull {count}")
-        } else {
-            "Pull".to_string()
-        }
-    }
-
-    fn pull_tooltip(&self) -> String {
-        self.repository
-            .as_ref()
-            .and_then(|repo| repo.upstream.as_ref())
-            .map(|upstream| format!("Fast-forward pull from {}", upstream.label))
-            .unwrap_or_else(|| "Pull from upstream".to_string())
-    }
-
-    fn pull_button(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let enabled = self.can_pull();
-        git_control("git-pull", "", Some("icons/arrow-down.svg"), enabled)
-            .h(px(28.0))
-            .child(self.pull_label())
-            .tooltip(text_tooltip(self.pull_tooltip()))
-            .when(enabled, |button| {
-                button.on_click(cx.listener(|view, _, window, cx| view.pull_current(window, cx)))
-            })
-            .into_any_element()
-    }
-
-    fn push_button(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let enabled = self.can_push();
-        git_control("git-push", "", Some("icons/arrow-up.svg"), enabled)
-            .h(px(28.0))
-            .child(self.push_label())
-            .tooltip(text_tooltip(self.push_tooltip()))
-            .when(enabled, |button| {
-                button.on_click(
-                    cx.listener(|view, _, window, cx| view.push_current(None, window, cx)),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// Branch select in the panel header; the option list floats over the panel.
-    fn branch_select(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let enabled = !self.git_busy() && !self.loading && !self.not_repository;
-        let branch = self.branch().unwrap_or("No repository").to_owned();
-        let open = self.branch_picker;
-        // The trigger hugs the branch name so its chevron reads as part of it; a
-        // long name truncates before the header actions do.
+    fn branch_select(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on = !self.git_busy() && !self.s.loading && !self.s.not_repository;
+        let branch: SharedString = self.branch().unwrap_or("No repository").to_owned().into();
+        let open = self.s.branch_picker.open;
+        let (tip_branch, not_repo) = (branch.clone(), self.s.not_repository);
         div()
             .relative()
             .min_w_0()
             .flex()
-            .on_children_prepainted(cx.processor(|view, bounds: Vec<Bounds<Pixels>>, _, _| {
-                view.branch_bounds = bounds.first().copied();
+            .on_children_prepainted(cx.processor(|v, bounds: Vec<Bounds<Pixels>>, _, _| {
+                v.s.branch_picker.bounds = bounds.first().copied();
             }))
             .child(
                 div()
                     .id("choose-branch")
+                    .row(6.0)
                     .h(px(28.0))
                     .min_w_0()
-                    .pl(px(6.0))
-                    .pr(px(6.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(if open { theme::edge_hard() } else { rgba(0) })
-                    .bg(if open { theme::selection() } else { rgba(0) })
-                    .when(enabled, |control| {
-                        control
-                            .tab_index(0)
+                    .px(px(6.0))
+                    .box_border(
+                        4.0,
+                        if open { theme::edge_hard() } else { rgba(0) },
+                        if open { theme::selection() } else { rgba(0) },
+                    )
+                    .when(on, |c| {
+                        c.tab_index(0)
                             .cursor_pointer()
-                            .hover(move |style| {
-                                style.bg(if open {
+                            .hover(move |s| {
+                                s.bg(if open {
                                     theme::selection()
                                 } else {
                                     theme::panel_hover()
                                 })
                             })
-                            .active(|style| style.bg(theme::selection()))
-                            .focus_visible(|style| style.border_color(theme::focus()))
+                            .active(|s| s.bg(theme::selection()))
+                            .focus_visible(|s| s.border_color(theme::focus()))
                     })
-                    .tooltip(text_tooltip(if self.not_repository {
-                        "No Git repository".to_owned()
-                    } else {
-                        format!("Switch branch · B\n{branch}")
+                    .tooltip(lazy_tooltip(move || {
+                        if not_repo {
+                            "No Git repository".into()
+                        } else {
+                            format!("Switch branch · B\n{tip_branch}").into()
+                        }
                     }))
-                    .when(enabled, |control| {
-                        control.on_click(cx.listener(|view, _, window, cx| {
-                            if view.git_busy() || view.loading || view.not_repository {
-                                return;
-                            }
-                            view.toggle_branch_picker();
-                            window.focus(&view.focus);
+                    .on_act(on, cx, |v, w, cx| {
+                        if !v.git_busy() && !v.s.loading && !v.s.not_repository {
+                            v.toggle_branch_picker();
+                            w.focus(&v.focus);
                             cx.notify();
-                        }))
+                        }
                     })
                     .child(panel_icon("icons/branch.svg"))
                     .child(
@@ -1108,495 +804,305 @@ impl GitPanel {
                             .line_height(px(20.0))
                             .child(branch),
                     )
-                    .child(
-                        svg()
-                            .path(if open {
-                                "icons/chevron-up.svg"
-                            } else {
-                                "icons/chevron-down.svg"
-                            })
-                            .size(px(12.0))
-                            .flex_shrink_0()
-                            .text_color(theme::ash()),
-                    ),
+                    .child(icon_svg(
+                        if open {
+                            "icons/chevron-up.svg"
+                        } else {
+                            "icons/chevron-down.svg"
+                        },
+                        12.0,
+                        theme::ash(),
+                    )),
             )
-            .when(open, |select| {
-                select.child(
-                    div()
-                        .absolute()
-                        .top(px(28.0 + chrome::MENU_GAP))
-                        .left_0()
-                        .child(
-                            deferred(anchored().snap_to_window().child(self.branch_menu(cx)))
-                                .with_priority(1),
-                        ),
-                )
-            })
+            .children(open.then(|| {
+                div()
+                    .absolute()
+                    .top(px(28.0 + chrome::MENU_GAP))
+                    .left_0()
+                    .child(
+                        deferred(anchored().snap_to_window().child(self.branch_menu(cx)))
+                            .with_priority(1),
+                    )
+            }))
             .into_any_element()
     }
 
-    /// Commits ahead of and behind the upstream, shown only when out of sync.
-    fn sync_status(&self) -> Option<gpui::AnyElement> {
-        let repository = self.repository.as_ref()?;
-        let upstream = repository.upstream.as_ref()?;
-        let ahead = repository.ahead.unwrap_or(0);
-        let behind = repository.behind.unwrap_or(0);
-        let tooltip = match (ahead, behind) {
-            (0, 0) => return None,
-            (ahead, 0) => format!(
-                "{ahead} commit{} to push to {}",
-                plural(ahead),
-                upstream.label
-            ),
-            (0, behind) => format!(
-                "{behind} commit{} to pull from {}",
-                plural(behind),
-                upstream.label
-            ),
-            (ahead, behind) => format!("{ahead} to push · {behind} to pull · {}", upstream.label),
-        };
+    fn sync_status(&self) -> Option<AnyElement> {
+        let repo = self.s.repository.as_ref()?;
+        let upstream = repo.upstream.as_ref()?;
+        let (ahead, behind) = (repo.ahead.unwrap_or(0), repo.behind.unwrap_or(0));
+        if ahead == 0 && behind == 0 {
+            return None;
+        }
+        let label = upstream.label.clone();
         Some(
             div()
                 .id("git-sync")
+                .row(6.0)
+                .detail_style()
+                .font_family(theme::mono())
                 .flex_shrink_0()
                 .px(px(4.0))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .font_family(theme::mono())
-                .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                .line_height(px(chrome::DETAIL_LINE_HEIGHT))
-                .tooltip(text_tooltip(tooltip))
-                .when(ahead > 0, |sync| {
-                    sync.child(
-                        div()
-                            .text_color(theme::success())
-                            .child(format!("↑{ahead}")),
-                    )
-                })
-                .when(behind > 0, |sync| {
-                    sync.child(div().text_color(theme::focus()).child(format!("↓{behind}")))
-                })
+                .tooltip(lazy_tooltip(move || match (ahead, behind) {
+                    (a, 0) => format!("{a} commit{} to push to {label}", plural(a)).into(),
+                    (0, b) => format!("{b} commit{} to pull from {label}", plural(b)).into(),
+                    (a, b) => format!("{a} to push · {b} to pull · {label}").into(),
+                }))
+                .children((ahead > 0).then(|| {
+                    div()
+                        .text_color(theme::success())
+                        .child(format!("↑{ahead}"))
+                }))
+                .children(
+                    (behind > 0)
+                        .then(|| div().text_color(theme::focus()).child(format!("↓{behind}"))),
+                )
                 .into_any_element(),
         )
     }
 
     fn branch_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = !self.git_busy() && !self.loading;
+        let on = !self.git_busy() && !self.s.loading;
         let width = self
-            .branch_bounds
-            .map_or(chrome::MENU_WIDTH, |bounds| f32::from(bounds.size.width))
+            .s
+            .branch_picker
+            .bounds
+            .map_or(chrome::MENU_WIDTH, |b| f32::from(b.size.width))
             .max(chrome::MENU_WIDTH);
-        div()
+        controls::popup_shell(width)
             .id("branch-list")
-            .track_scroll(&self.branch_scroll)
+            .track_scroll(&self.s.branch_picker.scroll)
             .occlude()
-            .w(px(width))
             .max_h(px(chrome::MENU_MAX_HEIGHT))
             .overflow_y_scroll()
-            .p(px(chrome::MENU_INSET))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
             .font_family(chrome::CHROME_FONT)
             .text_color(theme::bone())
-            .bg(theme::panel_lift())
-            .border_1()
             .border_color(theme::edge_hard())
-            .rounded(px(chrome::CONTROL_RADIUS))
-            .on_mouse_down_out(cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
-                // The trigger toggles on its own; closing here would reopen it.
-                if view
-                    .branch_bounds
-                    .is_some_and(|bounds| bounds.contains(&event.position))
+            .on_mouse_down_out(cx.listener(|v, e: &MouseDownEvent, _, cx| {
+                if v.s
+                    .branch_picker
+                    .bounds
+                    .is_none_or(|b| !b.contains(&e.position))
                 {
-                    return;
+                    v.s.branch_picker.close();
+                    cx.notify();
                 }
-                view.branch_picker = false;
-                view.branch_creating = false;
-                view.branch_error = None;
-                cx.notify();
             }))
             .child(
-                div()
+                detail_text("Switch branch")
                     .px(px(8.0))
                     .pt(px(4.0))
-                    .pb(px(2.0))
-                    .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                    .line_height(px(chrome::DETAIL_LINE_HEIGHT))
-                    .text_color(theme::ash())
-                    .child("Switch branch"),
+                    .pb(px(2.0)),
             )
-            .children(self.branches.iter().enumerate().map(|(index, name)| {
+            .children(self.s.branches.iter().enumerate().map(|(i, name)| {
                 let chosen = name.clone();
                 let current = self.branch() == Some(name.as_str());
-                let highlighted = index == self.branch_selected;
-                div()
-                    .id(("branch-option", index))
-                    .h(px(chrome::OPTION_ROW_HEIGHT))
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(if highlighted {
-                        theme::edge_hard()
-                    } else {
-                        rgba(0)
-                    })
+                branch_option_row(("branch-option", i), i == self.s.branch_picker.selected, on)
                     .font_family(theme::mono())
-                    .text_size(px(12.0))
-                    .line_height(px(20.0))
                     .text_color(if current {
                         theme::bone()
                     } else {
                         theme::bone_dim()
                     })
-                    .bg(if highlighted {
-                        theme::selection()
-                    } else {
-                        rgba(0)
+                    .on_act(on, cx, move |v, w, cx| {
+                        w.focus(&v.focus);
+                        v.choose_branch(chosen.clone(), w, cx);
                     })
-                    .when(enabled, |row| {
-                        row.cursor_pointer()
-                            .when(!highlighted, |row| {
-                                row.hover(|style| style.bg(theme::panel_hover()))
-                            })
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                window.focus(&view.focus);
-                                view.choose_branch(chosen.clone(), cx)
-                            }))
-                    })
-                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                    .when(current, |row| row.child(check_mark()))
+                    .child(div().flex_min().truncate().child(name.clone()))
+                    .children(current.then(check_mark))
             }))
-            .when(self.branches.is_empty(), |list| {
-                list.child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .text_size(px(12.0))
-                        .text_color(theme::ash())
-                        .child("No local branches yet."),
-                )
-            })
-            .when(!self.not_repository, |list| {
-                let highlighted =
-                    !self.branch_creating && self.branch_selected == self.branches.len();
-                list.child(
-                    div()
-                        .mt(px(4.0))
-                        .pt(px(4.0))
-                        .border_t_1()
-                        .border_color(theme::edge())
-                        .when(!self.branch_creating, |section| {
-                            section.child(
-                                div()
-                                    .id("branch-new")
-                                    .h(px(chrome::OPTION_ROW_HEIGHT))
-                                    .w_full()
-                                    .px(px(8.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(if highlighted {
-                                        theme::edge_hard()
-                                    } else {
-                                        rgba(0)
-                                    })
-                                    .bg(if highlighted {
-                                        theme::selection()
-                                    } else {
-                                        rgba(0)
-                                    })
-                                    .text_size(px(12.0))
-                                    .text_color(theme::bone())
-                                    .when(enabled, |row| {
-                                        row.cursor_pointer()
-                                            .when(!highlighted, |row| {
-                                                row.hover(|style| style.bg(theme::panel_hover()))
-                                            })
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.begin_create_branch(window, cx)
-                                            }))
-                                    })
-                                    .child(panel_icon("icons/plus.svg"))
-                                    .child("New branch…"),
-                            )
-                        })
-                        .when(self.branch_creating, |section| {
-                            section.child(
-                                div()
-                                    .p(px(4.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .on_key_down(cx.listener(
-                                        |view, event: &KeyDownEvent, window, cx| {
-                                            if event.keystroke.key == "escape" {
-                                                view.cancel_create_branch(window, cx);
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div().flex_1().min_w_0().child(
-                                                    Input::new(&self.branch_input)
-                                                        .h(px(28.0))
-                                                        .font_family(theme::mono())
-                                                        .text_size(px(12.0))
-                                                        .disabled(self.switching),
-                                                ),
-                                            )
-                                            .child({
-                                                let create_enabled = !self.switching;
-                                                git_control(
-                                                    "branch-create-submit",
-                                                    if self.switching { "…" } else { "Create" },
-                                                    None,
-                                                    create_enabled,
-                                                )
-                                                .h(px(28.0))
-                                                .px(px(8.0))
-                                                .when(create_enabled, |button| {
-                                                    button.on_click(cx.listener(
-                                                        |view, _, window, cx| {
-                                                            view.submit_create_branch(window, cx)
-                                                        },
-                                                    ))
-                                                })
-                                            }),
-                                    )
-                                    .when_some(self.branch_error.clone(), |form, error| {
-                                        form.child(
-                                            div()
-                                                .px(px(4.0))
-                                                .text_size(px(11.0))
-                                                .line_height(px(15.0))
-                                                .text_color(theme::error())
-                                                .child(error),
-                                        )
-                                    }),
-                            )
-                        }),
-                )
-            })
+            .children(self.s.branches.is_empty().then(|| {
+                div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(theme::ash())
+                    .child("No local branches yet.")
+            }))
+            .children((!self.s.not_repository).then(|| self.branch_create_section(on, cx)))
     }
 
-    fn operation_feedback(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn branch_create_section(&self, on: bool, cx: &mut Context<Self>) -> Div {
+        let footer = div()
+            .mt(px(4.0))
+            .pt(px(4.0))
+            .border_t_1()
+            .border_color(theme::edge());
+        if !self.s.branch_picker.creating {
+            let hi = self.s.branch_picker.selected == self.s.branches.len();
+            return footer.child(
+                branch_option_row("branch-new", hi, on)
+                    .on_act(on, cx, Self::begin_create_branch)
+                    .child(panel_icon("icons/plus.svg"))
+                    .child("New branch…"),
+            );
+        }
+        let busy = self.git_busy();
+        footer.child(
+            div()
+                .col(6.0)
+                .p(px(4.0))
+                .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                    if e.keystroke.key == "escape" {
+                        v.cancel_create_branch(w, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    div()
+                        .row(6.0)
+                        .child(
+                            div().flex_min().child(
+                                Input::new(&self.branch_input)
+                                    .h(px(28.0))
+                                    .font_family(theme::mono())
+                                    .text_size(px(12.0))
+                                    .disabled(busy),
+                            ),
+                        )
+                        .child(
+                            controls::button(
+                                "branch-create-submit",
+                                if busy { "…" } else { "Create" },
+                                ButtonVariant::Secondary,
+                                28.0,
+                                8.0,
+                                !busy,
+                            )
+                            .on_act(
+                                !busy,
+                                cx,
+                                Self::submit_create_branch,
+                            ),
+                        ),
+                )
+                .children(
+                    self.s
+                        .branch_picker
+                        .error
+                        .clone()
+                        .map(|err| detail_text(err).px(px(4.0)).text_color(theme::error())),
+                ),
+        )
+    }
+
+    fn operation_feedback(&self, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.git_busy();
         div()
+            .col(0.0)
             .flex_shrink_0()
             .min_w_0()
-            .flex()
-            .flex_col()
-            .when_some(self.pending_discard.as_ref(), |panel, plan| {
-                let (title, subject, detail, confirm) = match plan.files.as_slice() {
-                    [file] => (
-                        "Discard file changes?",
-                        file.path
-                            .strip_prefix(&self.root)
-                            .unwrap_or(&file.path)
-                            .to_string_lossy()
-                            .into_owned(),
-                        if file.untracked {
-                            "Move this new file to the Recycle Bin.".to_owned()
-                        } else {
-                            "Unstaged edits will be removed. Staged content is kept.".to_owned()
-                        },
-                        if file.untracked {
-                            "Move to Recycle Bin"
-                        } else {
-                            "Discard changes"
-                        },
-                    ),
-                    files => (
-                        "Discard all changes?",
-                        format!("{} files", files.len()),
-                        match plan.untracked_count() {
-                            0 => "Unstaged edits will be removed. Staged content is kept."
-                                .to_owned(),
-                            count => format!(
-                                "Unstaged edits will be removed and {count} new file{} moved to the Recycle Bin. Staged content is kept.",
-                                plural(count)
-                            ),
-                        },
-                        "Discard all",
-                    ),
-                };
-                panel.child(
-                    div()
-                        .p(px(12.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .border_t_1()
-                        .border_color(theme::edge())
-                        .bg(theme::chrome())
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.0))
-                                .child(subject),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme::ash())
-                                .child(detail),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .child(
-                                    git_control("cancel-git-discard", "Cancel", None, true)
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.pending_discard = None;
-                                            window.focus(&view.focus);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    git_control(
-                                        "confirm-git-discard",
-                                        confirm,
-                                        Some("icons/undo.svg"),
-                                        true,
-                                    )
-                                    .text_color(theme::error())
-                                    .border_color(theme::error())
-                                    .on_click(cx.listener(
-                                        |view, _, window, cx| view.confirm_discard(window, cx),
-                                    )),
-                                ),
-                        ),
-                )
-            })
-            .when_some(self.operation_error.clone(), |panel, error| {
-                panel.child(
-                    div()
-                        .p(px(12.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme::error())
-                                .child(error),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .child({
-                                    let refresh_enabled = !self.git_busy();
-                                    git_control(
-                                        "git-error-refresh",
-                                        "Refresh",
-                                        Some("icons/refresh.svg"),
-                                        refresh_enabled,
-                                    )
-                                    .when(refresh_enabled, |button| {
-                                        button.on_click(cx.listener(|view, _, _, cx| {
-                                            view.refresh(cx)
-                                        }))
-                                    })
-                                })
-                                .child({
-                                    let fetch_enabled =
-                                        !self.git_busy() && self.repository.is_some();
-                                    git_control(
-                                        "git-error-fetch",
-                                        "Fetch",
-                                        Some("icons/refresh.svg"),
-                                        fetch_enabled,
-                                    )
-                                    .when(fetch_enabled, |button| {
-                                        button.on_click(cx.listener(|view, _, window, cx| {
-                                            view.fetch_current(window, cx)
-                                        }))
-                                    })
-                                })
-                                .child({
-                                    let dismiss_enabled = !self.git_busy();
-                                    git_control(
-                                        "dismiss-git-error",
-                                        "Dismiss",
-                                        None,
-                                        dismiss_enabled,
-                                    )
-                                    .when(dismiss_enabled, |button| {
-                                        button.on_click(cx.listener(|view, _, _, cx| {
-                                            view.operation_error = None;
-                                            cx.notify();
-                                        }))
-                                    })
-                                }),
-                        ),
-                )
-            })
-            .when_some(
-                self.notice
-                    .as_ref()
-                    .filter(|_| self.operation_error.is_none()),
-                |panel, notice| {
-                    panel.child(
+            .children(self.s.pending_discard.as_ref().map(|plan| {
+                let (title, subject, detail, confirm) = discard_copy(plan, &self.root);
+                div()
+                    .col(8.0)
+                    .p(px(12.0))
+                    .border_t_1()
+                    .border_color(theme::edge())
+                    .bg(theme::chrome())
+                    .child(
                         div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .child(subject),
+                    )
+                    .child(detail_text(detail))
+                    .child(
+                        wrap_row(6.0)
+                            .child(
+                                controls::action_button("cancel-git-discard", "Cancel", true)
+                                    .on_act(true, cx, |v, w, cx| {
+                                        v.s.pending_discard = None;
+                                        w.focus(&v.focus);
+                                        cx.notify();
+                                    }),
+                            )
+                            .child(
+                                icon_btn(
+                                    "confirm-git-discard",
+                                    "icons/undo.svg",
+                                    confirm,
+                                    ButtonVariant::Danger,
+                                    32.0,
+                                    true,
+                                )
+                                .on_act(true, cx, |v, w, cx| {
+                                    if let Some(plan) = v.s.pending_discard.take() {
+                                        v.perform_git(WriteAction::Discard(plan), w, cx);
+                                    }
+                                }),
+                            ),
+                    )
+            }))
+            .children(self.s.operation_error.clone().map(|err| {
+                let fetch_ok = !busy && self.s.repository.is_some();
+                error_card(
+                    err,
+                    [
+                        sec_btn("git-error-refresh", "icons/refresh.svg", "Refresh", !busy)
+                            .on_act(!busy, cx, |v, _, cx| v.refresh(cx))
+                            .into_any_element(),
+                        sec_btn("git-error-fetch", "icons/refresh.svg", "Fetch", fetch_ok)
+                            .on_act(fetch_ok, cx, Self::fetch_current)
+                            .into_any_element(),
+                        controls::action_button("dismiss-git-error", "Dismiss", !busy)
+                            .on_act(!busy, cx, |v, _, cx| {
+                                v.s.operation_error = None;
+                                cx.notify();
+                            })
+                            .into_any_element(),
+                    ],
+                )
+            }))
+            .children(
+                self.s
+                    .notice
+                    .as_ref()
+                    .filter(|_| self.s.operation_error.is_none())
+                    .map(|n| {
+                        detail_text(n.clone())
                             .px(px(12.0))
                             .py(px(6.0))
-                            .text_size(px(11.0))
                             .text_color(theme::success())
-                            .child(notice.clone()),
-                    )
-                },
+                    }),
             )
             .into_any_element()
     }
 
-    /// Commit card: a borderless message field over a footer that carries what the
-    /// commit will include and the commit and push actions, so they read as one unit.
-    /// The footer's left slot also reports background operations, keeping the header still.
-    fn composer(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let staged = self.staged_count();
+    fn composer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let staged = self.s.status_cache.staged_count;
         let changes = self.change_count().unwrap_or(0);
-        let can_commit = self.can_commit(cx);
-        let committing = self.operation == Some("Committing…");
-        let pushing = self.operation == Some("Pushing…");
-        let pulling = self.operation == Some("Pulling…");
-        let show_push = pushing || self.can_push();
-        let show_pull = pulling || self.can_pull();
-        let focused =
-            gpui::Focusable::focus_handle(self.commit_input.read(cx), cx).is_focused(window);
-        // Commit, push, and pull name their own progress on their buttons.
-        let operation = self
+        let can_commit = self.can_commit();
+        let committing = self.s.operation == Some("Committing…");
+        let show_pull = self.sync_active(SyncOp::Pull) || self.can_sync(SyncOp::Pull);
+        let show_push = self.sync_active(SyncOp::Push) || self.can_sync(SyncOp::Push);
+        let focused = self
+            .commit_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let op = self
+            .s
             .operation
-            .filter(|operation| !matches!(*operation, "Committing…" | "Pushing…" | "Pulling…"));
-        let summary = match (operation, staged, changes) {
-            (Some(operation), _, _) => operation.to_owned(),
+            .filter(|o| !matches!(*o, "Committing…" | "Pushing…" | "Pulling…"));
+        let summary = match (op, staged, changes) {
+            (Some(op), _, _) => op.to_owned(),
             (None, 0, 0) => "Nothing to commit".to_owned(),
             (None, 0, 1) => "Commits 1 change".to_owned(),
-            (None, 0, changes) => format!("Commits all {changes} changes"),
-            (None, staged, _) => format!("{staged} staged"),
+            (None, 0, n) => format!("Commits all {n} changes"),
+            (None, n, _) => format!("{n} staged"),
+        };
+        let tip = match (can_commit, staged) {
+            (true, 0) => "Stage all changes and commit · Ctrl+Enter",
+            (true, _) => "Commit staged changes · Ctrl+Enter",
+            (false, _) => "Write a message to commit. Resolve any conflicts first.",
         };
         div()
             .p(px(12.0))
@@ -1605,18 +1111,18 @@ impl GitPanel {
             .border_color(theme::edge())
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(if focused {
-                        theme::focus()
-                    } else {
-                        theme::edge()
-                    })
-                    .bg(theme::canvas())
-                    .when(!focused, |card| {
-                        card.hover(|style| style.border_color(theme::edge_hard()))
+                    .col(0.0)
+                    .box_border(
+                        6.0,
+                        if focused {
+                            theme::focus()
+                        } else {
+                            theme::edge()
+                        },
+                        theme::canvas(),
+                    )
+                    .when(!focused, |c| {
+                        c.hover(|s| s.border_color(theme::edge_hard()))
                     })
                     .child(
                         Input::new(&self.commit_input)
@@ -1632,523 +1138,525 @@ impl GitPanel {
                     )
                     .child(
                         div()
+                            .row(4.0)
                             .h(px(40.0))
-                            .pl(px(10.0))
-                            .pr(px(6.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
+                            .px_lr(10.0, 6.0)
+                            .child(detail_text(summary).flex_min().truncate())
+                            .children(show_pull.then(|| {
+                                self.sync_button(
+                                    SyncOp::Pull,
+                                    "git-pull",
+                                    ButtonVariant::Quiet,
+                                    28.0,
+                                    cx,
+                                )
+                            }))
+                            .children(show_push.then(|| {
+                                self.sync_button(
+                                    SyncOp::Push,
+                                    "git-push",
+                                    ButtonVariant::Quiet,
+                                    28.0,
+                                    cx,
+                                )
+                            }))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                                    .line_height(px(chrome::DETAIL_LINE_HEIGHT))
-                                    .text_color(theme::ash())
-                                    .child(summary),
-                            )
-                            .when(show_pull, |footer| footer.child(self.composer_pull(cx)))
-                            .when(show_push, |footer| footer.child(self.composer_push(cx)))
-                            .child(self.composer_commit(can_commit, committing, cx)),
+                                icon_btn(
+                                    "git-commit",
+                                    "icons/check.svg",
+                                    if committing {
+                                        "Committing…"
+                                    } else {
+                                        "Commit"
+                                    },
+                                    ButtonVariant::Primary,
+                                    28.0,
+                                    can_commit,
+                                )
+                                .tooltip(text_tooltip(tip))
+                                .on_act(
+                                    can_commit,
+                                    cx,
+                                    Self::commit_staged,
+                                ),
+                            ),
                     ),
             )
             .into_any_element()
     }
 
-    /// Quiet footer action shared by Pull and Push; hidden when idle.
-    fn composer_sync_action(
-        &self,
-        id: &'static str,
-        icon: &'static str,
-        label: String,
-        tooltip: String,
-        active: bool,
-        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-    ) -> gpui::AnyElement {
-        div()
-            .id(id)
-            .h(px(28.0))
-            .px(px(8.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(rgba(0))
-            .text_size(px(12.0))
-            .text_color(if active {
-                theme::ash()
-            } else {
-                theme::bone_dim()
-            })
-            .when(active, |button| button.opacity(0.6))
-            .tooltip(text_tooltip(tooltip))
-            .when(!active, |button| {
-                button
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme::panel_hover()))
-                    .focus_visible(|style| style.border_color(theme::focus()))
-                    .on_click(on_click)
-            })
-            .child(
-                svg()
-                    .path(icon)
-                    .size(px(14.0))
-                    .flex_shrink_0()
-                    .text_color(theme::ash()),
-            )
-            .child(label)
-            .into_any_element()
-    }
-
-    fn composer_pull(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        self.composer_sync_action(
-            "git-pull",
-            "icons/arrow-down.svg",
-            self.pull_label(),
-            self.pull_tooltip(),
-            self.operation == Some("Pulling…"),
-            cx.listener(|view, _, window, cx| view.pull_current(window, cx)),
+    fn init_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let init = self.s.operation == Some("Initializing…");
+        let ok = !self.git_busy() && !self.s.loading;
+        let label = if init {
+            "Initializing…"
+        } else {
+            "Initialize repository"
+        };
+        let btn = icon_btn(
+            "git-init",
+            "icons/plus.svg",
+            label,
+            ButtonVariant::Primary,
+            32.0,
+            ok,
         )
-    }
-
-    fn composer_push(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        self.composer_sync_action(
-            "git-push",
-            "icons/arrow-up.svg",
-            self.push_label(),
-            self.push_tooltip(),
-            self.operation == Some("Pushing…"),
-            cx.listener(|view, _, window, cx| view.push_current(None, window, cx)),
-        )
-    }
-
-    fn composer_commit(
-        &self,
-        can_commit: bool,
-        committing: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        git_primary(
-            "git-commit",
-            if committing {
-                "Committing…"
-            } else {
-                "Commit"
-            },
-            "icons/check.svg",
-            can_commit,
-        )
-        .tooltip(text_tooltip(match (can_commit, self.staged_count()) {
-            (true, 0) => "Stage all changes and commit · Ctrl+Enter",
-            (true, _) => "Commit staged changes · Ctrl+Enter",
-            (false, _) => "Write a message to commit. Resolve any conflicts first.",
-        }))
-        .when(can_commit, |button| {
-            button.on_click(cx.listener(|view, _, window, cx| view.commit_staged(window, cx)))
-        })
-        .into_any_element()
-    }
-
-    /// Shown instead of a status error when the project has no repository yet.
-    fn init_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let initializing = self.operation == Some("Initializing…");
-        let enabled = !self.git_busy() && !self.loading;
-        div()
-            .flex_1()
-            .min_h_0()
-            .px(px(24.0))
-            .pb(px(40.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(4.0))
-            .text_center()
-            .child(
-                svg()
-                    .path("icons/branch.svg")
-                    .mb(px(4.0))
-                    .size(px(20.0))
-                    .text_color(theme::ash()),
-            )
-            .child(
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("No Git repository"),
-            )
-            .child(
-                div()
-                    .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                    .line_height(px(chrome::DETAIL_LINE_HEIGHT))
-                    .text_color(theme::ash())
-                    .child("Initialize one to track changes in this folder."),
-            )
-            .child(
-                git_primary(
-                    "git-init",
-                    if initializing {
-                        "Initializing…"
-                    } else {
-                        "Initialize repository"
-                    },
-                    "icons/plus.svg",
-                    enabled,
-                )
-                .mt(px(12.0))
-                .h(px(32.0))
-                .tooltip(text_tooltip("Run git init in this project folder"))
-                .when(enabled, |button| {
-                    button.on_click(
-                        cx.listener(|view, _, window, cx| view.initialize_repository(window, cx)),
-                    )
-                }),
-            )
-            .into_any_element()
-    }
-
-    /// Empty change list: confirm the tree is clean and offer the next useful step.
-    fn clean_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let busy = self.git_busy();
-        let repository = self.repository.as_ref();
-        let behind = repository.and_then(|repo| repo.behind).unwrap_or(0);
-        let ahead = repository.and_then(|repo| repo.ahead).unwrap_or(0);
-        let sync = match (ahead, behind) {
-            _ if repository.is_some_and(|repo| repo.remotes.is_empty()) => {
-                "No remote configured.".to_owned()
+        .tooltip(text_tooltip("Run git init in this project folder"))
+        .on_act(ok, cx, |v, w, cx| {
+            if v.s.not_repository && !v.s.loading {
+                v.perform_git(WriteAction::Init, w, cx);
             }
-            _ if repository.is_some_and(|repo| repo.upstream.is_none()) => {
+        })
+        .into_any_element();
+        empty_state(
+            "icons/branch.svg",
+            theme::ash(),
+            "No Git repository",
+            "Initialize one to track changes in this folder.",
+            vec![btn],
+        )
+    }
+
+    fn clean_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.s.loading {
+            return controls::pane_placeholder("Reading Git status…").into_any_element();
+        }
+        let busy = self.git_busy();
+        let repo = self.s.repository.as_ref();
+        let (ahead, behind) = (
+            repo.and_then(|r| r.ahead).unwrap_or(0),
+            repo.and_then(|r| r.behind).unwrap_or(0),
+        );
+        let subtitle = match (ahead, behind) {
+            _ if repo.is_some_and(|r| r.remotes.is_empty()) => "No remote configured.".to_owned(),
+            _ if repo.is_some_and(|r| r.upstream.is_none()) => {
                 "This branch is not published yet.".to_owned()
             }
-            (0, 0) => repository
-                .and_then(|repo| repo.upstream.as_ref())
-                .map_or_else(String::new, |upstream| {
-                    format!("In sync with {}.", upstream.label)
-                }),
-            (ahead, 0) => format!("{ahead} commit{} to push.", plural(ahead)),
-            (0, behind) => format!("{behind} commit{} to pull.", plural(behind)),
-            (ahead, behind) => format!("{ahead} to push · {behind} to pull."),
+            (0, 0) => repo
+                .and_then(|r| r.upstream.as_ref())
+                .map_or_else(String::new, |u| format!("In sync with {}.", u.label)),
+            (a, 0) => format!("{a} commit{} to push.", plural(a)),
+            (0, b) => format!("{b} commit{} to pull.", plural(b)),
+            (a, b) => format!("{a} to push · {b} to pull."),
         };
+        let mut actions = Vec::new();
+        if let Some(repo) = repo {
+            if behind > 0 || self.sync_active(SyncOp::Pull) {
+                actions.push(self.sync_button(
+                    SyncOp::Pull,
+                    "git-clean-pull",
+                    ButtonVariant::Primary,
+                    32.0,
+                    cx,
+                ));
+            }
+            if repo.upstream.is_some() {
+                actions.push(
+                    sec_btn("git-clean-fetch", "icons/refresh.svg", "Fetch", !busy)
+                        .on_act(!busy, cx, Self::fetch_current)
+                        .into_any_element(),
+                );
+            }
+        }
+        empty_state(
+            "icons/check.svg",
+            theme::success(),
+            "No changes",
+            subtitle,
+            actions,
+        )
+    }
+
+    fn render_publish_picker(&self, busy: bool, cx: &mut Context<Self>) -> Div {
+        let branch = self.branch().unwrap_or("branch").to_owned();
         div()
-            .flex_1()
-            .min_h_0()
-            .px(px(24.0))
-            .pb(px(40.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(4.0))
-            .text_center()
-            .when(self.loading, |state| {
-                state
-                    .text_size(px(12.0))
-                    .text_color(theme::ash())
-                    .child("Reading Git status…")
-            })
-            .when(!self.loading, |state| {
-                state
-                    .child(
-                        svg()
-                            .path("icons/check.svg")
-                            .mb(px(4.0))
-                            .size(px(20.0))
-                            .text_color(theme::success()),
-                    )
-                    .child(div().font_weight(FontWeight::MEDIUM).child("No changes"))
-                    .when(!sync.is_empty(), |state| {
-                        state.child(
-                            div()
-                                .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                                .line_height(px(chrome::DETAIL_LINE_HEIGHT))
-                                .text_color(theme::ash())
-                                .child(sync),
+            .col(6.0)
+            .p(px(12.0))
+            .flex_shrink_0()
+            .child(div().text_size(px(12.0)).child("Publish branch"))
+            .children(
+                self.s
+                    .repository
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|r| r.remotes.iter())
+                    .enumerate()
+                    .map(|(i, remote)| {
+                        let (r, tip_r, b) = (remote.clone(), remote.clone(), branch.clone());
+                        icon_btn(
+                            ("publish-remote", i),
+                            "icons/arrow-up.svg",
+                            r.clone(),
+                            ButtonVariant::Quiet,
+                            32.0,
+                            !busy,
                         )
-                    })
-                    .when(repository.is_some(), |state| {
-                        state.child(
-                            div()
-                                .mt(px(12.0))
-                                .flex()
-                                .flex_wrap()
-                                .justify_center()
-                                .gap(px(6.0))
-                                .when(
-                                    behind > 0 || self.operation == Some("Pulling…"),
-                                    |actions| {
-                                        actions.child(
-                                            git_primary(
-                                                "git-clean-pull",
-                                                self.pull_label(),
-                                                "icons/arrow-down.svg",
-                                                self.can_pull(),
-                                            )
-                                            .h(px(32.0))
-                                            .tooltip(text_tooltip(self.pull_tooltip()))
-                                            .when(
-                                                self.can_pull(),
-                                                |button| {
-                                                    button.on_click(cx.listener(
-                                                        |view, _, window, cx| {
-                                                            view.pull_current(window, cx)
-                                                        },
-                                                    ))
-                                                },
-                                            ),
-                                        )
-                                    },
-                                )
-                                .when(
-                                    repository.is_some_and(|repo| repo.upstream.is_some()),
-                                    |actions| {
-                                        actions.child(
-                                            git_control(
-                                                "git-clean-fetch",
-                                                "Fetch",
-                                                Some("icons/refresh.svg"),
-                                                !busy,
-                                            )
-                                            .when(
-                                                !busy,
-                                                |button| {
-                                                    button.on_click(cx.listener(
-                                                        |view, _, window, cx| {
-                                                            view.fetch_current(window, cx);
-                                                        },
-                                                    ))
-                                                },
-                                            ),
-                                        )
-                                    },
-                                ),
-                        )
-                    })
-            })
-            .into_any_element()
+                        .w_full()
+                        .justify_end()
+                        .tooltip(lazy_tooltip(move || {
+                            format!("Publish to {tip_r}/{b}").into()
+                        }))
+                        .on_act(!busy, cx, move |v, w, cx| {
+                            v.push_current(Some(r.clone()), w, cx)
+                        })
+                    }),
+            )
+            .child(
+                controls::action_button("cancel-publish", "Cancel", !busy).on_act(
+                    !busy,
+                    cx,
+                    |v, _, cx| {
+                        v.s.publish_picker = false;
+                        cx.notify();
+                    },
+                ),
+            )
     }
 
     pub(super) fn render_git_panel(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    ) -> AnyElement {
         let count = self.change_count().unwrap_or(0);
         let busy = self.git_busy();
-        div()
-            .id("git-panel")
-            .track_focus(&self.focus)
-            .tab_index(0)
-            .tab_group()
-            .size_full()
-            .min_h_0()
-            .min_w_0()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .font_family(chrome::CHROME_FONT)
-            .font_weight(FontWeight::NORMAL)
-            .text_size(px(13.0))
-            .line_height(px(20.0))
-            .text_color(theme::bone())
+        let history = self.history.visible;
+        let history_ok = self.s.repository.is_some();
+        let show_pull = self.can_sync(SyncOp::Pull) || self.sync_active(SyncOp::Pull);
+        let body = if history {
+            self.render_history_list(cx)
+        } else if self.s.not_repository {
+            self.init_state(cx)
+        } else if count == 0 && self.s.error.is_none() {
+            self.clean_state(cx)
+        } else {
+            div()
+                .pane()
+                .child(
+                    gpui::list(
+                        self.scroll.clone(),
+                        cx.processor(|v, i, w, cx| {
+                            v.render_change_row(i, v.focus.is_focused(w), cx)
+                        }),
+                    )
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0(),
+                )
+                .children(
+                    self.s
+                        .status
+                        .as_deref()
+                        .is_some_and(|st| st.truncated)
+                        .then(|| message("Large change list: some entries are hidden.")),
+                )
+                .into_any_element()
+        };
+        panel_shell("git-panel", &self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .child(
                 div()
+                    .row(4.0)
                     .h(px(44.0))
                     .px(px(8.0))
                     .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .when(self.history.visible, |header| {
-                        header.child(
-                            git_icon_button(
-                                "git-back-to-changes",
-                                Some("icons/chevron-left.svg"),
-                                true,
-                            )
-                            .tooltip(text_tooltip("Back to changes"))
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.toggle_history(window, cx)),
-                            ),
+                    .children(history.then(|| {
+                        hdr_btn(
+                            "git-back-to-changes",
+                            "icons/chevron-left.svg",
+                            16.0,
+                            "Back to changes",
+                            true,
                         )
-                    })
+                        .on_row_act(true, cx, Self::toggle_history)
+                    }))
                     .child(self.branch_select(cx))
-                    // History's Push and Pull buttons carry the counts there.
-                    .when(!self.history.visible, |header| {
-                        header.children(self.sync_status())
-                    })
+                    .children((!history).then(|| self.sync_status()).flatten())
                     .child(div().flex_1())
-                    .when(
-                        self.history.visible
-                            && (self.can_pull() || self.operation == Some("Pulling…")),
-                        |header| header.child(self.pull_button(cx)),
-                    )
-                    .when(self.history.visible, |header| {
-                        header.child(self.push_button(cx))
-                    })
-                    .when(
-                        !self.history.visible && self.has_expanded_folder(),
-                        |header| {
-                            header.child(
-                                git_icon_button(
-                                    "collapse-git",
-                                    Some("icons/collapse-all.svg"),
-                                    true,
-                                )
-                                .tooltip(text_tooltip("Collapse all folders"))
-                                .on_click(cx.listener(|view, _, _, cx| view.collapse_all(cx))),
-                            )
-                        },
-                    )
-                    .when(!self.history.visible, |header| {
-                        let history_enabled = self.repository.is_some();
-                        header.child(
-                            git_icon_button(
-                                "git-history",
-                                Some("icons/history.svg"),
-                                history_enabled,
-                            )
-                            .tooltip(text_tooltip("History"))
-                            .when(history_enabled, |button| {
-                                button.on_click(cx.listener(|view, _, window, cx| {
-                                    view.toggle_history(window, cx)
-                                }))
-                            }),
+                    .children((history && show_pull).then(|| {
+                        self.sync_button(
+                            SyncOp::Pull,
+                            "git-pull",
+                            ButtonVariant::Secondary,
+                            28.0,
+                            cx,
                         )
-                    })
+                    }))
+                    .children(history.then(|| {
+                        self.sync_button(
+                            SyncOp::Push,
+                            "git-push",
+                            ButtonVariant::Secondary,
+                            28.0,
+                            cx,
+                        )
+                    }))
+                    .children((!history && self.has_expanded_folder()).then(|| {
+                        hdr_btn(
+                            "collapse-git",
+                            "icons/collapse-all.svg",
+                            16.0,
+                            "Collapse all folders",
+                            true,
+                        )
+                        .on_row_act(true, cx, |v, _, cx| v.collapse_all(cx))
+                    }))
+                    .children((!history).then(|| {
+                        hdr_btn(
+                            "git-history",
+                            "icons/history.svg",
+                            16.0,
+                            "History",
+                            history_ok,
+                        )
+                        .on_row_act(history_ok, cx, Self::toggle_history)
+                    }))
                     .child(
-                        git_icon_button("refresh-git", Some("icons/refresh.svg"), !busy)
-                            .tooltip(text_tooltip("Refresh · F5"))
-                            .when(!busy, |button| {
-                                button.on_click(cx.listener(|view, _, _, cx| {
-                                    if view.history.visible {
-                                        view.history.reload_after_refresh = true;
-                                    }
-                                    view.refresh(cx);
-                                }))
-                            }),
+                        hdr_btn(
+                            "refresh-git",
+                            "icons/refresh.svg",
+                            16.0,
+                            "Refresh · F5",
+                            !busy,
+                        )
+                        .on_row_act(!busy, cx, |v, _, cx| {
+                            if v.history.visible {
+                                v.history.reload_after_refresh = true;
+                            }
+                            v.refresh(cx);
+                        }),
                     ),
             )
-            .when(self.publish_picker, |panel| {
-                panel.child(
-                    div()
-                        .p(px(12.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(div().text_size(px(12.0)).child("Publish branch"))
-                        .children(
-                            self.repository
-                                .as_ref()
-                                .into_iter()
-                                .flat_map(|repo| repo.remotes.iter())
-                                .enumerate()
-                                .map(|(index, remote)| {
-                                    let remote = remote.clone();
-                                    let branch_name = self.branch().unwrap_or("branch").to_owned();
-                                    git_quiet(git_control(
-                                        ("publish-remote", index),
-                                        "",
-                                        Some("icons/arrow-up.svg"),
-                                        !busy,
-                                    ))
-                                    .w_full()
-                                    .justify_start()
-                                    .child(remote.clone())
-                                    .tooltip(text_tooltip(format!(
-                                        "Publish to {remote}/{branch_name}"
-                                    )))
-                                    .when(!busy, |button| {
-                                        button.on_click(cx.listener(move |view, _, window, cx| {
-                                            view.push_current(Some(remote.clone()), window, cx)
-                                        }))
-                                    })
-                                }),
+            .children(
+                self.s
+                    .publish_picker
+                    .then(|| self.render_publish_picker(busy, cx)),
+            )
+            .child(body)
+            .children(
+                self.s
+                    .error
+                    .clone()
+                    .filter(|_| !self.s.not_repository)
+                    .map(|err| {
+                        error_card(
+                            err,
+                            [
+                                sec_btn("retry-git-status", "icons/refresh.svg", "Retry", !busy)
+                                    .on_act(!busy, cx, |v, _, cx| v.refresh(cx))
+                                    .into_any_element(),
+                            ],
                         )
-                        .child(git_control("cancel-publish", "Cancel", None, !busy).when(
-                            !busy,
-                            |button| {
-                                button.on_click(cx.listener(|view, _, _, cx| {
-                                    view.publish_picker = false;
-                                    cx.notify();
-                                }))
-                            },
-                        )),
-                )
-            })
-            .child(if self.history.visible {
-                self.render_history_list(cx)
-            } else if self.not_repository {
-                self.init_state(cx)
-            } else if count == 0 && self.error.is_none() {
-                self.clean_state(cx)
-            } else {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        gpui::list(
-                            self.scroll.clone(),
-                            cx.processor(|view, index, window, cx| {
-                                view.row(index, view.focus.is_focused(window), cx)
-                                    .into_any_element()
-                            }),
-                        )
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0(),
-                    )
-                    .when(
-                        self.status.as_ref().is_some_and(|status| status.truncated),
-                        |panel| panel.child(message("Large change list: some entries are hidden.")),
-                    )
-                    .into_any_element()
-            })
-            .when_some(
-                self.error.clone().filter(|_| !self.not_repository),
-                |panel, error| {
-                    panel.child(
-                        div()
-                            .p(px(12.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme::error())
-                                    .child(error),
-                            )
-                            .child(
-                                git_control(
-                                    "retry-git-status",
-                                    "Retry",
-                                    Some("icons/refresh.svg"),
-                                    !busy,
-                                )
-                                .when(!busy, |button| {
-                                    button.on_click(cx.listener(|view, _, _, cx| view.refresh(cx)))
-                                }),
-                            ),
-                    )
-                },
+                    }),
             )
             .child(self.operation_feedback(cx))
-            .when(!self.history.visible && !self.not_repository, |panel| {
-                panel.child(self.composer(window, cx))
-            })
+            .children((!history && !self.s.not_repository).then(|| self.composer(window, cx)))
             .into_any_element()
     }
 }
 
-fn plural(count: usize) -> &'static str {
-    if count == 1 { "" } else { "s" }
+fn discard_copy(
+    plan: &workflow::DiscardPlan,
+    root: &Path,
+) -> (&'static str, String, String, &'static str) {
+    const KEPT: &str = "Unstaged edits will be removed. Staged content is kept.";
+    match plan.files.as_slice() {
+        [file] => (
+            "Discard file changes?",
+            file.path
+                .strip_prefix(root)
+                .unwrap_or(&file.path)
+                .to_string_lossy()
+                .into_owned(),
+            if file.untracked {
+                "Move this new file to the Recycle Bin."
+            } else {
+                KEPT
+            }
+            .to_owned(),
+            if file.untracked {
+                "Move to Recycle Bin"
+            } else {
+                "Discard changes"
+            },
+        ),
+        files => (
+            "Discard all changes?",
+            format!("{} files", files.len()),
+            match plan.untracked_count() {
+                0 => KEPT.to_owned(),
+                n => format!(
+                    "Unstaged edits will be removed and {n} new file{} moved to the Recycle Bin. Staged content is kept.",
+                    plural(n)
+                ),
+            },
+            "Discard all",
+        ),
+    }
+}
+
+pub(super) fn icon_btn(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    label: impl Into<SharedString>,
+    variant: ButtonVariant,
+    height: f32,
+    enabled: bool,
+) -> Stateful<Div> {
+    let color = match variant {
+        ButtonVariant::Primary if enabled => theme::on_accent(),
+        ButtonVariant::Danger => theme::error(),
+        _ => theme::ash(),
+    };
+    controls::button(id, label, variant, height, 10.0, enabled)
+        .flex_row_reverse()
+        .child(icon_svg(icon, 14.0, color))
+}
+
+pub(super) fn sec_btn(
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    on: bool,
+) -> Stateful<Div> {
+    icon_btn(id, icon, label, ButtonVariant::Secondary, 32.0, on)
+}
+
+fn row_btn(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    tip: &'static str,
+    on: bool,
+) -> Stateful<Div> {
+    icon_button(id, icon, 14.0, ROW_ACTION_SIZE, on)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .tooltip(text_tooltip(tip))
+}
+
+pub(super) fn error_card(error: String, actions: impl IntoIterator<Item = AnyElement>) -> Div {
+    div()
+        .col(8.0)
+        .p(px(12.0))
+        .flex_shrink_0()
+        .child(
+            detail_text(error)
+                .text_color(theme::error())
+                .whitespace_normal(),
+        )
+        .child(wrap_row(6.0).children(actions))
+}
+
+fn empty_state(
+    icon: &'static str,
+    icon_color: Rgba,
+    title: &'static str,
+    subtitle: impl Into<SharedString>,
+    actions: Vec<AnyElement>,
+) -> AnyElement {
+    let subtitle = subtitle.into();
+    div()
+        .col(4.0)
+        .flex_1()
+        .min_h_0()
+        .px(px(24.0))
+        .pb(px(40.0))
+        .items_center()
+        .justify_center()
+        .text_center()
+        .child(icon_svg(icon, 20.0, icon_color).mb(px(4.0)))
+        .child(div().font_weight(FontWeight::MEDIUM).child(title))
+        .children((!subtitle.is_empty()).then(|| detail_text(subtitle)))
+        .children((!actions.is_empty()).then(|| {
+            wrap_row(6.0)
+                .mt(px(12.0))
+                .justify_center()
+                .children(actions)
+        }))
+        .into_any_element()
+}
+
+fn branch_option_row(id: impl Into<ElementId>, highlighted: bool, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .row(8.0)
+        .h(px(chrome::OPTION_ROW_HEIGHT))
+        .w_full()
+        .flex_shrink_0()
+        .px(px(8.0))
+        .box_border(
+            4.0,
+            if highlighted {
+                theme::edge_hard()
+            } else {
+                rgba(0)
+            },
+            if highlighted {
+                theme::selection()
+            } else {
+                rgba(0)
+            },
+        )
+        .text_size(px(12.0))
+        .line_height(px(20.0))
+        .text_color(theme::bone())
+        .when(on, |r| {
+            r.cursor_pointer()
+                .when(!highlighted, |r| r.hover(|s| s.bg(theme::panel_hover())))
+        })
+}
+
+fn stage_icon(kind: DiffKind) -> &'static str {
+    if kind == DiffKind::WorkingTree {
+        "icons/plus.svg"
+    } else {
+        "icons/minus.svg"
+    }
+}
+
+fn disclosure(expanded: bool) -> impl IntoElement {
+    div()
+        .row(0.0)
+        .w(px(DISCLOSURE_WIDTH))
+        .flex_shrink_0()
+        .child(panel_icon(chevron_icon(expanded)))
+}
+
+fn count_label(count: usize) -> impl IntoElement {
+    detail_text(count.to_string())
+        .flex_shrink_0()
+        .font_family(theme::mono())
+}
+
+fn line_counts(stats: Option<project_git::GitLineStats>, conflicted: bool) -> Div {
+    div()
+        .row(6.0)
+        .detail_style()
+        .font_family(theme::mono())
+        .children(conflicted.then(|| div().text_color(theme::error()).child("Conflict")))
+        .when_some(stats.filter(|_| !conflicted), |c, s| {
+            c.children((s.additions > 0).then(|| {
+                div()
+                    .text_color(theme::success())
+                    .child(format!("+{}", s.additions))
+            }))
+            .children((s.deletions > 0).then(|| {
+                div()
+                    .text_color(theme::error())
+                    .child(format!("−{}", s.deletions))
+            }))
+        })
+}
+
+fn row_action_pair(discard: Option<Stateful<Div>>, stage: Stateful<Div>) -> Div {
+    div()
+        .row(ROW_ACTION_GAP)
+        .flex_shrink_0()
+        .child(match discard {
+            Some(btn) => btn.into_any_element(),
+            None => div()
+                .w(px(ROW_ACTION_SIZE))
+                .flex_shrink_0()
+                .into_any_element(),
+        })
+        .child(stage)
 }

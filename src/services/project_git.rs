@@ -1,6 +1,6 @@
 //! Bounded Git inspection and explicit, non-forced local branch switching.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -15,6 +15,15 @@ const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STATUS_ENTRIES: usize = 2_000;
 pub(crate) const FULL_CONTEXT: &str = "--unified=1000000";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const DIFF_FORMAT_ARGS: &[&str] = &[
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--output-indicator-new=+",
+    "--output-indicator-old=-",
+    "--output-indicator-context= ",
+    FULL_CONTEXT,
+];
 
 pub(crate) mod workflow;
 
@@ -45,6 +54,7 @@ impl GitEntry {
             DiffKind::WorkingTree => self.working_stats,
         }
     }
+
     pub(crate) fn marker(&self, kind: DiffKind) -> &'static str {
         if self.conflicted {
             return "!";
@@ -64,6 +74,7 @@ impl GitEntry {
             _ => "M",
         }
     }
+
     pub(crate) fn staged(&self) -> bool {
         !self.untracked && !matches!(self.index_status, ' ' | '!')
     }
@@ -153,18 +164,16 @@ impl fmt::Display for GitError {
         formatter.write_str(match self {
             Self::Unavailable => "Git is not available. Install Git and reopen the app.",
             Self::NotRepository => "This folder is not a Git repository.",
-            Self::ReadFailed => {
-                "Git could not read this project. Check its permissions and refresh."
-            }
+            Self::ReadFailed => "Git could not read this project. Check its permissions and refresh.",
             Self::TimedOut => "Git took too long to respond. Try refreshing this project.",
             Self::InvalidPath => "Choose a file inside this project to view its changes.",
-            Self::InvalidOutput => {
-                "Git returned an unreadable status. Try refreshing this project."
-            }
+            Self::InvalidOutput => "Git returned an unreadable status. Try refreshing this project.",
             Self::SwitchFailed => "Could not switch branches. Commit or stash conflicting changes and check whether the branch is open in another worktree.",
         })
     }
 }
+
+impl std::error::Error for GitError {}
 
 pub(crate) fn branches(root: &Path) -> Result<Vec<String>, GitError> {
     let output = checked_output(run_git(
@@ -197,11 +206,7 @@ pub(crate) fn switch_branch(root: &Path, branch: &str) -> Result<(), GitError> {
             branch,
         ]),
     )?;
-    if output.success {
-        Ok(())
-    } else {
-        Err(GitError::SwitchFailed)
-    }
+    output.success.then_some(()).ok_or(GitError::SwitchFailed)
 }
 
 /// Create and switch to a new local branch at HEAD (including unborn repositories).
@@ -210,33 +215,29 @@ pub(crate) fn create_branch(root: &Path, name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("Write a branch name first.".into());
     }
-    if name.starts_with('-') || name.chars().any(char::is_control) {
-        return Err("Choose a valid branch name.".into());
-    }
-    let valid = run_git(root, &args(&["check-ref-format", "--branch", name]))
-        .map_err(|error| error.to_string())?
-        .success;
-    if !valid {
+    if name.starts_with('-')
+        || name.chars().any(char::is_control)
+        || !run_git(root, &args(&["check-ref-format", "--branch", name]))
+            .map_err(|e| e.to_string())?
+            .success
+    {
         return Err("Choose a valid branch name.".into());
     }
     if branches(root)
-        .map_err(|error| error.to_string())?
+        .map_err(|e| e.to_string())?
         .iter()
-        .any(|existing| existing == name)
+        .any(|b| b == name)
     {
         return Err("A branch with that name already exists.".into());
     }
-    // `checkout -b` creates a branch on both normal and unborn repositories without hooks.
     let output = run_git(
         root,
         &args(&["-c", "core.hooksPath=/dev/null", "checkout", "-b", name]),
     )
-    .map_err(|error| error.to_string())?;
-    if output.success {
-        Ok(())
-    } else {
-        Err("Could not create that branch. Check the name and repository state, then retry.".into())
-    }
+    .map_err(|e| e.to_string())?;
+    output.success.then_some(()).ok_or_else(|| {
+        "Could not create that branch. Check the name and repository state, then retry.".into()
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -252,21 +253,21 @@ pub(crate) struct ChangeRow {
 
 pub(crate) fn change_rows(
     status: &GitStatus,
-    collapsed: &std::collections::HashSet<(DiffKind, PathBuf)>,
+    collapsed: &HashSet<(DiffKind, PathBuf)>,
 ) -> Vec<ChangeRow> {
     filtered_change_rows(status, collapsed, "")
 }
 
 pub(crate) fn filtered_change_rows(
     status: &GitStatus,
-    collapsed: &std::collections::HashSet<(DiffKind, PathBuf)>,
+    collapsed: &HashSet<(DiffKind, PathBuf)>,
     query: &str,
 ) -> Vec<ChangeRow> {
     let query = query.trim().to_lowercase().replace('\\', "/");
     #[derive(Default)]
     struct Node {
         count: usize,
-        children: std::collections::BTreeMap<std::ffi::OsString, Node>,
+        children: BTreeMap<OsString, Node>,
         entry: Option<usize>,
     }
     fn append(
@@ -274,24 +275,21 @@ pub(crate) fn filtered_change_rows(
         path: &Path,
         depth: usize,
         kind: DiffKind,
-        collapsed: &std::collections::HashSet<(DiffKind, PathBuf)>,
+        collapsed: &HashSet<(DiffKind, PathBuf)>,
         rows: &mut Vec<ChangeRow>,
     ) {
         for directory in [true, false] {
-            for (name, child) in &node.children {
+            for (name, mut child) in &node.children {
                 if child.entry.is_none() != directory {
                     continue;
                 }
                 let mut path = path.join(name);
                 let mut label = name.to_string_lossy().into_owned();
-                let mut child = child;
-                // A folder whose only change lives in one subfolder merges with it,
-                // so `views/terminal` takes one row. The row keys on the deepest path.
                 while directory && child.children.len() == 1 {
                     let Some((name, only)) = child
                         .children
                         .first_key_value()
-                        .filter(|(_, only)| only.entry.is_none())
+                        .filter(|(_, o)| o.entry.is_none())
                     else {
                         break;
                     };
@@ -300,6 +298,7 @@ pub(crate) fn filtered_change_rows(
                     label.push_str(&name.to_string_lossy());
                     child = only;
                 }
+                let open = directory && !collapsed.contains(&(kind, path.clone()));
                 rows.push(ChangeRow {
                     path: path.clone(),
                     label,
@@ -308,7 +307,7 @@ pub(crate) fn filtered_change_rows(
                     entry: child.entry,
                     count: child.count,
                 });
-                if directory && !collapsed.contains(&(kind, path.clone())) {
+                if open {
                     append(child, &path, depth + 1, kind, collapsed, rows);
                 }
             }
@@ -364,8 +363,6 @@ pub(crate) fn filtered_change_rows(
     rows
 }
 
-impl std::error::Error for GitError {}
-
 struct CommandOutput {
     bytes: Vec<u8>,
     stderr: Vec<u8>,
@@ -395,7 +392,6 @@ fn run_git(root: &Path, args: &[OsString]) -> Result<CommandOutput, GitError> {
 }
 
 struct ChildGuard(std::process::Child);
-
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -411,8 +407,8 @@ fn run_git_with_input(
 ) -> Result<CommandOutput, GitError> {
     let mut command = Command::new("git");
     command
-        .arg("--no-pager")
         .args([
+            "--no-pager",
             "-c",
             "core.fsmonitor=false",
             "-c",
@@ -439,10 +435,10 @@ fn run_git_with_input(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW keeps background reads unobtrusive.
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = ChildGuard(command.spawn().map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
+    let mut child = ChildGuard(command.spawn().map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
             GitError::Unavailable
         } else {
             GitError::ReadFailed
@@ -453,30 +449,36 @@ fn run_git_with_input(
     let input_writer = match input {
         Some(bytes) => {
             let mut stdin = child.0.stdin.take().ok_or(GitError::ReadFailed)?;
-            let writer = thread::Builder::new()
-                .name("zeod-git-input".into())
-                .spawn(move || stdin.write_all(&bytes))
-                .map_err(|_| GitError::ReadFailed)?;
-            Some(writer)
+            Some(
+                thread::Builder::new()
+                    .name("zeod-git-input".into())
+                    .spawn(move || stdin.write_all(&bytes))
+                    .map_err(|_| GitError::ReadFailed)?,
+            )
         }
         None => None,
     };
     let output_exceeded = Arc::new(AtomicBool::new(false));
     let error_exceeded = Arc::new(AtomicBool::new(false));
-    let output_reader = thread::Builder::new()
-        .name("zeod-git-output".into())
-        .spawn({
-            let exceeded = Arc::clone(&output_exceeded);
-            move || read_pipe(stdout, MAX_OUTPUT_BYTES, &exceeded)
-        })
-        .map_err(|_| GitError::ReadFailed)?;
-    let error_reader = thread::Builder::new()
-        .name("zeod-git-error".into())
-        .spawn({
-            let exceeded = Arc::clone(&error_exceeded);
-            move || read_pipe(stderr, 16 * 1024, &exceeded)
-        })
-        .map_err(|_| GitError::ReadFailed)?;
+    fn spawn_reader<R: Read + Send + 'static>(
+        name: &str,
+        pipe: R,
+        limit: usize,
+        exceeded: &Arc<AtomicBool>,
+    ) -> Result<thread::JoinHandle<io::Result<Vec<u8>>>, GitError> {
+        let exceeded = Arc::clone(exceeded);
+        thread::Builder::new()
+            .name(name.into())
+            .spawn(move || read_pipe(pipe, limit, &exceeded))
+            .map_err(|_| GitError::ReadFailed)
+    }
+    let output_reader = spawn_reader(
+        "zeod-git-output",
+        stdout,
+        MAX_OUTPUT_BYTES,
+        &output_exceeded,
+    )?;
+    let error_reader = spawn_reader("zeod-git-error", stderr, 16 * 1024, &error_exceeded)?;
     let started = Instant::now();
     let mut poll_ms = 1u64;
     let completion = loop {
@@ -499,14 +501,10 @@ fn run_git_with_input(
     };
     drop(child);
     let success = completion?;
-    // A descendant inheriting a pipe must not extend the command deadline.
-    // Dropping unfinished handles detaches their readers instead of blocking the UI worker.
     let mut drain_ms = 1u64;
     while !output_reader.is_finished()
         || !error_reader.is_finished()
-        || input_writer
-            .as_ref()
-            .is_some_and(|writer| !writer.is_finished())
+        || input_writer.as_ref().is_some_and(|w| !w.is_finished())
     {
         if started.elapsed() >= timeout {
             return Err(GitError::TimedOut);
@@ -514,14 +512,13 @@ fn run_git_with_input(
         thread::sleep(Duration::from_millis(drain_ms));
         drain_ms = (drain_ms * 2).min(10);
     }
-    let bytes = output_reader
-        .join()
-        .map_err(|_| GitError::ReadFailed)?
-        .map_err(|_| GitError::ReadFailed)?;
-    let stderr = error_reader
-        .join()
-        .map_err(|_| GitError::ReadFailed)?
-        .map_err(|_| GitError::ReadFailed)?;
+    let join_io = |h: thread::JoinHandle<io::Result<Vec<u8>>>| {
+        h.join()
+            .map_err(|_| GitError::ReadFailed)?
+            .map_err(|_| GitError::ReadFailed)
+    };
+    let bytes = join_io(output_reader)?;
+    let stderr = join_io(error_reader)?;
     if let Some(writer) = input_writer {
         let wrote = writer.join().map_err(|_| GitError::ReadFailed)?;
         if success {
@@ -546,7 +543,19 @@ fn literal(path: &Path) -> OsString {
 }
 
 fn args(values: &[&str]) -> Vec<OsString> {
-    values.iter().map(|value| OsString::from(*value)).collect()
+    values.iter().map(|v| OsString::from(*v)).collect()
+}
+
+fn diff_base_args(prefix: &[&str]) -> Vec<OsString> {
+    let mut arguments = Vec::with_capacity(2 + prefix.len() + DIFF_FORMAT_ARGS.len() + 4);
+    arguments.extend(args(&["-c", "diff.suppressBlankEmpty=false"]));
+    arguments.extend(args(prefix));
+    arguments.extend(args(DIFF_FORMAT_ARGS));
+    arguments
+}
+
+fn oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn checked_output(output: CommandOutput) -> Result<CommandOutput, GitError> {
@@ -578,17 +587,32 @@ fn relative_path(path: &Path) -> Result<(), GitError> {
     if path.as_os_str().is_empty()
         || path
             .components()
-            .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
     {
         return Err(GitError::InvalidPath);
     }
     Ok(())
 }
 
-fn parse_status(root: &Path, bytes: &[u8], mut truncated: bool) -> Result<GitStatus, GitError> {
-    let mut records = bytes.split_inclusive(|byte| *byte == 0);
-    let mut branch = String::from("Detached HEAD");
-    let mut entries = Vec::new();
+struct StatusV2 {
+    status: GitStatus,
+    head: Option<String>,
+    branch: Option<String>,
+    ahead: Option<usize>,
+    behind: Option<usize>,
+}
+
+fn parse_status_v2(
+    root: &Path,
+    bytes: &[u8],
+    mut truncated: bool,
+    include_ignored: bool,
+) -> Result<StatusV2, GitError> {
+    let mut records = bytes.split_inclusive(|b| *b == 0);
+    let (mut branch_display, mut branch_opt) = (String::from("Detached HEAD"), None);
+    let (mut head, mut ahead, mut behind) = (None, None, None);
+    let (mut entries, mut ignored, mut entries_capped) = (Vec::new(), Vec::new(), false);
+
     while let Some(record) = records.next() {
         let Some(record) = record.strip_suffix(&[0]) else {
             if truncated {
@@ -596,86 +620,152 @@ fn parse_status(root: &Path, bytes: &[u8], mut truncated: bool) -> Result<GitSta
             }
             return Err(GitError::InvalidOutput);
         };
-        if let Some(header) = record.strip_prefix(b"## ") {
-            let header = String::from_utf8_lossy(header);
-            branch = header
-                .strip_prefix("No commits yet on ")
-                .or_else(|| header.strip_prefix("Initial commit on "))
-                .unwrap_or(&header)
-                .split("...")
-                .next()
-                .unwrap_or("Detached HEAD")
-                .to_owned();
-            if branch.starts_with("HEAD (") {
-                branch = "Detached HEAD".into();
-            }
+        if record.is_empty() {
             continue;
         }
-        if record.len() < 4 || record[2] != b' ' {
-            return Err(GitError::InvalidOutput);
-        }
-        let path = path_from_bytes(&record[3..])?;
-        relative_path(&path)?;
-        let index_status = char::from(record[0]);
-        let worktree_status = char::from(record[1]);
-        let renamed = matches!(index_status, 'R' | 'C') || matches!(worktree_status, 'R' | 'C');
-        let original_path = if renamed {
-            let Some(original) = records.next().and_then(|record| record.strip_suffix(&[0])) else {
-                if truncated {
-                    break;
+        match record[0] {
+            b'#' => {
+                let line = String::from_utf8_lossy(record);
+                if let Some(v) = line.strip_prefix("# branch.oid ") {
+                    if v != "(initial)" {
+                        if !oid(v) {
+                            return Err(GitError::InvalidOutput);
+                        }
+                        head = Some(v.to_owned());
+                    }
+                } else if let Some(v) = line.strip_prefix("# branch.head ") {
+                    branch_opt = (v != "(detached)").then(|| v.to_owned());
+                    branch_display = if v == "(detached)" {
+                        "Detached HEAD".into()
+                    } else {
+                        v.to_owned()
+                    };
+                } else if let Some(v) = line.strip_prefix("# branch.ab ") {
+                    let mut parts = v.split_whitespace();
+                    ahead = parts
+                        .next()
+                        .and_then(|s| s.strip_prefix('+'))
+                        .and_then(|s| s.parse().ok());
+                    behind = parts
+                        .next()
+                        .and_then(|s| s.strip_prefix('-'))
+                        .and_then(|s| s.parse().ok());
                 }
-                return Err(GitError::InvalidOutput);
-            };
-            let original = path_from_bytes(original)?;
-            relative_path(&original)?;
-            Some(root.join(original))
-        } else {
-            None
-        };
-        if entries.len() == MAX_STATUS_ENTRIES {
-            truncated = true;
-            break;
+            }
+            b'!' if include_ignored => {
+                let raw = record.get(2..).ok_or(GitError::InvalidOutput)?;
+                let path = path_from_bytes(raw.strip_suffix(b"/").unwrap_or(raw))?;
+                relative_path(&path)?;
+                ignored.push(root.join(path));
+            }
+            b'!' => {}
+            b'?' => {
+                if entries_capped {
+                    continue;
+                }
+                let path = path_from_bytes(record.get(2..).ok_or(GitError::InvalidOutput)?)?;
+                relative_path(&path)?;
+                if entries.len() == MAX_STATUS_ENTRIES {
+                    truncated = true;
+                    entries_capped = true;
+                    continue;
+                }
+                entries.push(GitEntry {
+                    path: root.join(&path),
+                    relative_path: path,
+                    original_path: None,
+                    index_status: '?',
+                    worktree_status: '?',
+                    untracked: true,
+                    conflicted: false,
+                    line_stats: None,
+                    staged_stats: None,
+                    working_stats: None,
+                });
+            }
+            kind @ (b'1' | b'2' | b'u') => {
+                if record.len() < 6 || record[1] != b' ' || record[4] != b' ' {
+                    return Err(GitError::InvalidOutput);
+                }
+                let fields = match kind {
+                    b'1' => 9,
+                    b'2' => 10,
+                    _ => 11,
+                };
+                let raw = record
+                    .splitn(fields, |&b| b == b' ')
+                    .nth(fields - 1)
+                    .ok_or(GitError::InvalidOutput)?;
+                let path = path_from_bytes(raw)?;
+                relative_path(&path)?;
+                let original_path = if kind == b'2' {
+                    let Some(orig) = records.next().and_then(|r| r.strip_suffix(&[0])) else {
+                        if truncated {
+                            break;
+                        }
+                        return Err(GitError::InvalidOutput);
+                    };
+                    let orig = path_from_bytes(orig)?;
+                    relative_path(&orig)?;
+                    Some(root.join(orig))
+                } else {
+                    None
+                };
+                if entries_capped {
+                    continue;
+                }
+                if entries.len() == MAX_STATUS_ENTRIES {
+                    truncated = true;
+                    entries_capped = true;
+                    continue;
+                }
+                let code = |b: u8| if b == b'.' { ' ' } else { char::from(b) };
+                entries.push(GitEntry {
+                    path: root.join(&path),
+                    relative_path: path,
+                    original_path,
+                    index_status: code(record[2]),
+                    worktree_status: code(record[3]),
+                    untracked: false,
+                    conflicted: kind == b'u',
+                    line_stats: None,
+                    staged_stats: None,
+                    working_stats: None,
+                });
+            }
+            _ => return Err(GitError::InvalidOutput),
         }
-        entries.push(GitEntry {
-            path: root.join(&path),
-            relative_path: path,
-            original_path,
-            index_status,
-            worktree_status,
-            untracked: index_status == '?' && worktree_status == '?',
-            conflicted: index_status == 'U'
-                || worktree_status == 'U'
-                || matches!((index_status, worktree_status), ('A', 'A') | ('D', 'D')),
-            line_stats: None,
-            staged_stats: None,
-            working_stats: None,
-        });
     }
-    Ok(GitStatus {
-        branch,
-        entries,
-        truncated,
-        ignored: Vec::new(),
+
+    Ok(StatusV2 {
+        status: GitStatus {
+            branch: branch_display,
+            entries,
+            truncated,
+            ignored,
+        },
+        head,
+        branch: branch_opt,
+        ahead,
+        behind,
     })
 }
 
 fn count_text_lines(path: &Path) -> Option<usize> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    if !metadata.file_type().is_file()
-        || metadata.len() > super::project_files::MAX_TEXT_BYTES as u64
-    {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > super::project_files::MAX_TEXT_BYTES as u64 {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(super::project_files::MAX_TEXT_BYTES as u64 + 1)
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    std::fs::File::open(path)
+        .ok()?
+        .take(super::project_files::MAX_TEXT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
     if bytes.len() > super::project_files::MAX_TEXT_BYTES {
         return None;
     }
-    let content = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-    let text = std::str::from_utf8(content).ok()?;
+    let text = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()?;
     if text
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t' | '\u{c}'))
@@ -686,94 +776,107 @@ fn count_text_lines(path: &Path) -> Option<usize> {
 }
 
 fn repository_toplevel(project_root: &Path) -> Result<PathBuf, GitError> {
-    let repository = checked_output(run_git(
+    let repo = checked_output(run_git(
         project_root,
         &args(&["rev-parse", "--show-toplevel"]),
     )?)?;
-    let repository_path = path_from_bytes(
-        repository
-            .bytes
-            .strip_suffix(b"\n")
-            .unwrap_or(&repository.bytes),
-    )?;
-    fs_root(&repository_path)
+    fs_root(&path_from_bytes(
+        repo.bytes.strip_suffix(b"\n").unwrap_or(&repo.bytes),
+    )?)
 }
 
-fn read_status_in(
+fn read_status_v2_raw(
     project_root: &Path,
     repository_root: &Path,
     include_ignored: bool,
-) -> Result<GitStatus, GitError> {
-    let (output, preloaded_ignored) = if include_ignored {
-        thread::scope(|scope| {
-            let status_task = scope.spawn(|| {
-                checked_output(run_git(
-                    project_root,
-                    &args(&[
-                        "status",
-                        "--porcelain=v1",
-                        "-z",
-                        "--branch",
-                        "--untracked-files=all",
-                        "--",
-                        ".",
-                    ]),
-                )?)
-            });
-            let ignored_task = scope.spawn(|| read_ignored(project_root).unwrap_or_default());
-            let output = status_task.join().map_err(|_| GitError::ReadFailed)??;
-            let ignored = ignored_task.join().unwrap_or_default();
-            Ok::<_, GitError>((output, ignored))
-        })?
-    } else {
-        let output = checked_output(run_git(
-            project_root,
-            &args(&[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--branch",
-                "--untracked-files=all",
-                "--",
-                ".",
-            ]),
-        )?)?;
-        (output, Vec::new())
-    };
-    let mut status = parse_status(repository_root, &output.bytes, output.truncated)?;
-    status
-        .entries
-        .retain(|entry| entry.path.starts_with(project_root));
-    for entry in &mut status.entries {
-        entry.relative_path = entry
-            .path
-            .strip_prefix(project_root)
-            .map_err(|_| GitError::InvalidPath)?
-            .to_path_buf();
+) -> Result<StatusV2, GitError> {
+    let mut arguments = args(&[
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "-z",
+        "--untracked-files=all",
+    ]);
+    if include_ignored {
+        arguments.push("--ignored=matching".into());
     }
+    arguments.extend(args(&["--", "."]));
+    let output = checked_output(run_git(project_root, &arguments)?)?;
+    let mut parsed = parse_status_v2(
+        repository_root,
+        &output.bytes,
+        output.truncated,
+        include_ignored,
+    )?;
+    if project_root != repository_root {
+        parsed
+            .status
+            .entries
+            .retain(|e| e.path.starts_with(project_root));
+        for entry in &mut parsed.status.entries {
+            entry.relative_path = entry
+                .path
+                .strip_prefix(project_root)
+                .map_err(|_| GitError::InvalidPath)?
+                .to_path_buf();
+        }
+        parsed
+            .status
+            .ignored
+            .retain(|p| p.starts_with(project_root));
+    }
+    Ok(parsed)
+}
+
+/// Porcelain status only: no ignored scan, no numstat, no untracked disk reads.
+fn read_status_light_in(
+    project_root: &Path,
+    repository_root: &Path,
+) -> Result<GitStatus, GitError> {
+    read_status_v2_raw(project_root, repository_root, false).map(|v2| v2.status)
+}
+
+fn populate_stats_and_index(
+    project_root: &Path,
+    repository_root: &Path,
+    status: &mut GitStatus,
+    want_index: bool,
+) -> Result<Vec<u8>, String> {
     let has_unstaged = status
         .entries
         .iter()
-        .any(|entry| !entry.untracked && !entry.conflicted && entry.unstaged());
+        .any(|e| !e.untracked && !e.conflicted && e.unstaged());
     let has_staged = status
         .entries
         .iter()
-        .any(|entry| !entry.untracked && !entry.conflicted && entry.staged());
-    // Skip numstat spawns completely when there are no tracked unstaged/staged changes,
-    // and run both sides concurrently when both exist.
-    let (working_stats, staged_stats) = match (has_unstaged, has_staged) {
-        (false, false) => (Ok(HashMap::new()), Ok(HashMap::new())),
-        (true, false) => (read_numstat(project_root, false), Ok(HashMap::new())),
-        (false, true) => (Ok(HashMap::new()), read_numstat(project_root, true)),
-        (true, true) => thread::scope(|scope| {
-            let working = scope.spawn(|| read_numstat(project_root, false));
-            let staged = scope.spawn(|| read_numstat(project_root, true));
+        .any(|e| !e.untracked && !e.conflicted && e.staged());
+    let need_index = want_index
+        && (status.truncated
+            || project_root != repository_root
+            || status.entries.iter().any(|e| e.staged() || e.conflicted));
+    let (working_stats, staged_stats, index) = if has_unstaged || has_staged || need_index {
+        thread::scope(|scope| {
+            let working = has_unstaged.then(|| scope.spawn(|| read_numstat(project_root, false)));
+            let staged = has_staged.then(|| scope.spawn(|| read_numstat(project_root, true)));
+            let index =
+                need_index.then(|| scope.spawn(|| workflow::index_snapshot(repository_root)));
             (
-                working.join().unwrap_or(Err(GitError::ReadFailed)),
-                staged.join().unwrap_or(Err(GitError::ReadFailed)),
+                working.map_or(Ok(HashMap::new()), |h| {
+                    h.join().unwrap_or(Err(GitError::ReadFailed))
+                }),
+                staged.map_or(Ok(HashMap::new()), |h| {
+                    h.join().unwrap_or(Err(GitError::ReadFailed))
+                }),
+                index.map_or(Ok(Vec::new()), |h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(GitError::ReadFailed.to_string()))
+                }),
             )
-        }),
+        })
+    } else {
+        (Ok(HashMap::new()), Ok(HashMap::new()), Ok(Vec::new()))
     };
+    let index = index?;
     for entry in &mut status.entries {
         if entry.untracked {
             if let Some(additions) = count_text_lines(&entry.path) {
@@ -789,117 +892,81 @@ fn read_status_in(
         if entry.conflicted {
             continue;
         }
-        entry.working_stats = working_stats
+        let working = working_stats
             .as_ref()
             .ok()
-            .and_then(|stats| stats.get(&entry.relative_path))
+            .and_then(|s| s.get(&entry.relative_path))
             .copied()
             .flatten();
-        entry.staged_stats = staged_stats
+        let staged = staged_stats
             .as_ref()
             .ok()
-            .and_then(|stats| stats.get(&entry.relative_path))
+            .and_then(|s| s.get(&entry.relative_path))
             .copied()
             .flatten();
-        let mut total = GitLineStats::default();
-        let mut complete = true;
-        for (needed, stats) in [
-            (entry.unstaged(), &working_stats),
-            (entry.staged(), &staged_stats),
-        ] {
-            if !needed {
-                continue;
-            }
-            match stats {
-                Ok(stats) => match stats.get(&entry.relative_path) {
-                    Some(Some(lines)) => {
-                        total.additions += lines.additions;
-                        total.deletions += lines.deletions;
-                    }
-                    Some(None) | None => complete = false,
-                },
-                Err(_) => complete = false,
-            }
-        }
-        entry.line_stats = complete.then_some(total);
+        entry.working_stats = working;
+        entry.staged_stats = staged;
+        entry.line_stats = match (entry.unstaged(), entry.staged()) {
+            (true, true) => working.zip(staged).map(|(w, s)| GitLineStats {
+                additions: w.additions + s.additions,
+                deletions: w.deletions + s.deletions,
+            }),
+            (true, false) => working,
+            (false, true) => staged,
+            (false, false) => Some(GitLineStats::default()),
+        };
     }
-    status.ignored = preloaded_ignored;
-    Ok(status)
+    Ok(index)
 }
 
+#[cfg(test)]
 pub(crate) fn read_status(root: &Path) -> Result<GitStatus, GitError> {
     let project_root = fs_root(root)?;
     let repository_root = repository_toplevel(&project_root)?;
-    read_status_in(&project_root, &repository_root, true)
+    let mut status = read_status_v2_raw(&project_root, &repository_root, true)?.status;
+    let _ = populate_stats_and_index(&project_root, &repository_root, &mut status, false);
+    Ok(status)
 }
 
-/// Reads status, local branches, and repository metadata concurrently while sharing
-/// a single repository-root check and branch/upstream ref query.
+/// Reads status, ignored paths, local branches, and repository metadata concurrently via
+/// porcelain v2, skipping `index_snapshot` and `numstat` spawns when nothing is staged/dirty.
 pub(crate) fn read_panel_snapshot(
     root: &Path,
 ) -> Result<(GitStatus, Vec<String>, workflow::Repository), (bool, String)> {
-    let project_root = fs_root(root).map_err(|error| (false, error.to_string()))?;
+    let project_root = fs_root(root).map_err(|e| (false, e.to_string()))?;
     let repository_root = repository_toplevel(&project_root)
-        .map_err(|error| (error == GitError::NotRepository, error.to_string()))?;
-    let (status, ignored, branch_info, repo_parts) = thread::scope(|scope| {
-        let status = scope.spawn(|| read_status_in(&project_root, &repository_root, false));
-        let ignored = scope.spawn(|| read_ignored(&project_root).unwrap_or_default());
-        let branch_info = scope.spawn(|| workflow::branches_and_upstreams(&repository_root));
-        let repo_parts = scope.spawn(|| workflow::read_repository_parts(&repository_root));
+        .map_err(|e| (e == GitError::NotRepository, e.to_string()))?;
+    let (v2, branch_info, remotes) = thread::scope(|scope| {
+        let status = scope.spawn(|| read_status_v2_raw(&project_root, &repository_root, true));
+        let branches = scope.spawn(|| workflow::branches_and_upstreams(&repository_root));
+        let remotes = scope.spawn(|| workflow::read_remotes(&repository_root));
         (
             status.join().unwrap_or(Err(GitError::ReadFailed)),
-            ignored.join().unwrap_or_default(),
-            branch_info
+            branches
                 .join()
                 .unwrap_or_else(|_| Err(GitError::ReadFailed.to_string())),
-            repo_parts
+            remotes
                 .join()
                 .unwrap_or_else(|_| Err(GitError::ReadFailed.to_string())),
         )
     });
-    let mut status =
-        status.map_err(|error| (error == GitError::NotRepository, error.to_string()))?;
-    status.ignored = ignored;
-    let (branches, mut upstreams) = branch_info.map_err(|error| (false, error))?;
-    let repository = workflow::finish_repository(
-        repository_root,
-        repo_parts.map_err(|e| (false, e))?,
-        &mut upstreams,
-    )
-    .map_err(|error| (false, error))?;
-    Ok((status, branches, repository))
-}
-
-fn read_ignored(root: &Path) -> Result<Vec<PathBuf>, GitError> {
-    // `--directory` collapses ignored trees such as `target/` into one record.
-    let output = checked_output(run_git(
-        root,
-        &args(&[
-            "ls-files",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "--directory",
-            "-z",
-            "--",
-            ".",
-        ]),
-    )?)?;
-    parse_ignored(root, &output.bytes)
-}
-
-fn parse_ignored(root: &Path, bytes: &[u8]) -> Result<Vec<PathBuf>, GitError> {
-    // Only NUL-terminated records are complete; a truncated tail is dropped.
-    bytes
-        .split_inclusive(|byte| *byte == 0)
-        .filter_map(|record| record.strip_suffix(&[0]))
-        .filter(|record| !record.is_empty())
-        .map(|record| {
-            let path = path_from_bytes(record.strip_suffix(b"/").unwrap_or(record))?;
-            relative_path(&path)?;
-            Ok(root.join(path))
-        })
-        .collect()
+    let mut v2 = v2.map_err(|e| (e == GitError::NotRepository, e.to_string()))?;
+    let (branches, mut upstreams) = branch_info.map_err(|e| (false, e))?;
+    let remotes = remotes.map_err(|e| (false, e))?;
+    let index = populate_stats_and_index(&project_root, &repository_root, &mut v2.status, true)
+        .map_err(|e| (false, e))?;
+    let upstream = v2.branch.as_deref().and_then(|name| upstreams.remove(name));
+    let repository = workflow::Repository {
+        root: repository_root,
+        branch: v2.branch,
+        head: v2.head,
+        upstream,
+        remotes,
+        ahead: v2.ahead,
+        behind: v2.behind,
+        index,
+    };
+    Ok((v2.status, branches, repository))
 }
 
 fn read_numstat(
@@ -926,42 +993,40 @@ fn read_numstat(
 }
 
 fn parse_numstat(bytes: &[u8]) -> Result<HashMap<PathBuf, Option<GitLineStats>>, GitError> {
-    let mut records = bytes.split_inclusive(|byte| *byte == 0);
+    let mut records = bytes.split_inclusive(|b| *b == 0);
     let mut result = HashMap::new();
     while let Some(record) = records.next() {
         let record = record.strip_suffix(&[0]).ok_or(GitError::InvalidOutput)?;
-        let mut fields = record.splitn(3, |byte| *byte == b'\t');
+        let mut fields = record.splitn(3, |b| *b == b'\t');
         let additions = fields.next().ok_or(GitError::InvalidOutput)?;
         let deletions = fields.next().ok_or(GitError::InvalidOutput)?;
-        let path = fields.next().ok_or(GitError::InvalidOutput)?;
-        let path = if path.is_empty() {
+        let mut path = fields.next().ok_or(GitError::InvalidOutput)?;
+        if path.is_empty() {
             // In -z mode Git emits renamed paths as a separate old/new pair.
             let old = records
                 .next()
-                .and_then(|record| record.strip_suffix(&[0]))
+                .and_then(|r| r.strip_suffix(&[0]))
                 .ok_or(GitError::InvalidOutput)?;
             relative_path(&path_from_bytes(old)?)?;
-            records
+            path = records
                 .next()
-                .and_then(|record| record.strip_suffix(&[0]))
-                .ok_or(GitError::InvalidOutput)?
-        } else {
-            path
-        };
+                .and_then(|r| r.strip_suffix(&[0]))
+                .ok_or(GitError::InvalidOutput)?;
+        }
         let path = path_from_bytes(path)?;
         relative_path(&path)?;
         let stats = if additions == b"-" && deletions == b"-" {
             None
         } else {
-            let number = |value| {
-                std::str::from_utf8(value)
+            let num = |v| {
+                std::str::from_utf8(v)
                     .ok()
-                    .and_then(|value| value.parse::<usize>().ok())
+                    .and_then(|s| s.parse().ok())
                     .ok_or(GitError::InvalidOutput)
             };
             Some(GitLineStats {
-                additions: number(additions)?,
-                deletions: number(deletions)?,
+                additions: num(additions)?,
+                deletions: num(deletions)?,
             })
         };
         result.insert(path, stats);
@@ -984,28 +1049,11 @@ pub(crate) fn file_diff(root: &Path, path: &Path, kind: DiffKind) -> Result<GitD
         path.as_path()
     };
     relative_path(path)?;
-    // The side-by-side parser consumes standard unified-diff prefixes, even
-    // when the repository normally suppresses blank context indicators.
-    let mut arguments = args(&[
-        "-c",
-        "diff.suppressBlankEmpty=false",
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--output-indicator-new=+",
-        "--output-indicator-old=-",
-        "--output-indicator-context= ",
-        // Whole-file context lets the viewer fold and expand unchanged code
-        // locally instead of showing fixed hunk headers.
-        FULL_CONTEXT,
-    ]);
+    let mut arguments = diff_base_args(&["diff"]);
     if kind == DiffKind::Staged {
         arguments.push("--cached".into());
     }
     arguments.push("--".into());
-    // Literal pathspecs prevent filenames containing '*' or ':' from selecting
-    // unrelated files. Prefix and path must be one argument.
     arguments.push(literal(path));
     let output = checked_output(run_git(&root, &arguments)?)?;
     Ok(GitDiff {
@@ -1048,26 +1096,38 @@ mod tests {
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
 
+    struct TestRepository(PathBuf);
+    impl Drop for TestRepository {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn parse_v2(root: &Path, bytes: &[u8], truncated: bool) -> Result<GitStatus, GitError> {
+        parse_status_v2(root, bytes, truncated, true).map(|v2| v2.status)
+    }
+
     #[test]
     fn ignored_paths_strip_directory_slashes_and_drop_truncated_tails() {
         let root = Path::new("project");
-        assert_eq!(
-            parse_ignored(root, b"target/\0notes.log\0partial").unwrap(),
-            [root.join("target"), root.join("notes.log")]
-        );
-        assert!(parse_ignored(root, b"../escape\0").is_err());
+        let v2 = parse_v2(
+            root,
+            b"# branch.head main\0! target/\0! notes.log\0! partial",
+            true,
+        )
+        .unwrap();
+        assert_eq!(v2.ignored, [root.join("target"), root.join("notes.log")]);
+        assert!(parse_v2(root, b"! ../escape\0", false).is_err());
     }
 
     #[test]
     fn filtered_tree_retains_ancestors_and_counts_hidden_descendants() {
-        let status = parse_status(
+        let status = parse_v2(
             Path::new("project"),
-            b"## main\0MM src/app/a.rs\0 M src/app/b.rs\0 M docs/guide.md\0",
+            b"# branch.head main\x001 MM N... 100644 100644 100644 a b src/app/a.rs\x001 .M N... 100644 100644 100644 a b src/app/b.rs\x001 .M N... 100644 100644 100644 a b docs/guide.md\0",
             false,
-        )
-        .unwrap();
-        let mut collapsed = std::collections::HashSet::new();
-        collapsed.insert((DiffKind::WorkingTree, PathBuf::from("src/app")));
+        ).unwrap();
+        let mut collapsed = HashSet::from([(DiffKind::WorkingTree, PathBuf::from("src/app"))]);
         let rows = change_rows(&status, &collapsed);
         assert_eq!(rows[0].kind, DiffKind::Staged);
         let folder = rows
@@ -1075,9 +1135,13 @@ mod tests {
             .find(|r| r.kind == DiffKind::WorkingTree && r.path == Path::new("src/app"))
             .unwrap();
         assert_eq!((folder.count, folder.label.as_str()), (2, "src/app"));
-        assert!(!rows.iter().any(|r| r.path == Path::new("src")));
-        assert!(!rows.iter().any(|r| r.path == Path::new("src/app/b.rs")));
-        let filtered = filtered_change_rows(&status, &std::collections::HashSet::new(), "a.rs");
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.path == Path::new("src") || r.path == Path::new("src/app/b.rs"))
+        );
+        collapsed.clear();
+        let filtered = filtered_change_rows(&status, &collapsed, "a.rs");
         assert_eq!(filtered.iter().filter(|r| r.entry.is_some()).count(), 2);
         assert!(filtered.iter().any(|r| r.path == Path::new("src/app")));
         assert!(!filtered.iter().any(|r| r.path == Path::new("docs")));
@@ -1085,13 +1149,12 @@ mod tests {
 
     #[test]
     fn single_child_folder_chains_merge_into_one_row() {
-        let status = parse_status(
+        let status = parse_v2(
             Path::new("project"),
-            b"## main\0 M src/main.rs\0 M src/services/a.rs\0 M src/views/terminal/diff.rs\0",
+            b"# branch.head main\x001 .M N... 100644 100644 100644 a b src/main.rs\x001 .M N... 100644 100644 100644 a b src/services/a.rs\x001 .M N... 100644 100644 100644 a b src/views/terminal/diff.rs\0",
             false,
-        )
-        .unwrap();
-        let rows = change_rows(&status, &std::collections::HashSet::new());
+        ).unwrap();
+        let rows = change_rows(&status, &HashSet::new());
         let labels: Vec<_> = rows.iter().map(|r| (r.depth, r.label.as_str())).collect();
         assert_eq!(
             labels,
@@ -1102,7 +1165,7 @@ mod tests {
                 (3, "a.rs"),
                 (2, "views/terminal"),
                 (3, "diff.rs"),
-                (2, "main.rs"),
+                (2, "main.rs")
             ]
         );
         assert_eq!(rows[4].path, Path::new("src/views/terminal"));
@@ -1110,29 +1173,31 @@ mod tests {
 
     #[test]
     fn tree_groups_staging_and_preserves_deleted_paths() {
-        let status = parse_status(
+        let status = parse_v2(
             Path::new("project"),
-            b"## main\0MM src/a.rs\0 D src/gone.rs\0?? new.txt\0",
+            b"# branch.head main\x001 MM N... 100644 100644 100644 a b src/a.rs\x001 .D N... 100644 100644 000000 a b src/gone.rs\0? new.txt\0",
             false,
-        )
-        .unwrap();
-        let mut collapsed = std::collections::HashSet::new();
+        ).unwrap();
+        let mut collapsed = HashSet::new();
         let rows = change_rows(&status, &collapsed);
-        assert_eq!(rows.iter().filter(|row| row.entry == Some(0)).count(), 2);
-        assert!(rows.iter().any(|row| row.path == Path::new("src/gone.rs")));
+        assert_eq!(rows.iter().filter(|r| r.entry == Some(0)).count(), 2);
+        assert!(rows.iter().any(|r| r.path == Path::new("src/gone.rs")));
         collapsed.insert((DiffKind::WorkingTree, PathBuf::from("src")));
         let rows = change_rows(&status, &collapsed);
-        assert!(!rows.iter().any(|row| row.path == Path::new("src/gone.rs")));
+        assert!(!rows.iter().any(|r| r.path == Path::new("src/gone.rs")));
         assert!(
             rows.iter()
-                .any(|row| row.kind == DiffKind::Staged && row.path == Path::new("src/a.rs"))
+                .any(|r| r.kind == DiffKind::Staged && r.path == Path::new("src/a.rs"))
         );
     }
 
     #[test]
     fn project_totals_require_counts_for_every_changed_file() {
-        let mut status =
-            parse_status(Path::new("project"), b"## main\0 M a.rs\0 M b.rs\0", false).unwrap();
+        let mut status = parse_v2(
+            Path::new("project"),
+            b"# branch.head main\x001 .M N... 100644 100644 100644 a b a.rs\x001 .M N... 100644 100644 100644 a b b.rs\0",
+            false,
+        ).unwrap();
         status.entries[0].line_stats = Some(GitLineStats {
             additions: 12,
             deletions: 4,
@@ -1181,8 +1246,6 @@ mod tests {
         assert!(parse_numstat(b"2\t1\t../outside\0").is_err());
         assert!(parse_numstat(b"2\t1\t\0old\0").is_err());
     }
-
-    struct TestRepository(PathBuf);
 
     #[test]
     fn branch_switch_preserves_conflicting_local_changes() {
@@ -1257,47 +1320,64 @@ mod tests {
         );
     }
 
-    impl Drop for TestRepository {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn porcelain_paths_are_nul_delimited_and_renames_keep_both_names() {
         let root = Path::new("project");
-        let status = parse_status(root, b"## main...origin/main [ahead 1]\0 M a file.txt\0R  new\nname.txt\0old\tname.txt\0?? --new.txt\0UU conflict.txt\0", false).unwrap();
-        assert_eq!(status.branch, "main");
-        assert_eq!(status.entries.len(), 4);
-        assert!(status.entries[0].unstaged());
-        assert!(!status.entries[0].staged());
+        let oid = "a".repeat(40);
+        let raw = format!(
+            "# branch.oid {oid}\0# branch.head main\0# branch.ab +2 -1\01 .M N... 100644 100644 100644 a b a file.txt\02 R. N... 100644 100644 100644 a b R100 new\nname.txt\0old\tname.txt\0? --new.txt\0u UU N... 100644 100644 100644 100644 a b c conflict.txt\0"
+        );
+        let v2 = parse_status_v2(root, raw.as_bytes(), false, true).unwrap();
+        assert_eq!(
+            (
+                v2.head.as_deref(),
+                v2.branch.as_deref(),
+                v2.ahead,
+                v2.behind
+            ),
+            (Some(oid.as_str()), Some("main"), Some(2), Some(1))
+        );
+        let status = v2.status;
+        assert_eq!((status.branch.as_str(), status.entries.len()), ("main", 4));
+        assert!(status.entries[0].unstaged() && !status.entries[0].staged());
         assert_eq!(status.entries[1].relative_path, Path::new("new\nname.txt"));
         assert_eq!(
             status.entries[1].original_path,
             Some(root.join("old\tname.txt"))
         );
-        assert!(status.entries[1].staged());
-        assert!(status.entries[2].untracked);
-        assert!(status.entries[3].conflicted);
+        assert!(
+            status.entries[1].staged()
+                && status.entries[2].untracked
+                && status.entries[3].conflicted
+        );
     }
 
     #[test]
     fn unborn_branches_and_truncated_records_are_handled() {
-        let status = parse_status(
+        let v2 = parse_status_v2(
             Path::new("project"),
-            b"## No commits yet on trunk\0?? complete\0R  incomplete\0partial",
-            true,
-        )
-        .unwrap();
-        assert_eq!(status.branch, "trunk");
-        assert_eq!(status.entries.len(), 1);
-        assert!(status.truncated);
+            b"# branch.oid (initial)\0# branch.head trunk\0? complete\x002 R. N... 100644 100644 100644 a b R100 incomplete\0partial",
+            true, true,
+        ).unwrap();
         assert_eq!(
-            parse_status(Path::new("project"), b" M partial", false),
+            (
+                v2.head,
+                v2.status.branch.as_str(),
+                v2.status.entries.len(),
+                v2.status.truncated
+            ),
+            (None, "trunk", 1, true)
+        );
+        assert_eq!(
+            parse_v2(Path::new("project"), b"1 .M partial", false),
             Err(GitError::InvalidOutput)
         );
         assert_eq!(
-            parse_status(Path::new("project"), b" M ../outside\0", false),
+            parse_v2(
+                Path::new("project"),
+                b"1 .M N... 100644 100644 100644 a b ../outside\0",
+                false
+            ),
             Err(GitError::InvalidPath)
         );
     }
@@ -1305,20 +1385,24 @@ mod tests {
     #[test]
     fn bounded_pipe_reads_stop_at_the_limit() {
         let exceeded = AtomicBool::new(false);
-        let bytes = read_pipe(&b"123456789"[..], 5, &exceeded).unwrap();
-        assert_eq!(bytes, b"12345");
+        assert_eq!(
+            read_pipe(&b"123456789"[..], 5, &exceeded).unwrap(),
+            b"12345"
+        );
         assert!(exceeded.load(Ordering::Acquire));
     }
 
     #[test]
     fn status_entry_count_is_bounded_without_corrupting_paths() {
-        let mut bytes = b"## fixture\0".to_vec();
+        let mut bytes = b"# branch.head fixture\0".to_vec();
         for index in 0..=MAX_STATUS_ENTRIES {
-            bytes.extend_from_slice(format!("?? file-{index}\0").as_bytes());
+            bytes.extend_from_slice(format!("? file-{index}\0").as_bytes());
         }
-        let status = parse_status(Path::new("project"), &bytes, false).unwrap();
-        assert_eq!(status.entries.len(), MAX_STATUS_ENTRIES);
-        assert!(status.truncated);
+        let status = parse_v2(Path::new("project"), &bytes, false).unwrap();
+        assert_eq!(
+            (status.entries.len(), status.truncated),
+            (MAX_STATUS_ENTRIES, true)
+        );
     }
 
     #[test]
@@ -1330,24 +1414,23 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let root = TestRepository(root);
-        let initialized = run_git(
+        let init = run_git(
             &root.0,
             &args(&["init", "--quiet", "--initial-branch=fixture", "--template="]),
         );
-        if matches!(initialized, Err(GitError::Unavailable)) {
-            eprintln!("Git is unavailable; skipping the synthetic repository integration fixture.");
+        if matches!(init, Err(GitError::Unavailable)) {
             return;
         }
-        assert!(initialized.unwrap().success);
+        assert!(init.unwrap().success);
         assert!(
             run_git(
                 &root.0,
-                &args(&["config", "--local", "diff.suppressBlankEmpty", "true"]),
+                &args(&["config", "--local", "diff.suppressBlankEmpty", "true"])
             )
             .unwrap()
             .success
         );
-        let configuration = std::fs::read(root.0.join(".git/config")).unwrap();
+        let config = std::fs::read(root.0.join(".git/config")).unwrap();
         let project = root.0.join("nested");
         std::fs::create_dir(&project).unwrap();
         let file = project.join("a[1].txt");
@@ -1362,18 +1445,20 @@ mod tests {
         std::fs::write(root.0.join("outside.txt"), b"outside project\n").unwrap();
         let index = std::fs::read(root.0.join(".git/index")).unwrap();
         let status = read_status(&project).unwrap();
-        assert_eq!(status.branch, "fixture");
-        assert_eq!(status.entries.len(), 2);
+        assert_eq!(
+            (status.branch.as_str(), status.entries.len()),
+            ("fixture", 2)
+        );
         assert!(
             status
                 .entries
                 .iter()
-                .all(|entry| entry.relative_path != Path::new("outside.txt"))
+                .all(|e| e.relative_path != Path::new("outside.txt"))
         );
         let tracked = status
             .entries
             .iter()
-            .find(|entry| entry.relative_path == Path::new("a[1].txt"))
+            .find(|e| e.relative_path == Path::new("a[1].txt"))
             .unwrap();
         assert!(tracked.staged() && tracked.unstaged());
         assert_eq!(
@@ -1383,23 +1468,31 @@ mod tests {
                 deletions: 1
             })
         );
-        assert!(status.entries.iter().filter(|entry| entry.untracked).all(
-            |entry| entry.line_stats
-                == Some(GitLineStats {
-                    additions: 1,
-                    deletions: 0
-                })
-        ));
-        let staged = file_diff(&project, &tracked.path, DiffKind::Staged).unwrap();
-        assert!(staged.text.contains("+baseline"));
+        assert!(
+            status
+                .entries
+                .iter()
+                .filter(|e| e.untracked)
+                .all(|e| e.line_stats
+                    == Some(GitLineStats {
+                        additions: 1,
+                        deletions: 0
+                    }))
+        );
+        assert!(
+            file_diff(&project, &tracked.path, DiffKind::Staged)
+                .unwrap()
+                .text
+                .contains("+baseline")
+        );
         let worktree = file_diff(&project, &tracked.path, DiffKind::WorkingTree).unwrap();
-        assert!(worktree.text.contains("-baseline") && worktree.text.contains("+edited"));
-        assert!(worktree.text.contains("\n \n context\n"));
+        assert!(
+            worktree.text.contains("-baseline")
+                && worktree.text.contains("+edited")
+                && worktree.text.contains("\n \n context\n")
+        );
         assert!(!worktree.text.contains("unrelated"));
         assert_eq!(std::fs::read(root.0.join(".git/index")).unwrap(), index);
-        assert_eq!(
-            std::fs::read(root.0.join(".git/config")).unwrap(),
-            configuration
-        );
+        assert_eq!(std::fs::read(root.0.join(".git/config")).unwrap(), config);
     }
 }

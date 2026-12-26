@@ -1,10 +1,12 @@
 //! Worker-side project browsing, image snapshots, and explicit, conflict-checked text saves.
 
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub(crate) const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -113,36 +115,41 @@ impl fmt::Display for FileError {
             Self::NotFile => "This path is not a regular file.",
             Self::NotDirectory => "This folder cannot be expanded.",
             Self::NotText => "This file is binary or is not UTF-8 text.",
-            Self::NotImage => {
-                "This file is not a supported PNG, JPEG, GIF, WebP, BMP, or TIFF image."
-            }
+            Self::NotImage => "This file is not a supported PNG, JPEG, GIF, WebP, BMP, or TIFF image.",
             Self::TooLarge => "This file exceeds the 2 MiB editor limit. Open it in another editor.",
-            Self::ImageTooLarge => {
-                "This image exceeds the viewer limit (32 MiB, or 50 megapixels)."
-            }
+            Self::ImageTooLarge => "This image exceeds the viewer limit (32 MiB, or 50 megapixels).",
             Self::ReadOnly => "This file is read-only. Change its permissions before saving.",
             Self::Conflict => "This file changed on disk. Reopen it before saving your changes.",
             Self::SaveFailed => "Could not save this file. Your edits are still open; check folder permissions and retry.",
-            Self::RecoveryBackup(path) => return write!(formatter, "The save could not finish. Keep your edits open; the original file's recovery copy is at {}.", path.display()),
+            Self::RecoveryBackup(path) => return write!(
+                formatter,
+                "The save could not finish. Keep your edits open; the original file's recovery copy is at {}.",
+                path.display()
+            ),
         })
     }
 }
 
 impl std::error::Error for FileError {}
 
-fn confined_path(root: &Path, path: &Path) -> Result<PathBuf, FileError> {
-    let root = fs::canonicalize(root).map_err(|_| FileError::Unavailable)?;
+fn confined_in(canonical_root: &Path, path: &Path) -> Result<PathBuf, FileError> {
     let path = fs::canonicalize(path).map_err(|_| FileError::Unavailable)?;
-    if !path.starts_with(&root) {
+    if !path.starts_with(canonical_root) {
         return Err(FileError::OutsideProject);
     }
     Ok(path)
 }
 
-fn read_sorted_directory(path: &Path) -> Result<DirectoryListing, FileError> {
+fn confined_path(root: &Path, path: &Path) -> Result<PathBuf, FileError> {
+    confined_in(
+        &fs::canonicalize(root).map_err(|_| FileError::Unavailable)?,
+        path,
+    )
+}
+
+fn read_directory_raw(path: &Path) -> Result<(Vec<(DirectoryEntry, String)>, bool), FileError> {
     let directory = fs::read_dir(path).map_err(|_| FileError::Unavailable)?;
-    let mut keyed = Vec::new();
-    let mut truncated = false;
+    let (mut keyed, mut truncated) = (Vec::new(), false);
     for entry in directory {
         if keyed.len() == MAX_DIRECTORY_ENTRIES {
             truncated = true;
@@ -162,29 +169,56 @@ fn read_sorted_directory(path: &Path) -> Result<DirectoryListing, FileError> {
             lower,
         ));
     }
-    keyed.sort_by(|(left, left_lower), (right, right_lower)| {
-        right
-            .is_dir
-            .cmp(&left.is_dir)
-            .then_with(|| left_lower.cmp(right_lower))
-            .then_with(|| left.name.cmp(&right.name))
-    });
-    let entries = keyed.into_iter().map(|(entry, _)| entry).collect();
-    Ok(DirectoryListing { entries, truncated })
+    Ok((keyed, truncated))
 }
 
-pub(crate) fn list_directory(root: &Path, path: &Path) -> Result<DirectoryListing, FileError> {
-    // Tree traversal never follows directory links, including links whose target
-    // currently happens to be inside the project.
-    let metadata = fs::symlink_metadata(path).map_err(|_| FileError::Unavailable)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+fn sort_keyed(keyed: &mut [(DirectoryEntry, String)]) {
+    keyed.sort_by(|(l, ll), (r, rl)| {
+        r.is_dir
+            .cmp(&l.is_dir)
+            .then_with(|| ll.cmp(rl))
+            .then_with(|| l.name.cmp(&r.name))
+    });
+}
+
+fn list_directory_in(canonical_root: &Path, path: &Path) -> Result<DirectoryListing, FileError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| FileError::Unavailable)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(FileError::NotDirectory);
     }
-    let path = confined_path(root, path)?;
-    read_sorted_directory(&path)
+    let (mut keyed, truncated) = read_directory_raw(&confined_in(canonical_root, path)?)?;
+    sort_keyed(&mut keyed);
+    Ok(DirectoryListing {
+        entries: keyed.into_iter().map(|(e, _)| e).collect(),
+        truncated,
+    })
 }
 
-/// Identify the project from local manifests on a worker.
+#[cfg(test)]
+pub(crate) fn list_directory(root: &Path, path: &Path) -> Result<DirectoryListing, FileError> {
+    list_directory_in(
+        &fs::canonicalize(root).map_err(|_| FileError::Unavailable)?,
+        path,
+    )
+}
+
+/// Canonicalizes `root` once and reads every requested directory in a single worker pass.
+pub(crate) fn list_directories_batch(
+    root: &Path,
+    paths: &[PathBuf],
+) -> Vec<(PathBuf, Result<DirectoryListing, FileError>)> {
+    let Ok(canonical_root) = fs::canonicalize(root) else {
+        return paths
+            .iter()
+            .map(|p| (p.clone(), Err(FileError::Unavailable)))
+            .collect();
+    };
+    paths
+        .iter()
+        .map(|p| (p.clone(), list_directory_in(&canonical_root, p)))
+        .collect()
+}
+
 pub(crate) fn project_kind(root: &Path) -> Option<&'static str> {
     if root.join("Cargo.toml").is_file() {
         return Some("Rust");
@@ -193,16 +227,19 @@ pub(crate) fn project_kind(root: &Path) -> Option<&'static str> {
         return Some("Laravel");
     }
     if let Ok(bytes) = read_bounded(&root.join("package.json"))
-        && let Ok(package) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Ok(pkg) = serde_json::from_slice::<serde_json::Value>(&bytes)
     {
-        if package
-            .get("dependencies")
-            .and_then(|deps| deps.get("expo"))
-            .is_some()
-        {
-            return Some("Expo");
-        }
-        return Some("JavaScript");
+        return Some(
+            if pkg
+                .get("dependencies")
+                .and_then(|d| d.get("expo"))
+                .is_some()
+            {
+                "Expo"
+            } else {
+                "JavaScript"
+            },
+        );
     }
     if root.join("pyproject.toml").is_file() {
         return Some("Python");
@@ -213,8 +250,7 @@ pub(crate) fn project_kind(root: &Path) -> Option<&'static str> {
     None
 }
 
-/// Directories skipped during interactive filename filtering unless the query names them.
-fn should_skip_filter_dir(name: &str, query: &str) -> bool {
+fn should_skip_filter_dir(lower_name: &str, query: &str) -> bool {
     const IGNORED: &[&str] = &[
         ".git",
         "target",
@@ -225,100 +261,95 @@ fn should_skip_filter_dir(name: &str, query: &str) -> bool {
     ];
     IGNORED
         .iter()
-        .any(|dir| name.eq_ignore_ascii_case(dir) && !query.contains(dir))
+        .any(|dir| lower_name == *dir && !query.contains(dir))
 }
 
-/// Search filenames off the event loop using BFS so shallow matches surface first.
-/// Keeps ancestors, never follows links, and canonicalizes the project root once.
+/// Unsorted BFS filename search that sorts only retained children at the end.
 pub(crate) fn filter_files(
     root: &Path,
     query: &str,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &AtomicBool,
 ) -> Result<DirectoryListing, FileError> {
-    use std::collections::{HashMap, HashSet, VecDeque};
-    let root_meta = fs::symlink_metadata(root).map_err(|_| FileError::Unavailable)?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+    let meta = fs::symlink_metadata(root).map_err(|_| FileError::Unavailable)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(FileError::NotDirectory);
     }
-    let canonical_root = confined_path(root, root)?;
-    let display_root = super::paths::without_windows_verbatim_prefix(&canonical_root);
+    let display_root = super::paths::without_windows_verbatim_prefix(&confined_path(root, root)?);
     let query = query.trim().to_lowercase().replace('\\', "/");
-    let mut pending = VecDeque::from([display_root.clone()]);
-    let mut directories = HashMap::new();
-    let mut retained = HashSet::new();
-    let mut visited = 0;
-    let mut matches = 0;
-    let mut truncated = false;
-    while let Some(path) = pending.pop_front() {
+    let mut pending = VecDeque::from([(display_root.clone(), String::new())]);
+    let (mut directories, mut retained) = (HashMap::new(), HashSet::new());
+    let (mut visited, mut matches, mut truncated) = (0, 0, false);
+    while let Some((path, prefix)) = pending.pop_front() {
         if cancel.load(Ordering::Acquire) {
             return Ok(DirectoryListing {
                 entries: Vec::new(),
                 truncated: false,
             });
         }
-        let listing = match read_sorted_directory(&path) {
-            Ok(listing) => listing,
+        let (keyed, dir_truncated) = match read_directory_raw(&path) {
+            Ok(raw) => raw,
             Err(error) if path == display_root => return Err(error),
             Err(_) => {
                 truncated = true;
                 continue;
             }
         };
-        truncated |= listing.truncated;
-        for entry in &listing.entries {
+        truncated |= dir_truncated;
+        for (entry, lower) in &keyed {
             visited += 1;
             if visited > 20_000 || matches >= MAX_DIRECTORY_ENTRIES {
                 truncated = true;
                 break;
             }
-            let relative = entry
-                .path
-                .strip_prefix(&display_root)
-                .unwrap_or(&entry.path);
-            if relative
-                .to_string_lossy()
-                .replace('\\', "/")
-                .to_lowercase()
-                .contains(&query)
-            {
+            let rel_lower = if prefix.is_empty() {
+                Cow::Borrowed(lower.as_str())
+            } else {
+                let mut combined = String::with_capacity(prefix.len() + 1 + lower.len());
+                combined.push_str(&prefix);
+                combined.push('/');
+                combined.push_str(lower);
+                Cow::Owned(combined)
+            };
+            if rel_lower.contains(&query) {
                 matches += 1;
                 let mut ancestor = Some(entry.path.as_path());
-                while let Some(path) = ancestor {
-                    if path == display_root {
+                while let Some(dir) = ancestor {
+                    if dir == display_root || !retained.insert(dir.to_path_buf()) {
                         break;
                     }
-                    retained.insert(path.to_path_buf());
-                    ancestor = path.parent();
+                    ancestor = dir.parent();
                 }
             }
-            if entry.is_dir && !entry.is_symlink && !should_skip_filter_dir(&entry.name, &query) {
-                pending.push_back(entry.path.clone());
+            if entry.is_dir && !entry.is_symlink && !should_skip_filter_dir(lower, &query) {
+                pending.push_back((entry.path.clone(), rel_lower.into_owned()));
             }
         }
-        directories.insert(path, listing.entries);
+        directories.insert(path, keyed);
         if visited > 20_000 || matches >= MAX_DIRECTORY_ENTRIES {
             break;
         }
     }
     fn append(
         path: &Path,
-        directories: &HashMap<PathBuf, Vec<DirectoryEntry>>,
+        directories: &mut HashMap<PathBuf, Vec<(DirectoryEntry, String)>>,
         retained: &HashSet<PathBuf>,
         output: &mut Vec<DirectoryEntry>,
     ) {
-        if let Some(entries) = directories.get(path) {
-            for entry in entries {
-                if retained.contains(&entry.path) {
-                    output.push(entry.clone());
-                    if entry.is_dir {
-                        append(&entry.path, directories, retained, output);
-                    }
-                }
+        let Some(mut entries) = directories.remove(path) else {
+            return;
+        };
+        entries.retain(|(entry, _)| retained.contains(&entry.path));
+        sort_keyed(&mut entries);
+        for (entry, _) in entries {
+            let child = entry.is_dir.then(|| entry.path.clone());
+            output.push(entry);
+            if let Some(child) = child {
+                append(&child, directories, retained, output);
             }
         }
     }
-    let mut entries = Vec::new();
-    append(&display_root, &directories, &retained, &mut entries);
+    let mut entries = Vec::with_capacity(retained.len());
+    append(&display_root, &mut directories, &retained, &mut entries);
     Ok(DirectoryListing { entries, truncated })
 }
 
@@ -327,21 +358,24 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, FileError> {
 }
 
 fn read_limited(path: &Path, max_bytes: usize, too_large: FileError) -> Result<Vec<u8>, FileError> {
-    if !fs::metadata(path)
-        .map_err(|_| FileError::Unavailable)?
-        .is_file()
-    {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => {
+            return Err(if fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+                FileError::NotFile
+            } else {
+                FileError::Unavailable
+            });
+        }
+    };
+    let meta = file.metadata().map_err(|_| FileError::Unavailable)?;
+    if !meta.is_file() {
         return Err(FileError::NotFile);
     }
-    let file = fs::File::open(path).map_err(|_| FileError::Unavailable)?;
-    let metadata = file.metadata().map_err(|_| FileError::Unavailable)?;
-    if !metadata.is_file() {
-        return Err(FileError::NotFile);
+    if meta.len() > max_bytes as u64 {
+        return Err(too_large);
     }
-    if metadata.len() > max_bytes as u64 {
-        return Err(too_large.clone());
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| FileError::Unavailable)?;
@@ -354,19 +388,15 @@ fn read_limited(path: &Path, max_bytes: usize, too_large: FileError) -> Result<V
 pub(crate) fn load_image_file(root: &Path, path: &Path) -> Result<ImageSnapshot, FileError> {
     let path = confined_path(root, path)?;
     let bytes = read_limited(&path, MAX_IMAGE_BYTES, FileError::ImageTooLarge)?;
-    if bytes.is_empty() {
-        return Err(FileError::NotImage);
-    }
-    let Some(format) = detect_image(&bytes) else {
+    let Some(format) = (!bytes.is_empty()).then(|| detect_image(&bytes)).flatten() else {
         return Err(FileError::NotImage);
     };
     let (width, height) = match image_dimensions(&bytes, format) {
-        Some((width, height)) => {
-            let pixels = u64::from(width).saturating_mul(u64::from(height));
-            if width == 0 || height == 0 || pixels > MAX_IMAGE_PIXELS {
+        Some((w, h)) => {
+            if w == 0 || h == 0 || u64::from(w).saturating_mul(u64::from(h)) > MAX_IMAGE_PIXELS {
                 return Err(FileError::ImageTooLarge);
             }
-            (Some(width), Some(height))
+            (Some(w), Some(h))
         }
         None => (None, None),
     };
@@ -379,163 +409,139 @@ pub(crate) fn load_image_file(root: &Path, path: &Path) -> Result<ImageSnapshot,
     })
 }
 
-fn detect_image(bytes: &[u8]) -> Option<ImageKind> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Some(ImageKind::Png);
+fn detect_image(b: &[u8]) -> Option<ImageKind> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(ImageKind::Png)
+    } else if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(ImageKind::Jpeg)
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some(ImageKind::Gif)
+    } else if b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
+        Some(ImageKind::Webp)
+    } else if b.starts_with(b"BM") {
+        Some(ImageKind::Bmp)
+    } else if b.starts_with(b"II*\0") || b.starts_with(b"MM\0*") {
+        Some(ImageKind::Tiff)
+    } else {
+        None
     }
-    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        return Some(ImageKind::Jpeg);
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some(ImageKind::Gif);
-    }
-    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        return Some(ImageKind::Webp);
-    }
-    if bytes.starts_with(b"BM") {
-        return Some(ImageKind::Bmp);
-    }
-    if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
-        return Some(ImageKind::Tiff);
-    }
-    None
 }
 
-fn image_dimensions(bytes: &[u8], format: ImageKind) -> Option<(u32, u32)> {
+fn image_dimensions(b: &[u8], format: ImageKind) -> Option<(u32, u32)> {
     match format {
-        ImageKind::Png => png_dimensions(bytes),
-        ImageKind::Jpeg => jpeg_dimensions(bytes),
-        ImageKind::Gif => gif_dimensions(bytes),
-        ImageKind::Webp => webp_dimensions(bytes),
-        ImageKind::Bmp => bmp_dimensions(bytes),
+        ImageKind::Png => (b.len() >= 24 && &b[12..16] == b"IHDR").then(|| {
+            (
+                u32::from_be_bytes(b[16..20].try_into().unwrap()),
+                u32::from_be_bytes(b[20..24].try_into().unwrap()),
+            )
+        }),
+        ImageKind::Jpeg => jpeg_dimensions(b),
+        ImageKind::Gif => (b.len() >= 10).then(|| {
+            (
+                u16::from_le_bytes([b[6], b[7]]) as u32,
+                u16::from_le_bytes([b[8], b[9]]) as u32,
+            )
+        }),
+        ImageKind::Webp => webp_dimensions(b),
+        ImageKind::Bmp => (b.len() >= 26)
+            .then(|| {
+                let w = i32::from_le_bytes(b[18..22].try_into().unwrap());
+                let h = i32::from_le_bytes(b[22..26].try_into().unwrap());
+                (w > 0).then_some((w as u32, h.unsigned_abs()))
+            })
+            .flatten(),
         ImageKind::Tiff => None,
     }
 }
 
-fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
-        return None;
-    }
-    Some((
-        u32::from_be_bytes(bytes[16..20].try_into().ok()?),
-        u32::from_be_bytes(bytes[20..24].try_into().ok()?),
-    ))
-}
-
 fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+    if bytes.len() < 4 || !bytes.starts_with(&[0xFF, 0xD8]) {
         return None;
     }
-    let mut index = 2;
-    while index + 1 < bytes.len() {
-        if bytes[index] != 0xFF {
+    let mut i = 2;
+    while i + 1 < bytes.len() {
+        if bytes[i] != 0xFF {
             return None;
         }
-        while index < bytes.len() && bytes[index] == 0xFF {
-            index += 1;
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
         }
-        if index >= bytes.len() {
+        if i >= bytes.len() {
             return None;
         }
-        let marker = bytes[index];
-        index += 1;
+        let marker = bytes[i];
+        i += 1;
         if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) {
             continue;
         }
-        if index + 1 >= bytes.len() {
+        if i + 1 >= bytes.len() {
             return None;
         }
-        let length = u16::from_be_bytes([bytes[index], bytes[index + 1]]) as usize;
-        if length < 2 || index + length > bytes.len() {
+        let len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if len < 2 || i + len > bytes.len() {
             return None;
         }
-        if matches!(
-            marker,
-            0xC0 | 0xC1
-                | 0xC2
-                | 0xC3
-                | 0xC5
-                | 0xC6
-                | 0xC7
-                | 0xC9
-                | 0xCA
-                | 0xCB
-                | 0xCD
-                | 0xCE
-                | 0xCF
-        ) && length >= 7
-        {
-            let height = u16::from_be_bytes([bytes[index + 3], bytes[index + 4]]) as u32;
-            let width = u16::from_be_bytes([bytes[index + 5], bytes[index + 6]]) as u32;
-            return Some((width, height));
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) && len >= 7 {
+            return Some((
+                u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32,
+                u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32,
+            ));
         }
-        index += length;
+        i += len;
     }
     None
 }
 
-fn gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 10 {
+fn webp_dimensions(b: &[u8]) -> Option<(u32, u32)> {
+    if b.len() < 30 || !b.starts_with(b"RIFF") || &b[8..12] != b"WEBP" {
         return None;
     }
-    Some((
-        u16::from_le_bytes(bytes[6..8].try_into().ok()?) as u32,
-        u16::from_le_bytes(bytes[8..10].try_into().ok()?) as u32,
-    ))
-}
-
-fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 30 || !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
-        return None;
-    }
-    match &bytes[12..16] {
+    match &b[12..16] {
         b"VP8X" => Some((
-            1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]),
-            1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]),
+            1 + u32::from_le_bytes([b[24], b[25], b[26], 0]),
+            1 + u32::from_le_bytes([b[27], b[28], b[29], 0]),
         )),
-        b"VP8 " if bytes[23..26] == [0x9D, 0x01, 0x2A] => Some((
-            u16::from_le_bytes([bytes[26], bytes[27]]) as u32 & 0x3FFF,
-            u16::from_le_bytes([bytes[28], bytes[29]]) as u32 & 0x3FFF,
+        b"VP8 " if b[23..26] == [0x9D, 0x01, 0x2A] => Some((
+            u16::from_le_bytes([b[26], b[27]]) as u32 & 0x3FFF,
+            u16::from_le_bytes([b[28], b[29]]) as u32 & 0x3FFF,
         )),
-        b"VP8L" if bytes[20] == 0x2F => {
-            let bits = u32::from_le_bytes(bytes[21..25].try_into().ok()?);
+        b"VP8L" if b[20] == 0x2F => {
+            let bits = u32::from_le_bytes(b[21..25].try_into().ok()?);
             Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
         }
         _ => None,
     }
 }
 
-fn bmp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 26 {
-        return None;
+fn normalize_newlines(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
     }
-    let width = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
-    let height = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
-    if width <= 0 {
-        return None;
-    }
-    Some((width as u32, height.unsigned_abs()))
 }
 
 fn snapshot(path: PathBuf, bytes: Vec<u8>) -> Result<FileSnapshot, FileError> {
     let bom = bytes.starts_with(b"\xef\xbb\xbf");
-    let content = if bom { &bytes[3..] } else { &bytes[..] };
-    let text = std::str::from_utf8(content).map_err(|_| FileError::NotText)?;
-    if text.chars().any(|character| {
-        character.is_control() && !matches!(character, '\n' | '\r' | '\t' | '\u{c}')
-    }) {
+    let text = std::str::from_utf8(if bom { &bytes[3..] } else { &bytes })
+        .map_err(|_| FileError::NotText)?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t' | '\u{c}'))
+    {
         return Err(FileError::NotText);
     }
-    let line_ending = text.find('\n').map_or(LineEnding::Lf, |index| {
-        if index > 0 && text.as_bytes()[index - 1] == b'\r' {
+    let line_ending = text.find('\n').map_or(LineEnding::Lf, |i| {
+        if i > 0 && text.as_bytes()[i - 1] == b'\r' {
             LineEnding::CrLf
         } else {
             LineEnding::Lf
         }
     });
+    let normalized = normalize_newlines(text).into_owned();
     Ok(FileSnapshot {
         path: super::paths::without_windows_verbatim_prefix(&path),
-        text: text.replace("\r\n", "\n"),
+        text: normalized,
         baseline: bytes,
         line_ending,
         bom,
@@ -551,23 +557,21 @@ fn encode_text(previous: &FileSnapshot, text: &str) -> Result<Vec<u8>, FileError
     if text.len() > MAX_TEXT_BYTES {
         return Err(FileError::TooLarge);
     }
-    let normalized = text.replace("\r\n", "\n");
-    if normalized == previous.text {
+    let normalized = normalize_newlines(text);
+    if normalized.as_ref() == previous.text {
         return Ok(previous.baseline.clone());
     }
     let mut bytes = Vec::with_capacity(normalized.len().min(MAX_TEXT_BYTES));
     if previous.bom {
         bytes.extend_from_slice(b"\xef\xbb\xbf");
     }
-    // Keep each existing line separator, including mixed-ending files. Newly
-    // inserted trailing lines use the file's original default separator.
     let mut separators = previous
         .baseline
         .iter()
         .enumerate()
-        .filter(|&(_, byte)| *byte == b'\n')
-        .map(|(index, _)| {
-            if index > 0 && previous.baseline[index - 1] == b'\r' {
+        .filter(|&(_, b)| *b == b'\n')
+        .map(|(i, _)| {
+            if i > 0 && previous.baseline[i - 1] == b'\r' {
                 LineEnding::CrLf
             } else {
                 LineEnding::Lf
@@ -589,11 +593,47 @@ struct TemporaryFile {
     path: PathBuf,
     remove_on_drop: bool,
 }
-
 impl Drop for TemporaryFile {
     fn drop(&mut self) {
         if self.remove_on_drop {
             let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn create_temp_file(
+    destination: &Path,
+    suffix: &str,
+) -> Result<(TemporaryFile, fs::File), FileError> {
+    let parent = destination.parent().ok_or(FileError::SaveFailed)?;
+    let filename = destination.file_name().ok_or(FileError::SaveFailed)?;
+    loop {
+        let mut name = filename.to_os_string();
+        name.push(format!(
+            ".zeod-{}-{}.{suffix}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let candidate = parent.join(name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                return Ok((
+                    TemporaryFile {
+                        path: candidate,
+                        remove_on_drop: true,
+                    },
+                    file,
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(FileError::SaveFailed),
         }
     }
 }
@@ -607,7 +647,7 @@ fn replace_preserving_permissions(
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
 
-    let wide_path = |path: &Path| -> Result<Vec<u16>, FileError> {
+    let wide = |path: &Path| -> Result<Vec<u16>, FileError> {
         let mut encoded: Vec<u16> = path.as_os_str().encode_wide().collect();
         if encoded.contains(&0) {
             return Err(FileError::SaveFailed);
@@ -615,37 +655,14 @@ fn replace_preserving_permissions(
         encoded.push(0);
         Ok(encoded)
     };
-    let replacement_wide = wide_path(replacement)?;
-    let destination_wide = wide_path(destination)?;
-    let parent = destination.parent().ok_or(FileError::SaveFailed)?;
-    let filename = destination.file_name().ok_or(FileError::SaveFailed)?;
-    let mut backup = loop {
-        let mut name = filename.to_os_string();
-        name.push(format!(
-            ".zeod-{}-{}.backup",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        let path = parent.join(name);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => {
-                drop(file);
-                break TemporaryFile {
-                    path,
-                    remove_on_drop: true,
-                };
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return Err(FileError::SaveFailed),
-        }
-    };
-    let backup_wide = wide_path(&backup.path)?;
+    let (replacement_wide, destination_wide) = (wide(replacement)?, wide(destination)?);
+    let (mut backup, file) = create_temp_file(destination, "backup")?;
+    drop(file);
+    let backup_wide = wide(&backup.path)?;
     if read_bounded(destination)? != baseline {
         return Err(FileError::Conflict);
     }
-    // SAFETY: Every path buffer is NUL-terminated, has no interior NUL, and
-    // stays alive for this synchronous call. Optional/reserved pointers are
-    // null. Flags zero requires Windows to preserve the original ACL and attributes.
+    // SAFETY: NUL-terminated wide buffers live for the call; flags=0 preserves ACLs/attributes.
     let replaced = unsafe {
         ReplaceFileW(
             destination_wide.as_ptr(),
@@ -659,13 +676,10 @@ fn replace_preserving_permissions(
     if replaced != 0 {
         return Ok(());
     }
-    if read_bounded(destination).is_ok_and(|bytes| bytes == baseline) {
+    if read_bounded(destination).is_ok_and(|b| b == baseline) {
         return Err(FileError::SaveFailed);
     }
-    // ReplaceFile can move the original to its backup before a later failure.
-    // A hard link restores that exact original without overwriting any new file
-    // that another process may already have created at the destination.
-    if read_bounded(&backup.path).is_ok_and(|bytes| bytes == baseline)
+    if read_bounded(&backup.path).is_ok_and(|b| b == baseline)
         && fs::hard_link(&backup.path, destination).is_ok()
     {
         return Err(FileError::SaveFailed);
@@ -685,60 +699,30 @@ pub(crate) fn save_text_file(
     if read_bounded(&path)? != previous.baseline {
         return Err(FileError::Conflict);
     }
-    let bytes = encode_text(previous, text)?;
-    let updated = snapshot(path.clone(), bytes.clone())?;
-    if bytes == previous.baseline {
+    let updated = snapshot(path.clone(), encode_text(previous, text)?)?;
+    if updated.baseline == previous.baseline {
         return Ok(updated);
     }
-    let metadata = fs::metadata(&path).map_err(|_| FileError::Unavailable)?;
-    if metadata.permissions().readonly() {
+    let meta = fs::metadata(&path).map_err(|_| FileError::Unavailable)?;
+    if meta.permissions().readonly() {
         return Err(FileError::ReadOnly);
     }
-    let parent = path.parent().ok_or(FileError::SaveFailed)?;
-    let name = path.file_name().ok_or(FileError::SaveFailed)?;
-    let (temporary, mut file) = loop {
-        let mut name = name.to_os_string();
-        name.push(format!(
-            ".zeod-{}-{}.tmp",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        let candidate = parent.join(name);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&candidate) {
-            Ok(file) => {
-                break (
-                    TemporaryFile {
-                        path: candidate,
-                        remove_on_drop: true,
-                    },
-                    file,
-                );
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return Err(FileError::SaveFailed),
-        }
-    };
-    file.write_all(&bytes).map_err(|_| FileError::SaveFailed)?;
+    let (temporary, mut file) = create_temp_file(&path, "tmp")?;
+    file.write_all(&updated.baseline)
+        .map_err(|_| FileError::SaveFailed)?;
     file.sync_all().map_err(|_| FileError::SaveFailed)?;
-    file.set_permissions(metadata.permissions())
+    file.set_permissions(meta.permissions())
         .map_err(|_| FileError::SaveFailed)?;
     drop(file);
-    // Recheck after preparing the replacement, keeping the last valid file on
-    // conflict or rename failure instead of removing it first.
-    if read_bounded(&path)? != previous.baseline {
-        return Err(FileError::Conflict);
-    }
     #[cfg(windows)]
     replace_preserving_permissions(&temporary.path, &path, &previous.baseline)?;
     #[cfg(not(windows))]
-    fs::rename(&temporary.path, &path).map_err(|_| FileError::SaveFailed)?;
+    {
+        if read_bounded(&path)? != previous.baseline {
+            return Err(FileError::Conflict);
+        }
+        fs::rename(&temporary.path, &path).map_err(|_| FileError::SaveFailed)?;
+    }
     Ok(updated)
 }
 
@@ -747,7 +731,6 @@ mod tests {
     use super::*;
 
     struct TestDirectory(PathBuf);
-
     impl TestDirectory {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
@@ -759,7 +742,6 @@ mod tests {
             Self(path)
         }
     }
-
     impl Drop for TestDirectory {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
@@ -775,14 +757,13 @@ mod tests {
         fs::write(root.join("src/views/terminal.rs"), "fixture").unwrap();
         fs::write(root.join("src/views/project.rs"), "fixture").unwrap();
         fs::write(root.join("docs/guide.md"), "fixture").unwrap();
-        let cancellation = std::sync::atomic::AtomicBool::new(false);
-        let listing = filter_files(&root, "terminal.rs", &cancellation).unwrap();
+        let cancel = AtomicBool::new(false);
+        let listing = filter_files(&root, "terminal.rs", &cancel).unwrap();
         let names: Vec<_> = listing
             .entries
             .iter()
-            .map(|entry| {
-                entry
-                    .path
+            .map(|e| {
+                e.path
                     .strip_prefix(&root)
                     .unwrap()
                     .to_string_lossy()
@@ -792,14 +773,14 @@ mod tests {
         assert_eq!(names, ["src", "src/views", "src/views/terminal.rs"]);
         assert!(!listing.truncated);
         assert!(
-            filter_files(&root, "no-match", &cancellation)
+            filter_files(&root, "no-match", &cancel)
                 .unwrap()
                 .entries
                 .is_empty()
         );
-        cancellation.store(true, Ordering::Release);
+        cancel.store(true, Ordering::Release);
         assert!(
-            filter_files(&root, "terminal", &cancellation)
+            filter_files(&root, "terminal", &cancel)
                 .unwrap()
                 .entries
                 .is_empty()
@@ -817,18 +798,19 @@ mod tests {
             listing
                 .entries
                 .iter()
-                .map(|entry| entry.name.as_str())
+                .map(|e| e.name.as_str())
                 .collect::<Vec<_>>(),
             ["B-folder", "z-folder", "a.txt"]
         );
-        assert!(!listing.truncated);
-        assert!(listing.entries.iter().all(|entry| entry.path.is_absolute()));
-        for index in 0..MAX_DIRECTORY_ENTRIES {
-            fs::write(root.0.join(format!("extra-{index}")), b"").unwrap();
+        assert!(!listing.truncated && listing.entries.iter().all(|e| e.path.is_absolute()));
+        for i in 0..MAX_DIRECTORY_ENTRIES {
+            fs::write(root.0.join(format!("extra-{i}")), b"").unwrap();
         }
         let listing = list_directory(&root.0, &root.0).unwrap();
-        assert_eq!(listing.entries.len(), MAX_DIRECTORY_ENTRIES);
-        assert!(listing.truncated);
+        assert_eq!(
+            (listing.entries.len(), listing.truncated),
+            (MAX_DIRECTORY_ENTRIES, true)
+        );
     }
 
     #[test]
@@ -836,17 +818,20 @@ mod tests {
         let root = TestDirectory::new();
         let path = root.0.join("text.txt");
         fs::write(&path, b"\xef\xbb\xbfone\r\ntwo\r\n").unwrap();
-        let original = load_text_file(&root.0, &path).unwrap();
-        assert_eq!(original.text, "one\ntwo\n");
-        assert!(original.bom);
-        assert_eq!(original.line_ending, LineEnding::CrLf);
-        let saved = save_text_file(&root.0, &original, "one\nchanged\nthree\n").unwrap();
+        let orig = load_text_file(&root.0, &path).unwrap();
+        assert_eq!(
+            (orig.text.as_str(), orig.bom, orig.line_ending),
+            ("one\ntwo\n", true, LineEnding::CrLf)
+        );
+        let saved = save_text_file(&root.0, &orig, "one\nchanged\nthree\n").unwrap();
         assert_eq!(
             fs::read(&path).unwrap(),
             b"\xef\xbb\xbfone\r\nchanged\r\nthree\r\n"
         );
-        assert_eq!(saved.text, "one\nchanged\nthree\n");
-        assert_eq!(saved.baseline, fs::read(&path).unwrap());
+        assert_eq!(
+            (saved.text.as_str(), saved.baseline),
+            ("one\nchanged\nthree\n", fs::read(&path).unwrap())
+        );
         assert!(!fs::metadata(&path).unwrap().permissions().readonly());
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
     }
@@ -856,14 +841,16 @@ mod tests {
         let root = TestDirectory::new();
         let path = root.0.join("text.txt");
         fs::write(&path, b"original\n").unwrap();
-        let original = load_text_file(&root.0, &path).unwrap();
+        let orig = load_text_file(&root.0, &path).unwrap();
         fs::write(&path, b"external\n").unwrap();
         assert_eq!(
-            save_text_file(&root.0, &original, "my edit\n"),
+            save_text_file(&root.0, &orig, "my edit\n"),
             Err(FileError::Conflict)
         );
-        assert_eq!(fs::read(path).unwrap(), b"external\n");
-        assert_eq!(original.text, "original\n");
+        assert_eq!(
+            (fs::read(path).unwrap(), orig.text.as_str()),
+            (b"external\n".to_vec(), "original\n")
+        );
     }
 
     #[test]
@@ -874,20 +861,21 @@ mod tests {
             fs::write(&path, content).unwrap();
             assert_eq!(load_text_file(&root.0, &path), Err(FileError::NotText));
         }
-        let file = fs::File::create(&path).unwrap();
-        file.set_len(MAX_TEXT_BYTES as u64 + 1).unwrap();
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_TEXT_BYTES as u64 + 1)
+            .unwrap();
         assert_eq!(load_text_file(&root.0, &path), Err(FileError::TooLarge));
     }
 
     #[test]
     fn image_paths_cover_supported_raster_extensions() {
-        assert!(is_image_path(Path::new("photo.PNG")));
-        assert!(is_image_path(Path::new("a.JPEG")));
-        assert!(is_image_path(Path::new(r"C:\assets\icon.webp")));
-        assert!(is_image_path(Path::new("tile.tif")));
-        assert!(!is_image_path(Path::new("icon.svg")));
-        assert!(!is_image_path(Path::new("notes.txt")));
-        assert!(!is_image_path(Path::new("archive.tar.gz")));
+        for ok in ["photo.PNG", "a.JPEG", r"C:\assets\icon.webp", "tile.tif"] {
+            assert!(is_image_path(Path::new(ok)));
+        }
+        for bad in ["icon.svg", "notes.txt", "archive.tar.gz"] {
+            assert!(!is_image_path(Path::new(bad)));
+        }
     }
 
     #[test]
@@ -896,17 +884,23 @@ mod tests {
         let png = root.0.join("pixel.png");
         fs::write(&png, TINY_PNG).unwrap();
         let loaded = load_image_file(&root.0, &png).unwrap();
-        assert_eq!(loaded.format, ImageKind::Png);
-        assert_eq!(loaded.width, Some(1));
-        assert_eq!(loaded.height, Some(1));
-        assert_eq!(loaded.bytes, TINY_PNG);
+        assert_eq!(
+            (
+                loaded.format,
+                loaded.width,
+                loaded.height,
+                loaded.bytes.as_slice()
+            ),
+            (ImageKind::Png, Some(1), Some(1), TINY_PNG)
+        );
 
         let jpeg = root.0.join("photo.jpg");
         fs::write(&jpeg, jpeg_sof0(1920, 1080)).unwrap();
         let loaded = load_image_file(&root.0, &jpeg).unwrap();
-        assert_eq!(loaded.format, ImageKind::Jpeg);
-        assert_eq!(loaded.width, Some(1920));
-        assert_eq!(loaded.height, Some(1080));
+        assert_eq!(
+            (loaded.format, loaded.width, loaded.height),
+            (ImageKind::Jpeg, Some(1920), Some(1080))
+        );
 
         let gif = root.0.join("loop.gif");
         let mut gif_bytes = b"GIF89a".to_vec();
@@ -915,8 +909,10 @@ mod tests {
         gif_bytes.extend_from_slice(&[0, 0, 0]);
         fs::write(&gif, &gif_bytes).unwrap();
         let loaded = load_image_file(&root.0, &gif).unwrap();
-        assert_eq!(loaded.format, ImageKind::Gif);
-        assert_eq!((loaded.width, loaded.height), (Some(320), Some(240)));
+        assert_eq!(
+            (loaded.format, loaded.width, loaded.height),
+            (ImageKind::Gif, Some(320), Some(240))
+        );
 
         fs::write(root.0.join("notes.png"), b"not an image").unwrap();
         assert_eq!(
@@ -932,8 +928,10 @@ mod tests {
         );
 
         let oversized = root.0.join("oversized.png");
-        let file = fs::File::create(&oversized).unwrap();
-        file.set_len(MAX_IMAGE_BYTES as u64 + 1).unwrap();
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len(MAX_IMAGE_BYTES as u64 + 1)
+            .unwrap();
         assert_eq!(
             load_image_file(&root.0, &oversized),
             Err(FileError::ImageTooLarge)
@@ -969,15 +967,14 @@ mod tests {
         let root = TestDirectory::new();
         let path = root.0.join("text");
         fs::write(&path, b"one\r\ntwo\nthree").unwrap();
-        let original = load_text_file(&root.0, &path).unwrap();
-        save_text_file(&root.0, &original, "changed\ntwo\nthree").unwrap();
+        let orig = load_text_file(&root.0, &path).unwrap();
+        save_text_file(&root.0, &orig, "changed\ntwo\nthree").unwrap();
         assert_eq!(fs::read(path).unwrap(), b"changed\r\ntwo\nthree");
     }
 
     #[test]
     fn paths_outside_the_project_are_rejected() {
-        let root = TestDirectory::new();
-        let outside = TestDirectory::new();
+        let (root, outside) = (TestDirectory::new(), TestDirectory::new());
         let path = outside.0.join("text");
         fs::write(&path, b"outside").unwrap();
         assert_eq!(
@@ -996,11 +993,17 @@ mod tests {
         let root = TestDirectory::new();
         let path = root.0.join("original.txt");
         fs::write(&path, b"original").unwrap();
-        let result =
-            replace_preserving_permissions(&root.0.join("missing-replacement"), &path, b"original");
-        assert_eq!(result, Err(FileError::SaveFailed));
-        assert_eq!(fs::read(&path).unwrap(), b"original");
-        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+        assert_eq!(
+            replace_preserving_permissions(&root.0.join("missing-replacement"), &path, b"original"),
+            Err(FileError::SaveFailed)
+        );
+        assert_eq!(
+            (
+                fs::read(&path).unwrap(),
+                fs::read_dir(&root.0).unwrap().count()
+            ),
+            (b"original".to_vec(), 1)
+        );
     }
 
     #[cfg(unix)]
@@ -1011,8 +1014,8 @@ mod tests {
         let path = root.0.join("script");
         fs::write(&path, b"first\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
-        let original = load_text_file(&root.0, &path).unwrap();
-        save_text_file(&root.0, &original, "second\n").unwrap();
+        let orig = load_text_file(&root.0, &path).unwrap();
+        save_text_file(&root.0, &orig, "second\n").unwrap();
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o750
@@ -1023,8 +1026,7 @@ mod tests {
     #[test]
     fn symlink_directory_traversal_and_external_file_links_are_rejected() {
         use std::os::unix::fs::symlink;
-        let root = TestDirectory::new();
-        let outside = TestDirectory::new();
+        let (root, outside) = (TestDirectory::new(), TestDirectory::new());
         fs::write(outside.0.join("text"), b"outside").unwrap();
         symlink(&outside.0, root.0.join("folder-link")).unwrap();
         symlink(outside.0.join("text"), root.0.join("file-link")).unwrap();
@@ -1041,7 +1043,7 @@ mod tests {
                 .unwrap()
                 .entries
                 .iter()
-                .all(|entry| entry.is_symlink && !entry.is_dir)
+                .all(|e| e.is_symlink && !e.is_dir)
         );
     }
 }

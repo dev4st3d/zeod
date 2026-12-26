@@ -1,6 +1,10 @@
 use super::*;
 use crate::services::project_git::{GitLineStats, workflow::CommitDetails};
 use crate::views::commit_text;
+use crate::views::controls::{
+    ButtonVariant, OnClickIf, button, detail_text, icon_button, lazy_tooltip, pane_placeholder,
+    segmented_option, text_tooltip,
+};
 
 fn stats(value: Option<GitLineStats>) -> gpui::AnyElement {
     div()
@@ -11,22 +15,68 @@ fn stats(value: Option<GitLineStats>) -> gpui::AnyElement {
         .gap(px(5.0))
         .font_family(theme::mono())
         .text_size(px(10.0))
-        .when_some(value, |row, value| {
-            row.child(
+        .when_some(value, |r, v| {
+            r.child(
                 div()
                     .text_color(theme::success())
-                    .child(format!("+{}", value.additions)),
+                    .child(format!("+{}", v.additions)),
             )
             .child(
                 div()
                     .text_color(theme::error())
-                    .child(format!("−{}", value.deletions)),
+                    .child(format!("−{}", v.deletions)),
             )
         })
-        .when(value.is_none(), |row| {
-            row.child(div().text_color(theme::ash()).child("—"))
+        .when(value.is_none(), |r| {
+            r.child(div().text_color(theme::ash()).child("—"))
         })
         .into_any_element()
+}
+
+fn bar_btn(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    tip: &'static str,
+    variant: ButtonVariant,
+    height: f32,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    button(id, label, variant, height, 6.0, enabled)
+        .text_size(px(11.0))
+        .tooltip(text_tooltip(tip))
+}
+
+fn bar_icon(
+    id: &'static str,
+    icon: &'static str,
+    tip: &'static str,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    icon_button(id, icon, 14.0, 26.0, enabled).tooltip(text_tooltip(tip))
+}
+
+fn interactive_strip(
+    id: impl Into<gpui::ElementId>,
+    height: f32,
+    gap: f32,
+    bg: gpui::Rgba,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(height))
+        .w_full()
+        .min_w_0()
+        .px(px(16.0))
+        .flex()
+        .items_center()
+        .gap(px(gap))
+        .bg(bg)
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .tab_index(0)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::panel_hover()))
+        .focus_visible(|s| s.border_color(theme::focus()))
 }
 
 impl DiffView {
@@ -35,17 +85,17 @@ impl DiffView {
             return;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(commit.summary.id.clone()));
-        self.copied_hash = true;
-        self.copy_generation += 1;
-        let generation = self.copy_generation;
+        self.ui.copied_hash = true;
+        self.ui.copy_generation += 1;
+        let gen_id = self.ui.copy_generation;
         let timer = cx
             .background_executor()
             .timer(std::time::Duration::from_secs(2));
         cx.spawn(async move |view, cx| {
             timer.await;
-            let _ = view.update(cx, |view, cx| {
-                if view.copy_generation == generation {
-                    view.copied_hash = false;
+            let _ = view.update(cx, |v, cx| {
+                if v.ui.copy_generation == gen_id {
+                    v.ui.copied_hash = false;
                     cx.notify();
                 }
             });
@@ -57,17 +107,21 @@ impl DiffView {
     fn commit_header(&self, commit: &CommitDetails, cx: &mut Context<Self>) -> gpui::AnyElement {
         let summary = &commit.summary;
         let prefix = summary.prefix();
-        let parent_label = if commit.parent.is_none() {
+        let multi_parent = summary.parents.len() > 1;
+        let parent_label: SharedString = if commit.parent.is_none() {
             "Empty tree".into()
-        } else if summary.parents.len() > 1 {
+        } else if multi_parent {
             format!(
                 "Parent {} / {}",
                 commit.parent_index + 1,
                 summary.parents.len()
             )
+            .into()
         } else {
             "Parent".into()
         };
+        let subject_tip = summary.subject.clone();
+
         div()
             .px(px(12.0))
             .py(px(6.0))
@@ -89,10 +143,10 @@ impl DiffView {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .tooltip(text_tooltip(summary.subject.clone()))
-                            .when_some(prefix, |line, prefix| {
-                                line.child(commit_text::prefix_badge(prefix))
-                            })
+                            .tooltip(lazy_tooltip(move || {
+                                SharedString::from(subject_tip.clone())
+                            }))
+                            .when_some(prefix, |line, p| line.child(commit_text::prefix_badge(p)))
                             .child(
                                 div()
                                     .flex_1()
@@ -102,46 +156,38 @@ impl DiffView {
                                     .line_height(px(20.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(commit_text::subject(
-                                        prefix.map_or(summary.subject.as_str(), |prefix| {
-                                            prefix.summary
-                                        }),
+                                        prefix.map_or(summary.subject.as_str(), |p| p.summary),
                                     )),
                             ),
                     )
                     .when(summary.local == Some(true), |row| {
-                        row.child(
-                            svg()
-                                .path("icons/arrow-up.svg")
-                                .size(px(12.0))
-                                .text_color(theme::success()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme::success())
-                                .child("Unpushed"),
-                        )
+                        row.child(icon_svg("icons/arrow-up.svg", 12.0, theme::success()))
+                            .child(detail_text("Unpushed").text_color(theme::success()))
                     })
                     .child(self.layout_toggle(cx))
                     .child(
-                        Self::control("commit-details", "Show commit details", true)
-                            .h(px(24.0))
-                            .px(px(6.0))
-                            .child(if self.body_expanded {
+                        bar_btn(
+                            "commit-details",
+                            if self.ui.body_expanded {
                                 "Less"
                             } else {
                                 "Details"
-                            })
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.body_expanded = !view.body_expanded;
-                                if !view.body_expanded {
-                                    view.parent_picker = false;
-                                }
-                                cx.notify();
-                            })),
+                            },
+                            "Show commit details",
+                            ButtonVariant::Quiet,
+                            24.0,
+                            true,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.ui.body_expanded = !v.ui.body_expanded;
+                            if !v.ui.body_expanded {
+                                v.ui.parent_picker = false;
+                            }
+                            cx.notify();
+                        })),
                     ),
             )
-            .when(self.body_expanded, |panel| {
+            .when(self.ui.body_expanded, |panel| {
                 panel.child(
                     div()
                         .flex()
@@ -157,88 +203,87 @@ impl DiffView {
                         )
                         .child(div().flex_1())
                         .child(
-                            Self::control(
+                            bar_btn(
                                 "commit-parent",
+                                parent_label,
                                 "Choose comparison parent",
-                                summary.parents.len() > 1,
+                                ButtonVariant::Quiet,
+                                22.0,
+                                multi_parent,
                             )
-                            .h(px(22.0))
-                            .px(px(6.0))
-                            .child(parent_label)
-                            .when(summary.parents.len() > 1, |button| {
-                                button.child(
-                                    svg()
-                                        .path("icons/chevron-down.svg")
-                                        .size(px(11.0))
-                                        .text_color(theme::ash()),
-                                )
+                            .when(multi_parent, |b| {
+                                b.child(icon_svg("icons/chevron-down.svg", 11.0, theme::ash()))
                             })
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                if view
-                                    .file
-                                    .commit
-                                    .as_ref()
-                                    .is_some_and(|commit| commit.summary.parents.len() > 1)
-                                {
-                                    view.parent_picker = !view.parent_picker;
+                            .on_click_if(
+                                multi_parent,
+                                cx.listener(|v, _, _, cx| {
+                                    v.ui.parent_picker = !v.ui.parent_picker;
                                     cx.notify();
-                                }
-                            })),
+                                }),
+                            ),
                         )
                         .child(
-                            Self::control("copy-commit-hash", "Copy full commit hash", true)
-                                .h(px(22.0))
-                                .px(px(6.0))
-                                .font_family(theme::mono())
-                                .child(if self.copied_hash {
+                            bar_btn(
+                                "copy-commit-hash",
+                                if self.ui.copied_hash {
                                     "Copied".to_owned()
                                 } else {
                                     summary.short_id().to_owned()
-                                })
-                                .on_click(cx.listener(|view, _, _, cx| view.copy_hash(cx))),
+                                },
+                                "Copy full commit hash",
+                                ButtonVariant::Quiet,
+                                22.0,
+                                true,
+                            )
+                            .font_family(theme::mono())
+                            .on_click(cx.listener(|v, _, _, cx| v.copy_hash(cx))),
                         ),
                 )
             })
-            .when(self.body_expanded && self.parent_picker, |panel| {
+            .when(self.ui.body_expanded && self.ui.parent_picker, |panel| {
                 panel.child(
                     div()
                         .id("commit-parent-options")
                         .max_h(px(140.0))
                         .overflow_y_scroll()
-                        .children(summary.parents.iter().enumerate().map(|(index, parent)| {
-                            let short_parent: String = parent.chars().take(7).collect();
-                            Self::control(
-                                ("choose-commit-parent", index),
-                                format!("Compare with parent {}", index + 1),
+                        .children(summary.parents.iter().enumerate().map(|(idx, parent)| {
+                            let short: String = parent.chars().take(7).collect();
+                            button(
+                                ("choose-commit-parent", idx),
+                                format!("Parent {} · {short}", idx + 1),
+                                ButtonVariant::Quiet,
+                                28.0,
+                                10.0,
                                 true,
                             )
                             .w_full()
-                            .child(format!("Parent {} · {short_parent}", index + 1))
+                            .justify_start()
+                            .text_size(px(11.0))
+                            .tooltip(lazy_tooltip(move || {
+                                SharedString::from(format!("Compare with parent {}", idx + 1))
+                            }))
                             .on_click(cx.listener(
-                                move |view, _, _, cx| {
-                                    view.parent_picker = false;
-                                    cx.emit(DiffEvent::Review(ReviewAction::SelectParent(index)));
+                                move |v, _, _, cx| {
+                                    v.ui.parent_picker = false;
+                                    cx.emit(DiffEvent::Review(ReviewAction::SelectParent(idx)));
                                 },
                             ))
                         })),
                 )
             })
             .when(
-                self.body_expanded && !summary.body.trim().is_empty(),
+                self.ui.body_expanded && !summary.body.trim().is_empty(),
                 |panel| {
                     panel.child(
-                        div().flex().items_start().gap(px(8.0)).child(
-                            div()
-                                .id("commit-message-body")
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.0))
-                                .line_height(px(18.0))
-                                .text_color(theme::bone())
-                                .max_h(px(120.0))
-                                .overflow_y_scroll()
-                                .child(summary.body.clone()),
-                        ),
+                        div()
+                            .id("commit-message-body")
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(theme::bone())
+                            .max_h(px(120.0))
+                            .overflow_y_scroll()
+                            .child(summary.body.clone()),
                     )
                 },
             )
@@ -246,32 +291,23 @@ impl DiffView {
     }
 
     fn committed_file_row(&self, index: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let Some(file) = self
-            .file
-            .commit
-            .as_ref()
-            .and_then(|commit| commit.files.get(index))
-        else {
+        let Some(file) = self.file.commit.as_ref().and_then(|c| c.files.get(index)) else {
             return div().into_any_element();
         };
-        let selected = index == self.file.position;
-        Self::control(
+        let path: SharedString = file.relative_path.to_string_lossy().into_owned().into();
+        let tip = path.clone();
+        interactive_strip(
             ("committed-file", index),
-            file.relative_path.to_string_lossy().into_owned(),
-            true,
+            28.0,
+            9.0,
+            if index == self.file.position {
+                theme::selection()
+            } else {
+                theme::floor()
+            },
         )
         .debug_selector(move || format!("committed-file-{index}"))
-        .h(px(28.0))
-        .w_full()
-        .min_w_0()
-        .px(px(16.0))
-        .gap(px(9.0))
-        .rounded_none()
-        .bg(if selected {
-            theme::selection()
-        } else {
-            theme::floor()
-        })
+        .tooltip(lazy_tooltip(move || tip.clone()))
         .on_click(cx.listener(move |_, _, _, cx| {
             cx.emit(DiffEvent::Review(ReviewAction::SelectFile(index)))
         }))
@@ -287,7 +323,7 @@ impl DiffView {
                 .truncate()
                 .font_family(chrome::CHROME_FONT)
                 .text_size(px(12.0))
-                .child(file.relative_path.to_string_lossy().into_owned()),
+                .child(path),
         )
         .child(stats(file.stats))
         .child(
@@ -296,13 +332,13 @@ impl DiffView {
                 .flex_shrink_0()
                 .flex()
                 .gap(px(2.0))
-                .when_some(file.stats, |bar, stats| {
-                    let fraction = stats.additions as f32
-                        / (stats.additions as f32 + stats.deletions as f32).max(1.0);
-                    bar.child(div().w(px(30.0 * fraction)).h(px(4.0)).bg(theme::success()))
+                .when_some(file.stats, |bar, s| {
+                    let frac =
+                        s.additions as f32 / (s.additions as f32 + s.deletions as f32).max(1.0);
+                    bar.child(div().w(px(30.0 * frac)).h(px(4.0)).bg(theme::success()))
                         .child(
                             div()
-                                .w(px(30.0 * (1.0 - fraction)))
+                                .w(px(30.0 * (1.0 - frac)))
                                 .h(px(4.0))
                                 .bg(theme::error()),
                         )
@@ -318,11 +354,13 @@ impl DiffView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let count = commit.files.len();
-        let selected_path = commit
+        let selected: SharedString = commit
             .files
             .get(self.file.position)
-            .map(|file| file.relative_path.to_string_lossy().into_owned())
+            .map(|f| f.relative_path.to_string_lossy().into_owned().into())
             .unwrap_or_default();
+        let tip = selected.clone();
+
         div()
             .flex_shrink_0()
             .min_w_0()
@@ -332,54 +370,47 @@ impl DiffView {
             .border_color(theme::edge())
             .bg(theme::floor())
             .child(
-                Self::control(
-                    "toggle-commit-files",
-                    "Expand or collapse changed files",
-                    true,
-                )
-                .h(px(24.0))
-                .w_full()
-                .px(px(16.0))
-                .rounded_none()
-                .child(
-                    svg()
-                        .path(if self.files_expanded {
+                interactive_strip("toggle-commit-files", 24.0, 8.0, theme::floor())
+                    .text_size(px(11.0))
+                    .tooltip(text_tooltip("Expand or collapse changed files"))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.ui.files_expanded = !v.ui.files_expanded;
+                        cx.notify();
+                    }))
+                    .child(icon_svg(
+                        if self.ui.files_expanded {
                             "icons/chevron-down.svg"
                         } else {
                             "icons/chevron-right.svg"
-                        })
-                        .size(px(12.0))
-                        .text_color(theme::ash()),
-                )
-                .child(if ready {
-                    format!("Changed files · {count}")
-                } else {
-                    "Changed files".into()
-                })
-                .child(
-                    div()
-                        .id("commit-selected-file")
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(theme::ash())
-                        .tooltip(text_tooltip(selected_path.clone()))
-                        .child(selected_path),
-                )
-                .when(ready, |row| row.child(stats(commit.stats())))
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.files_expanded = !view.files_expanded;
-                    cx.notify();
-                })),
+                        },
+                        12.0,
+                        theme::ash(),
+                    ))
+                    .child(if ready {
+                        format!("Changed files · {count}")
+                    } else {
+                        "Changed files".into()
+                    })
+                    .child(
+                        div()
+                            .id("commit-selected-file")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme::ash())
+                            .tooltip(lazy_tooltip(move || tip.clone()))
+                            .child(selected),
+                    )
+                    .when(ready, |r| r.child(stats(commit.stats()))),
             )
-            .when(self.files_expanded && count > 0, |panel| {
+            .when(self.ui.files_expanded && count > 0, |panel| {
                 panel.child(
                     uniform_list(
                         "committed-files",
                         count,
-                        cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
+                        cx.processor(|v, range: Range<usize>, _, cx| {
                             range
-                                .map(|index| view.committed_file_row(index, cx))
+                                .map(|i| v.committed_file_row(i, cx))
                                 .collect::<Vec<_>>()
                         }),
                     )
@@ -390,40 +421,13 @@ impl DiffView {
             .into_any_element()
     }
 
-    fn icon_button(
-        id: &'static str,
-        label: &'static str,
-        icon: &'static str,
-        enabled: bool,
-    ) -> gpui::Stateful<gpui::Div> {
-        Self::control(id, label, enabled)
-            .size(px(26.0))
-            .px(px(0.0))
-            .justify_center()
-            .child(svg().path(icon).size(px(14.0)).text_color(theme::ash()))
-    }
-
-    fn layout_option(&self, split: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let active = self.split == split;
-        let (id, label, tooltip) = if split {
-            ("diff-split", "Split", "Split diff · Alt+S")
-        } else {
-            ("diff-unified", "Unified", "Unified diff · Alt+U")
-        };
-        Self::control(id, tooltip, true)
-            .h(px(20.0))
-            .px(px(8.0))
-            .rounded(px(3.0))
-            .text_color(if active { theme::bone() } else { theme::ash() })
-            .when(active, |option| option.bg(theme::panel_hover()))
-            .child(label)
-            .on_click(cx.listener(move |view, _, _, cx| view.set_split(split, cx)))
-            .into_any_element()
-    }
-
-    /// One segmented control replaces the old toolbar; the active layout is
-    /// marked by both contrast and fill so it does not rely on color alone.
     fn layout_toggle(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let opt = |split, id, label, tip| {
+            segmented_option(id, label, self.ui.split == split)
+                .h(px(20.0))
+                .tooltip(text_tooltip(tip))
+                .on_click(cx.listener(move |v, _, _, cx| v.set_split(split, cx)))
+        };
         div()
             .flex_shrink_0()
             .flex()
@@ -433,30 +437,38 @@ impl DiffView {
             .rounded(px(5.0))
             .border_1()
             .border_color(theme::edge())
-            .child(self.layout_option(false, cx))
-            .child(self.layout_option(true, cx))
+            .child(opt(
+                false,
+                "diff-unified",
+                "Unified",
+                "Unified diff · Alt+U",
+            ))
+            .child(opt(true, "diff-split", "Split", "Split diff · Alt+S"))
             .into_any_element()
     }
 
     fn file_navigation(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let previous = self.file.position > 0;
-        let next = self.file.position + 1 < self.file.total;
+        let (prev, next) = (
+            self.file.position > 0,
+            self.file.position + 1 < self.file.total,
+        );
         div()
             .flex_shrink_0()
             .flex()
             .items_center()
             .child(
-                Self::icon_button(
+                bar_icon(
                     "previous-change",
-                    "Previous file · Alt+Up",
                     "icons/chevron-left.svg",
-                    previous,
+                    "Previous file · Alt+Up",
+                    prev,
                 )
-                .when(previous, |button| {
-                    button.on_click(cx.listener(|_, _, _, cx| {
+                .on_click_if(
+                    prev,
+                    cx.listener(|_, _, _, cx| {
                         cx.emit(DiffEvent::Review(ReviewAction::Navigate(-1)))
-                    }))
-                }),
+                    }),
+                ),
             )
             .child(
                 div()
@@ -468,17 +480,18 @@ impl DiffView {
                     .child(format!("{}/{}", self.file.position + 1, self.file.total)),
             )
             .child(
-                Self::icon_button(
+                bar_icon(
                     "next-change",
-                    "Next file · Alt+Down",
                     "icons/chevron-right.svg",
+                    "Next file · Alt+Down",
                     next,
                 )
-                .when(next, |button| {
-                    button.on_click(cx.listener(|_, _, _, cx| {
+                .on_click_if(
+                    next,
+                    cx.listener(|_, _, _, cx| {
                         cx.emit(DiffEvent::Review(ReviewAction::Navigate(1)))
-                    }))
-                }),
+                    }),
+                ),
             )
             .into_any_element()
     }
@@ -493,17 +506,20 @@ impl DiffView {
             .file
             .path
             .strip_prefix(&self.workspace)
-            .unwrap_or(&self.file.path);
+            .unwrap_or(&self.file.path)
+            .to_path_buf();
         let name = relative
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
+            .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let directory = relative
+        let dir = relative
             .parent()
-            .map(|parent| parent.to_string_lossy().replace('\\', "/"))
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
         let staged = self.file.kind == DiffKind::Staged;
-        let enabled = ready && !self.operation_busy && self.file.total > 0;
+        let enabled = ready && !self.ui.operation_busy && self.file.total > 0;
+        let kind_label = if staged { "Staged" } else { section.label };
+
         div()
             .h(px(36.0))
             .flex_shrink_0()
@@ -528,11 +544,9 @@ impl DiffView {
                     .items_baseline()
                     .gap(px(8.0))
                     .overflow_hidden()
-                    .tooltip(text_tooltip(format!(
-                        "{} — {}",
-                        if staged { "Staged" } else { section.label },
-                        relative.display()
-                    )))
+                    .tooltip(lazy_tooltip(move || {
+                        SharedString::from(format!("{kind_label} — {}", relative.display()))
+                    }))
                     .child(
                         div()
                             .min_w_0()
@@ -541,34 +555,22 @@ impl DiffView {
                             .font_weight(FontWeight::MEDIUM)
                             .child(name),
                     )
-                    .when(staged, |title| {
-                        title.child(
-                            div()
+                    .when(staged, |t| {
+                        t.child(
+                            detail_text("Staged")
                                 .flex_shrink_0()
-                                .text_size(px(11.0))
-                                .text_color(theme::success())
-                                .child("Staged"),
+                                .text_color(theme::success()),
                         )
                     })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.0))
-                            .text_color(theme::ash())
-                            .child(directory),
-                    ),
+                    .child(detail_text(dir).flex_1().min_w_0().truncate()),
             )
-            .when(ready, |header| {
-                header.child(stats(Some(GitLineStats {
+            .when(ready, |h| {
+                h.child(stats(Some(GitLineStats {
                     additions: section.additions,
                     deletions: section.deletions,
                 })))
             })
-            .when(self.file.total > 1, |header| {
-                header.child(self.file_navigation(cx))
-            })
+            .when(self.file.total > 1, |h| h.child(self.file_navigation(cx)))
             .child(self.layout_toggle(cx))
             .child(
                 div()
@@ -576,12 +578,12 @@ impl DiffView {
                     .flex()
                     .items_center()
                     .gap(px(2.0))
-                    .when(!staged && self.can_discard(), |actions| {
-                        actions.child(
-                            Self::icon_button(
+                    .when(!staged && self.can_discard(), |a| {
+                        a.child(
+                            bar_icon(
                                 "diff-discard-file",
-                                "Discard unstaged file changes",
                                 "icons/undo.svg",
+                                "Discard unstaged file changes",
                                 true,
                             )
                             .on_click(cx.listener(|_, _, _, cx| {
@@ -590,35 +592,38 @@ impl DiffView {
                         )
                     })
                     .child(
-                        Self::icon_button(
+                        bar_icon(
                             "diff-open-file",
-                            "Open file · Ctrl+O",
                             "icons/external.svg",
-                            !self.operation_busy,
+                            "Open file · Ctrl+O",
+                            !self.ui.operation_busy,
                         )
-                        .when(!self.operation_busy, |button| {
-                            button.on_click(cx.listener(|_, _, _, cx| cx.emit(DiffEvent::OpenFile)))
-                        }),
+                        .on_click_if(
+                            !self.ui.operation_busy,
+                            cx.listener(|_, _, _, cx| cx.emit(DiffEvent::OpenFile)),
+                        ),
                     )
                     .child(
-                        Self::control(
+                        bar_btn(
                             "diff-stage-file",
+                            if staged { "Unstage" } else { "Stage" },
                             if staged {
                                 "Unstage this file"
                             } else {
                                 "Stage this file"
                             },
+                            ButtonVariant::Secondary,
+                            24.0,
                             enabled,
                         )
-                        .h(px(24.0))
                         .ml(px(4.0))
-                        .border_color(theme::edge())
-                        .child(if staged { "Unstage" } else { "Stage" })
-                        .when(enabled, |button| {
-                            button.on_click(cx.listener(|_, _, _, cx| {
+                        .px(px(10.0))
+                        .on_click_if(
+                            enabled,
+                            cx.listener(|_, _, _, cx| {
                                 cx.emit(DiffEvent::Review(ReviewAction::Stage))
-                            }))
-                        }),
+                            }),
+                        ),
                     ),
             )
             .into_any_element()
@@ -637,23 +642,8 @@ impl DiffView {
             .into_any_element()
     }
 
-    fn placeholder(text: impl Into<SharedString>) -> gpui::AnyElement {
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(px(16.0))
-            .text_size(px(12.0))
-            .text_color(theme::ash())
-            .child(text.into())
-            .into_any_element()
-    }
-
     pub(super) fn render_review(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let section = &self.sections[self.active];
-        let history = self.file.commit.is_some();
+        let section = &self.sections[self.ui.active];
         let ready = matches!(self.content, DiffContent::Ready(_));
         let rows = self.display.len();
         div()
@@ -685,77 +675,79 @@ impl DiffView {
             } else {
                 self.working_header(section, ready, cx)
             })
-            .when(ready && !section.metadata.is_empty(), |panel| {
-                panel.child(Self::notice(section.metadata.join(" · "), theme::ash()))
+            .when(ready && !section.metadata.is_empty(), |p| {
+                p.child(Self::notice(section.metadata.join(" · "), theme::ash()))
             })
-            .when(ready && section.conflicted, |panel| {
-                panel.child(Self::notice(
+            .when(ready && section.conflicted, |p| {
+                p.child(Self::notice(
                     "Resolve this file's conflict before committing.",
                     theme::error(),
                 ))
             })
-            .when(ready && section.truncated, |panel| {
-                panel.child(Self::notice(
+            .when(ready && section.truncated, |p| {
+                p.child(Self::notice(
                     "Large diff: some changes are not shown.",
                     theme::ash(),
                 ))
             })
-            .map(|panel| match &self.content {
-                DiffContent::Loading => panel.child(Self::placeholder("Loading diff…")),
-                DiffContent::Error(error) => panel.child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(10.0))
-                        .p(px(16.0))
-                        .child(div().text_color(theme::error()).child(error.clone()))
-                        .child(
-                            Self::control("retry-diff", "Retry diff · F5", true)
-                                .h(px(24.0))
-                                .border_color(theme::edge())
-                                .child("Retry")
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.emit(DiffEvent::Review(ReviewAction::Navigate(0)))
-                                })),
-                        ),
-                ),
-                DiffContent::Ready(_) if rows == 0 => {
-                    panel.child(Self::placeholder(if section.binary {
-                        "Binary changes cannot be shown as text."
-                    } else if history && self.file.total == 0 {
-                        "This commit has no file changes in this project."
-                    } else {
-                        "No text changes"
-                    }))
-                }
-                DiffContent::Ready(_) => panel.child(
-                    div()
-                        .id("diff-horizontal-scroll")
-                        .debug_selector(|| "diff-horizontal-scroll".into())
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child({
-                            let mut lines = uniform_list(
-                                "diff-lines",
-                                rows,
-                                cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
-                                    range.map(|index| view.row(index, cx)).collect::<Vec<_>>()
-                                }),
-                            )
-                            .track_scroll(self.scroll.clone())
-                            .size_full()
-                            .font_family(theme::mono())
-                            .text_size(px(12.0))
-                            .line_height(px(ROW_HEIGHT));
-                            lines.style().restrict_scroll_to_axis = Some(true);
-                            lines
-                        }),
-                ),
+            .child(match &self.content {
+                DiffContent::Loading => pane_placeholder("Loading diff…").into_any_element(),
+                DiffContent::Error(err) => div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .p(px(16.0))
+                    .child(div().text_color(theme::error()).child(err.clone()))
+                    .child(
+                        bar_btn(
+                            "retry-diff",
+                            "Retry",
+                            "Retry diff · F5",
+                            ButtonVariant::Secondary,
+                            24.0,
+                            true,
+                        )
+                        .px(px(10.0))
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(DiffEvent::Review(ReviewAction::Navigate(0)))
+                        })),
+                    )
+                    .into_any_element(),
+                DiffContent::Ready(_) if rows == 0 => pane_placeholder(if section.binary {
+                    "Binary changes cannot be shown as text."
+                } else if self.file.commit.is_some() && self.file.total == 0 {
+                    "This commit has no file changes in this project."
+                } else {
+                    "No text changes"
+                })
+                .into_any_element(),
+                DiffContent::Ready(_) => div()
+                    .id("diff-horizontal-scroll")
+                    .debug_selector(|| "diff-horizontal-scroll".into())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child({
+                        let mut lines = uniform_list(
+                            "diff-lines",
+                            rows,
+                            cx.processor(|v, range: Range<usize>, _, cx| {
+                                range.map(|i| v.row(i, cx)).collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(self.scroll.clone())
+                        .size_full()
+                        .font_family(theme::mono())
+                        .text_size(px(12.0))
+                        .line_height(px(ROW_HEIGHT));
+                        lines.style().restrict_scroll_to_axis = Some(true);
+                        lines
+                    })
+                    .into_any_element(),
             })
             .into_any_element()
     }

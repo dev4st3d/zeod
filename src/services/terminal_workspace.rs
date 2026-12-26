@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::paths::{same_path, without_windows_verbatim_prefix};
+
 pub(crate) const MAX_TERMINAL_TABS: usize = 8;
 const WORKSPACE_VERSION: u32 = 1;
 
@@ -25,7 +27,7 @@ pub(crate) struct TerminalProject {
 impl TerminalProject {
     fn new(path: PathBuf) -> Self {
         Self {
-            path: super::paths::without_windows_verbatim_prefix(&path),
+            path: without_windows_verbatim_prefix(&path),
             tab_count: 1,
             active_tab: 0,
             tab_titles: Vec::new(),
@@ -34,7 +36,6 @@ impl TerminalProject {
         }
     }
 
-    /// Mirror the live terminal view; that view owns tab creation and removal.
     pub(crate) fn update_layout(&mut self, count: usize, active: usize) {
         self.tab_count = count.clamp(1, MAX_TERMINAL_TABS);
         self.active_tab = active.min(self.tab_count - 1);
@@ -49,15 +50,28 @@ impl TerminalProject {
     fn normalize_tab_titles(&mut self) {
         self.tab_titles.truncate(self.tab_count);
         for title in &mut self.tab_titles {
-            *title = title
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
-                .map(|value| value.chars().take(64).collect());
+            *title = title.as_deref().and_then(sanitize_tab_title);
         }
         if self.tab_titles.iter().all(Option::is_none) {
             self.tab_titles.clear();
         }
+    }
+}
+
+/// Trim a user-supplied tab title, rejecting empty strings or control characters.
+pub(crate) fn sanitize_tab_title(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && !trimmed.chars().any(char::is_control))
+        .then(|| trimmed.chars().take(64).collect())
+}
+
+/// New active index after removing `removed` from a list that now has `remaining` items.
+pub(crate) fn selection_after_removal(active: usize, removed: usize, remaining: usize) -> usize {
+    let last = remaining.saturating_sub(1);
+    if active > removed {
+        (active - 1).min(last)
+    } else {
+        active.min(last)
     }
 }
 
@@ -90,30 +104,23 @@ impl TerminalWorkspace {
         }
     }
 
-    /// Read on an I/O worker. Unavailable folders remain saved for later recovery.
     pub(crate) fn load(path: &Path, initial_dir: &Path) -> (Self, Option<String>) {
         let initial_dir =
             fs::canonicalize(initial_dir).unwrap_or_else(|_| initial_dir.to_path_buf());
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return (Self::new(initial_dir), None);
-            }
-            Err(_) => {
-                return (
-                    Self::new(initial_dir),
-                    Some("Saved layout could not be read. It is preserved; reopen the app to retry, or choose Replace saved layout.".into()),
-                );
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Self::new(initial_dir), None),
+            Err(_) => return (
+                Self::new(initial_dir),
+                Some("Saved layout could not be read. It is preserved; reopen the app to retry, or choose Replace saved layout.".into()),
+            ),
         };
         let mut workspace = match serde_json::from_slice::<StoredWorkspace>(&bytes) {
             Ok(stored) if stored.version == WORKSPACE_VERSION => stored.workspace,
-            _ => {
-                return (
-                    Self::new(initial_dir),
-                    Some("Saved layout could not be restored. It is preserved; repair it and reopen the app, or choose Replace saved layout.".into()),
-                );
-            }
+            _ => return (
+                Self::new(initial_dir),
+                Some("Saved layout could not be restored. It is preserved; repair it and reopen the app, or choose Replace saved layout.".into()),
+            ),
         };
         for project in &mut workspace.projects {
             if let Ok(path) = fs::canonicalize(&project.path) {
@@ -124,27 +131,20 @@ impl TerminalWorkspace {
         (workspace, None)
     }
 
-    /// Persist layout and reminders; terminal processes and scrollback are not serialized.
     pub(crate) fn save_owned(mut self, path: &Path) -> io::Result<()> {
         self.normalize(Path::new("."));
-        let stored = StoredWorkspace {
+        let bytes = serde_json::to_vec_pretty(&StoredWorkspace {
             version: WORKSPACE_VERSION,
             workspace: self,
-        };
-        let bytes = serde_json::to_vec_pretty(&stored)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         super::atomic_file::write(path, &bytes)
     }
 
-    /// Insert a folder already validated and canonicalized by an I/O worker.
     pub(crate) fn insert_project(&mut self, path: PathBuf) -> usize {
-        if let Some(index) = self
-            .projects
-            .iter()
-            .position(|project| super::paths::same_path(&project.path, &path))
-        {
-            self.active = index;
-            return index;
+        if let Some(i) = self.projects.iter().position(|p| same_path(&p.path, &path)) {
+            self.active = i;
+            return i;
         }
         self.projects.push(TerminalProject::new(path));
         self.active = self.projects.len() - 1;
@@ -169,47 +169,32 @@ impl TerminalWorkspace {
     }
 
     fn normalize(&mut self, initial_dir: &Path) {
-        self.sidebar_width = self.sidebar_width.map(|width| width.clamp(256, 420));
-        let selected_path = self
-            .projects
-            .get(self.active)
-            .map(|project| project.path.clone());
-        let mut unique: Vec<TerminalProject> = Vec::with_capacity(self.projects.len());
+        self.sidebar_width = self.sidebar_width.map(|w| w.clamp(256, 420));
+        let selected = self.projects.get(self.active).map(|p| p.path.clone());
+        let mut unique = Vec::with_capacity(self.projects.len());
         for mut project in self.projects.drain(..) {
-            project.path = super::paths::without_windows_verbatim_prefix(&project.path);
+            project.path = without_windows_verbatim_prefix(&project.path);
             if project.path.as_os_str().is_empty()
                 || unique
                     .iter()
-                    .any(|existing| super::paths::same_path(&existing.path, &project.path))
+                    .any(|e: &TerminalProject| same_path(&e.path, &project.path))
             {
                 continue;
             }
             project.update_layout(project.tab_count, project.active_tab);
             project.grid.normalize();
-            for section in &mut project.checklist.sections {
-                section.normalize();
+            for s in &mut project.checklist.sections {
+                s.normalize();
             }
             unique.push(project);
         }
         if unique.is_empty() {
             unique.push(TerminalProject::new(initial_dir.to_path_buf()));
         }
-        self.active = selected_path
-            .and_then(|path| {
-                unique
-                    .iter()
-                    .position(|project| super::paths::same_path(&project.path, &path))
-            })
+        self.active = selected
+            .and_then(|path| unique.iter().position(|p| same_path(&p.path, &path)))
             .unwrap_or_else(|| self.active.min(unique.len() - 1));
         self.projects = unique;
-    }
-}
-
-fn selection_after_removal(active: usize, removed: usize, remaining: usize) -> usize {
-    if active > removed {
-        (active - 1).min(remaining - 1)
-    } else {
-        active.min(remaining - 1)
     }
 }
 
@@ -224,59 +209,51 @@ mod tests {
     fn workspace_roundtrips_and_preserves_corrupt_storage() {
         let root = TestDir::new("terminal-workspace");
         let path = root.join("layout.json");
-        let mut workspace = TerminalWorkspace::new(root.0.clone());
-        workspace.projects.push(TerminalProject {
-            path: super::super::paths::without_windows_verbatim_prefix(
-                &root.0.join("temporarily-offline"),
-            ),
+        let mut ws = TerminalWorkspace::new(root.0.clone());
+        ws.projects.push(TerminalProject {
+            path: without_windows_verbatim_prefix(&root.0.join("temporarily-offline")),
             tab_count: 3,
             active_tab: 2,
             tab_titles: vec![Some("server".into()), None, Some("tests".into())],
             checklist: checklist::Checklist::default(),
             grid: TerminalGrid::new(2, 2),
         });
-        assert!(
-            workspace.projects[1]
-                .grid
-                .move_divider(Axis::Column, 0, 0.35, 0.1)
-        );
-        workspace.active = 1;
-        workspace.sidebar_visible = false;
-        workspace.sidebar_width = Some(376);
-        workspace.inspector_visible = true;
-        workspace.projects[0].checklist.sections[0].add("Task".into(), None);
+        assert!(ws.projects[1].grid.move_divider(Axis::Column, 0, 0.35, 0.1));
+        (
+            ws.active,
+            ws.sidebar_visible,
+            ws.sidebar_width,
+            ws.inspector_visible,
+        ) = (1, false, Some(376), true);
+        ws.projects[0].checklist.sections[0].add("Task".into(), None);
 
-        workspace.clone().save_owned(&path).unwrap();
-        let (loaded, warning) = TerminalWorkspace::load(&path, &root.0);
-        assert_eq!(loaded, workspace);
-        assert_eq!(warning, None);
+        ws.clone().save_owned(&path).unwrap();
+        assert_eq!(TerminalWorkspace::load(&path, &root.0), (ws, None));
 
         fs::write(&path, b"invalid json").unwrap();
         let (fallback, warning) = TerminalWorkspace::load(&path, &root.0);
         assert_eq!(fallback, TerminalWorkspace::new(root.0.clone()));
-        assert!(warning.is_some());
-        assert_eq!(fs::read(&path).unwrap(), b"invalid json");
+        assert!(warning.is_some() && fs::read(&path).unwrap() == b"invalid json");
     }
 
     #[test]
     fn normalization_deduplicates_bounds_and_handles_removal() {
-        let mut workspace = TerminalWorkspace::new("one".into());
-        workspace.projects[0].update_layout(90, 90);
+        let mut ws = TerminalWorkspace::new("one".into());
+        ws.projects[0].update_layout(90, 90);
         assert_eq!(
-            (
-                workspace.projects[0].tab_count,
-                workspace.projects[0].active_tab
-            ),
+            (ws.projects[0].tab_count, ws.projects[0].active_tab),
             (MAX_TERMINAL_TABS, MAX_TERMINAL_TABS - 1)
         );
-        assert_eq!(workspace.insert_project("two".into()), 1);
-        assert_eq!(workspace.insert_project("one".into()), 0);
-        assert_eq!(workspace.projects.len(), 2);
-        assert!(workspace.remove_project(0));
-        assert!(!workspace.remove_project(0));
-
-        workspace.sidebar_width = Some(900);
-        workspace.normalize(Path::new("fallback"));
-        assert_eq!(workspace.sidebar_width, Some(420));
+        assert_eq!(
+            (
+                ws.insert_project("two".into()),
+                ws.insert_project("one".into())
+            ),
+            (1, 0)
+        );
+        assert!(ws.projects.len() == 2 && ws.remove_project(0) && !ws.remove_project(0));
+        ws.sidebar_width = Some(900);
+        ws.normalize(Path::new("fallback"));
+        assert_eq!(ws.sidebar_width, Some(420));
     }
 }

@@ -1,6 +1,28 @@
-//! Display and shell paths without Windows canonicalization prefixes.
+//! Display, config, and shell paths without Windows canonicalization prefixes.
 
+use std::env;
 use std::path::{Path, PathBuf};
+
+pub(crate) fn settings_path() -> PathBuf {
+    env::var_os("ZEOD_SETTINGS_PATH")
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("APPDATA").map(|r| PathBuf::from(r).join("Zeod").join("settings.json"))
+        })
+        .or_else(|| {
+            env::var_os("XDG_CONFIG_HOME")
+                .map(|r| PathBuf::from(r).join("zeod").join("settings.json"))
+        })
+        .or_else(|| {
+            env::var_os("HOME").map(|r| {
+                PathBuf::from(r)
+                    .join(".config")
+                    .join("zeod")
+                    .join("settings.json")
+            })
+        })
+        .unwrap_or_else(|| PathBuf::from("settings.json"))
+}
 
 pub(crate) fn without_windows_verbatim_prefix(path: &Path) -> PathBuf {
     #[cfg(windows)]

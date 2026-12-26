@@ -32,28 +32,17 @@ pub enum ScheduleOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateFailure {
-    message: &'static str,
-}
+pub struct UpdateFailure(&'static str);
 
 impl UpdateFailure {
     pub fn message(&self) -> &'static str {
-        self.message
-    }
-
-    fn new(message: &'static str) -> Self {
-        Self { message }
+        self.0
     }
 }
 
-/// Checks the installed package's feed. A verified package waiting for restart wins so a
-/// previously cancelled restart remains retryable without another download.
 pub fn check_for_update() -> Result<CheckOutcome, UpdateFailure> {
     #[cfg(windows)]
-    {
-        let Some(manager) = update_manager(Stage::Check)? else {
-            return Ok(CheckOutcome::Unavailable);
-        };
+    return with_manager(Stage::Check, CheckOutcome::Unavailable, |manager| {
         if let Some(asset) = pending_update(&manager)? {
             return Ok(CheckOutcome::Prepared {
                 version: asset.Version,
@@ -61,7 +50,7 @@ pub fn check_for_update() -> Result<CheckOutcome, UpdateFailure> {
         }
         match manager
             .check_for_updates()
-            .map_err(|error| map_error(Stage::Check, error))?
+            .map_err(|e| map_error(Stage::Check, e))?
         {
             UpdateCheck::UpdateAvailable(update) => {
                 validate_asset(&update.TargetFullRelease)?;
@@ -73,63 +62,50 @@ pub fn check_for_update() -> Result<CheckOutcome, UpdateFailure> {
                 Ok(CheckOutcome::Current)
             }
         }
-    }
+    });
     #[cfg(not(windows))]
-    {
-        Ok(CheckOutcome::Unavailable)
-    }
+    Ok(CheckOutcome::Unavailable)
 }
 
-/// Re-checks, downloads, and lets Velopack verify the package. It deliberately does not
-/// launch Update.exe; scheduling is a separate final lifecycle action.
 pub fn prepare_update() -> Result<PrepareOutcome, UpdateFailure> {
     #[cfg(windows)]
-    {
-        let Some(manager) = update_manager(Stage::Check)? else {
-            return Ok(PrepareOutcome::Unavailable);
-        };
+    return with_manager(Stage::Check, PrepareOutcome::Unavailable, |manager| {
         if let Some(asset) = pending_update(&manager)? {
             return Ok(PrepareOutcome::Prepared {
                 version: asset.Version,
             });
         }
-        let check = manager
+        let UpdateCheck::UpdateAvailable(update) = manager
             .check_for_updates()
-            .map_err(|error| map_error(Stage::Check, error))?;
-        let UpdateCheck::UpdateAvailable(update) = check else {
+            .map_err(|e| map_error(Stage::Check, e))?
+        else {
             return Ok(PrepareOutcome::Current);
         };
         validate_asset(&update.TargetFullRelease)?;
         manager
             .download_updates(&update, None)
-            .map_err(|error| map_error(Stage::Prepare, error))?;
+            .map_err(|e| map_error(Stage::Prepare, e))?;
         let Some(asset) = pending_update(&manager)? else {
-            return Err(UpdateFailure::new(
+            return Err(UpdateFailure(
                 "The update could not be verified or prepared. Nothing was installed.",
             ));
         };
         if asset.Version != update.TargetFullRelease.Version {
-            return Err(UpdateFailure::new(
+            return Err(UpdateFailure(
                 "The prepared update did not match the release that was checked. Try again.",
             ));
         }
         Ok(PrepareOutcome::Prepared {
             version: asset.Version,
         })
-    }
+    });
     #[cfg(not(windows))]
-    {
-        Ok(PrepareOutcome::Unavailable)
-    }
+    Ok(PrepareOutcome::Unavailable)
 }
 
-/// Starts only Velopack's external wait-and-apply process for the verified cached package.
 pub fn schedule_prepared_update(version: &str) -> Result<ScheduleOutcome, UpdateFailure> {
     #[cfg(windows)]
-    {
-        let Some(manager) = update_manager(Stage::Schedule)? else {
-            return Ok(ScheduleOutcome::Unavailable);
-        };
+    return with_manager(Stage::Schedule, ScheduleOutcome::Unavailable, |manager| {
         let Some(asset) = pending_update(&manager)? else {
             return Ok(ScheduleOutcome::NotPrepared);
         };
@@ -138,9 +114,9 @@ pub fn schedule_prepared_update(version: &str) -> Result<ScheduleOutcome, Update
         }
         manager
             .wait_exit_then_apply_updates(&asset, false, true, Vec::<String>::new())
-            .map_err(|error| map_error(Stage::Schedule, error))?;
+            .map_err(|e| map_error(Stage::Schedule, e))?;
         Ok(ScheduleOutcome::Scheduled)
-    }
+    });
     #[cfg(not(windows))]
     {
         let _ = version;
@@ -157,10 +133,14 @@ enum Stage {
 }
 
 #[cfg(windows)]
-fn update_manager(stage: Stage) -> Result<Option<UpdateManager>, UpdateFailure> {
+fn with_manager<T>(
+    stage: Stage,
+    unavailable: T,
+    f: impl FnOnce(UpdateManager) -> Result<T, UpdateFailure>,
+) -> Result<T, UpdateFailure> {
     match UpdateManager::new(HttpSource::new(UPDATE_BASE_URL), None, None) {
-        Ok(manager) => Ok(Some(manager)),
-        Err(Error::NotInstalled(_)) => Ok(None),
+        Ok(manager) => f(manager),
+        Err(Error::NotInstalled(_)) => Ok(unavailable),
         Err(error) => Err(map_error(stage, error)),
     }
 }
@@ -174,20 +154,16 @@ fn pending_update(manager: &UpdateManager) -> Result<Option<VelopackAsset>, Upda
     Ok(Some(asset))
 }
 
-/// Velopack package id; it must match `--packId` in the release workflow.
-fn package_id_is_valid(package_id: &str) -> bool {
-    package_id.eq_ignore_ascii_case("Zeod")
-}
-
 #[cfg(windows)]
 fn validate_asset(asset: &VelopackAsset) -> Result<(), UpdateFailure> {
-    if !package_id_is_valid(&asset.PackageId) {
-        return Err(UpdateFailure::new(
+    // Must match `--packId` in the release workflow.
+    if !asset.PackageId.eq_ignore_ascii_case("Zeod") {
+        return Err(UpdateFailure(
             "The update package does not belong to Zeod. Nothing was installed.",
         ));
     }
     if asset.Version.trim().is_empty() || asset.FileName.trim().is_empty() {
-        return Err(UpdateFailure::new(
+        return Err(UpdateFailure(
             "The update package was incomplete. Nothing was installed.",
         ));
     }
@@ -197,7 +173,7 @@ fn validate_asset(asset: &VelopackAsset) -> Result<(), UpdateFailure> {
 #[cfg(windows)]
 fn map_error(stage: Stage, error: Error) -> UpdateFailure {
     eprintln!("Zeod update {stage:?} failed: {error}");
-    let message = match (stage, error) {
+    UpdateFailure(match (stage, error) {
         (Stage::Check, Error::Network(_)) => {
             "Zeod couldn't reach GitHub. Check your connection and try again."
         }
@@ -211,6 +187,5 @@ fn map_error(stage: Stage, error: Error) -> UpdateFailure {
         (Stage::Schedule, _) => {
             "The update is ready, but Zeod couldn't start it. Try restarting to update again."
         }
-    };
-    UpdateFailure::new(message)
+    })
 }

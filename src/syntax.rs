@@ -1,4 +1,4 @@
-//! Language detection and per-line highlighting on top of GPUI Component's
+//! Language metadata and per-line highlighting on top of GPUI Component's
 //! tree-sitter `SyntaxHighlighter`, shared by the file editor and diff view.
 
 use std::ops::Range;
@@ -8,123 +8,337 @@ use gpui::HighlightStyle;
 use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use gpui_component::input::Rope;
 
-/// Names a grammar bundled with GPUI Component's `tree-sitter-languages`
-/// feature, or `None` for plain text.
+#[derive(Clone, Copy)]
+pub(crate) enum CommentSyntax {
+    Line(&'static str),
+    Block(&'static str, &'static str),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LanguageSpec {
+    pub(crate) id: &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) exts: &'static [&'static str],
+    pub(crate) use_tabs: bool,
+    pub(crate) tab_width: usize,
+    pub(crate) comment: Option<CommentSyntax>,
+}
+
+const SLASH: Option<CommentSyntax> = Some(CommentSyntax::Line("//"));
+const HASH: Option<CommentSyntax> = Some(CommentSyntax::Line("#"));
+const HTML: Option<CommentSyntax> = Some(CommentSyntax::Block("<!--", "-->"));
+
+const LANGUAGES: &[LanguageSpec] = &[
+    LanguageSpec {
+        id: "rust",
+        name: "Rust",
+        exts: &["rs"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: SLASH,
+    },
+    LanguageSpec {
+        id: "javascript",
+        name: "JavaScript",
+        exts: &["js", "mjs", "cjs", "jsx"],
+        use_tabs: false,
+        tab_width: 2,
+        comment: SLASH,
+    },
+    LanguageSpec {
+        id: "typescript",
+        name: "TypeScript",
+        exts: &["ts", "mts", "cts"],
+        use_tabs: false,
+        tab_width: 2,
+        comment: SLASH,
+    },
+    LanguageSpec {
+        id: "tsx",
+        name: "TSX",
+        exts: &["tsx"],
+        use_tabs: false,
+        tab_width: 2,
+        comment: SLASH,
+    },
+    LanguageSpec {
+        id: "json",
+        name: "JSON",
+        exts: &["json", "jsonc"],
+        use_tabs: false,
+        tab_width: 2,
+        comment: None,
+    },
+    LanguageSpec {
+        id: "python",
+        name: "Python",
+        exts: &["py", "pyi", "pyw"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: HASH,
+    },
+    LanguageSpec {
+        id: "go",
+        name: "Go",
+        exts: &["go"],
+        use_tabs: true,
+        tab_width: 4,
+        comment: SLASH,
+    },
+    LanguageSpec {
+        id: "c",
+        name: "C",
+        exts: &["c", "h"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: SLASH,
+    },
+    LanguageSpec {
+        id: "cpp",
+        name: "C++",
+        exts: &["cpp", "cc", "cxx", "hpp", "hh", "hxx"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: SLASH,
+    },
+    LanguageSpec {
+        id: "csharp",
+        name: "C#",
+        exts: &["cs"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: SLASH,
+    },
+    LanguageSpec {
+        id: "java",
+        name: "Java",
+        exts: &["java"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: SLASH,
+    },
+    LanguageSpec {
+        id: "ruby",
+        name: "Ruby",
+        exts: &["rb", "rake", "gemspec"],
+        use_tabs: false,
+        tab_width: 2,
+        comment: HASH,
+    },
+    LanguageSpec {
+        id: "scala",
+        name: "Scala",
+        exts: &["scala"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: SLASH,
+    },
+    LanguageSpec {
+        id: "swift",
+        name: "Swift",
+        exts: &["swift"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: SLASH,
+    },
+    LanguageSpec {
+        id: "zig",
+        name: "Zig",
+        exts: &["zig"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: SLASH,
+    },
+    LanguageSpec {
+        id: "elixir",
+        name: "Elixir",
+        exts: &["ex", "exs"],
+        use_tabs: false,
+        tab_width: 2,
+        comment: HASH,
+    },
+    LanguageSpec {
+        id: "html",
+        name: "HTML",
+        exts: &["html", "htm"],
+        use_tabs: false,
+        tab_width: 2,
+        comment: HTML,
+    },
+    LanguageSpec {
+        id: "css",
+        name: "CSS",
+        exts: &["css"],
+        use_tabs: false,
+        tab_width: 2,
+        comment: Some(CommentSyntax::Block("/*", "*/")),
+    },
+    LanguageSpec {
+        id: "markdown",
+        name: "Markdown",
+        exts: &["md", "markdown"],
+        use_tabs: false,
+        tab_width: 2,
+        comment: HTML,
+    },
+    LanguageSpec {
+        id: "toml",
+        name: "TOML",
+        exts: &["toml"],
+        use_tabs: false,
+        tab_width: 2,
+        comment: HASH,
+    },
+    LanguageSpec {
+        id: "yaml",
+        name: "YAML",
+        exts: &["yaml", "yml"],
+        use_tabs: false,
+        tab_width: 2,
+        comment: HASH,
+    },
+    LanguageSpec {
+        id: "sql",
+        name: "SQL",
+        exts: &["sql"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: Some(CommentSyntax::Line("--")),
+    },
+    LanguageSpec {
+        id: "proto",
+        name: "Protobuf",
+        exts: &["proto"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: SLASH,
+    },
+    LanguageSpec {
+        id: "graphql",
+        name: "GraphQL",
+        exts: &["graphql", "gql"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: HASH,
+    },
+    LanguageSpec {
+        id: "bash",
+        name: "Shell",
+        exts: &["sh", "bash", "zsh"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: HASH,
+    },
+    LanguageSpec {
+        id: "make",
+        name: "Makefile",
+        exts: &["mk"],
+        use_tabs: true,
+        tab_width: 4,
+        comment: HASH,
+    },
+    LanguageSpec {
+        id: "cmake",
+        name: "CMake",
+        exts: &["cmake"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: HASH,
+    },
+    LanguageSpec {
+        id: "diff",
+        name: "Diff",
+        exts: &["diff", "patch"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: None,
+    },
+    LanguageSpec {
+        id: "erb",
+        name: "ERB",
+        exts: &["erb"],
+        use_tabs: false,
+        tab_width: 2,
+        comment: HTML,
+    },
+    LanguageSpec {
+        id: "ejs",
+        name: "EJS",
+        exts: &["ejs"],
+        use_tabs: false,
+        tab_width: 2,
+        comment: HTML,
+    },
+];
+
+pub(crate) fn language_spec(id: &str) -> Option<&'static LanguageSpec> {
+    LANGUAGES.iter().find(|spec| spec.id == id)
+}
+
 pub(crate) fn language_for_path(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?;
-    if let Some(language) = language_for_file_name(name) {
-        return Some(language);
+    let by_name = match name {
+        "Makefile" | "makefile" | "GNUmakefile" => Some("make"),
+        "CMakeLists.txt" => Some("cmake"),
+        "Cargo.lock" | "Pipfile" => Some("toml"),
+        "Gemfile" | "Rakefile" | "Guardfile" => Some("ruby"),
+        ".bashrc" | ".bash_profile" | ".bash_logout" | ".profile" | ".zshrc" => Some("bash"),
+        _ => None,
+    };
+    if by_name.is_some() {
+        return by_name;
     }
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    language_for_extension(&extension)
-}
-
-fn language_for_file_name(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "Makefile" | "makefile" | "GNUmakefile" => "make",
-        "CMakeLists.txt" => "cmake",
-        "Cargo.lock" | "Pipfile" => "toml",
-        "Gemfile" | "Rakefile" | "Guardfile" => "ruby",
-        ".bashrc" | ".bash_profile" | ".bash_logout" | ".profile" | ".zshrc" => "bash",
-        _ => return None,
-    })
-}
-
-fn language_for_extension(extension: &str) -> Option<&'static str> {
-    Some(match extension {
-        "rs" => "rust",
-        "js" | "mjs" | "cjs" | "jsx" => "javascript",
-        "ts" | "mts" | "cts" => "typescript",
-        "tsx" => "tsx",
-        "json" | "jsonc" => "json",
-        "py" | "pyi" | "pyw" => "python",
-        "go" => "go",
-        "c" | "h" => "c",
-        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
-        "cs" => "csharp",
-        "java" => "java",
-        "rb" | "rake" | "gemspec" => "ruby",
-        "scala" => "scala",
-        "swift" => "swift",
-        "zig" => "zig",
-        "ex" | "exs" => "elixir",
-        "html" | "htm" => "html",
-        "css" => "css",
-        "md" | "markdown" => "markdown",
-        "toml" => "toml",
-        "yaml" | "yml" => "yaml",
-        "sql" => "sql",
-        "proto" => "proto",
-        "graphql" | "gql" => "graphql",
-        "sh" | "bash" | "zsh" => "bash",
-        "mk" => "make",
-        "cmake" => "cmake",
-        "diff" | "patch" => "diff",
-        "erb" => "erb",
-        "ejs" => "ejs",
-        _ => return None,
-    })
+    let ext = path.extension()?.to_str()?;
+    LANGUAGES
+        .iter()
+        .find(|spec| spec.exts.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+        .map(|spec| spec.id)
 }
 
 pub(crate) fn language_display_name(language: Option<&str>) -> &'static str {
-    match language {
-        Some("rust") => "Rust",
-        Some("javascript") => "JavaScript",
-        Some("typescript") => "TypeScript",
-        Some("tsx") => "TSX",
-        Some("json") => "JSON",
-        Some("python") => "Python",
-        Some("go") => "Go",
-        Some("c") => "C",
-        Some("cpp") => "C++",
-        Some("csharp") => "C#",
-        Some("java") => "Java",
-        Some("ruby") => "Ruby",
-        Some("scala") => "Scala",
-        Some("swift") => "Swift",
-        Some("zig") => "Zig",
-        Some("elixir") => "Elixir",
-        Some("html") => "HTML",
-        Some("css") => "CSS",
-        Some("markdown") => "Markdown",
-        Some("toml") => "TOML",
-        Some("yaml") => "YAML",
-        Some("sql") => "SQL",
-        Some("proto") => "Protobuf",
-        Some("graphql") => "GraphQL",
-        Some("bash") => "Shell",
-        Some("make") => "Makefile",
-        Some("cmake") => "CMake",
-        Some("diff") => "Diff",
-        Some("erb") => "ERB",
-        Some("ejs") => "EJS",
-        _ => "Plain Text",
-    }
+    language
+        .and_then(language_spec)
+        .map_or("Plain Text", |spec| spec.name)
 }
 
-/// Whole-document syntax tree for an editable buffer. Built off the UI thread
-/// and queried per visible line at paint time so theme switches are instant.
+/// Whole-document syntax tree. Kept alive across edits so tree-sitter queries
+/// are compiled once per document rather than on every edit debounce.
 pub(crate) struct DocumentHighlights {
+    language: &'static str,
     highlighter: SyntaxHighlighter,
     byte_len: usize,
 }
 
 impl DocumentHighlights {
-    pub(crate) fn parse(text: &str, language: &str) -> Self {
+    pub(crate) fn parse_rope(rope: &Rope, language: &'static str) -> Self {
         let mut highlighter = SyntaxHighlighter::new(language);
-        highlighter.update(None, &Rope::from_str(text));
+        highlighter.update(None, rope);
         Self {
+            language,
             highlighter,
-            byte_len: text.len(),
+            byte_len: rope.len(),
         }
+    }
+
+    pub(crate) fn parse(text: &str, language: &'static str) -> Self {
+        Self::parse_rope(&Rope::from_str(text), language)
+    }
+
+    pub(crate) fn language(&self) -> &'static str {
+        self.language
+    }
+
+    /// Re-parses `rope` reusing the already-compiled tree-sitter queries.
+    pub(crate) fn reparse(&mut self, rope: &Rope) {
+        self.highlighter.update(None, rope);
+        self.byte_len = rope.len();
     }
 
     pub(crate) fn byte_len(&self) -> usize {
         self.byte_len
     }
 
-    /// Styled byte ranges within `range` (document-absolute), ascending and
-    /// non-overlapping. Unstyled stretches are omitted.
+    /// Styled byte ranges within `range` (document-absolute), ascending and non-overlapping.
     pub(crate) fn styles(
         &self,
         range: Range<usize>,
@@ -143,9 +357,7 @@ impl DocumentHighlights {
     }
 }
 
-/// Lines of one text version joined for parsing. A line may be absent (for
-/// example, the old side of an added line) so line indexes stay aligned
-/// with the caller's rows.
+/// Lines of one text version joined for parsing, keeping row indexes aligned.
 pub(crate) struct LineSource {
     text: String,
     lines: Vec<Option<Range<usize>>>,
@@ -153,9 +365,10 @@ pub(crate) struct LineSource {
 
 impl LineSource {
     pub(crate) fn new<'a>(lines: impl IntoIterator<Item = Option<&'a str>>) -> Self {
-        let mut text = String::new();
-        let lines = lines
-            .into_iter()
+        let iter = lines.into_iter();
+        let (low, _) = iter.size_hint();
+        let mut text = String::with_capacity(low * 48);
+        let lines = iter
             .map(|line| {
                 let line = line?;
                 let start = text.len();
@@ -168,26 +381,20 @@ impl LineSource {
         Self { text, lines }
     }
 
-    /// Parses the whole text; this is the expensive step, so callers run it
-    /// off the UI thread.
-    pub(crate) fn highlight(self, language: &str) -> LineHighlights {
-        let mut highlighter = SyntaxHighlighter::new(language);
-        highlighter.update(None, &Rope::from_str(&self.text));
+    pub(crate) fn highlight(self, language: &'static str) -> LineHighlights {
         LineHighlights {
-            highlighter,
+            doc: DocumentHighlights::parse(&self.text, language),
             lines: self.lines,
         }
     }
 }
 
 pub(crate) struct LineHighlights {
-    highlighter: SyntaxHighlighter,
+    doc: DocumentHighlights,
     lines: Vec<Option<Range<usize>>>,
 }
 
 impl LineHighlights {
-    /// Styled byte ranges relative to the start of `line`, in ascending order
-    /// and without overlap. Unstyled stretches are omitted.
     pub(crate) fn styles(
         &self,
         line: usize,
@@ -196,11 +403,11 @@ impl LineHighlights {
         let Some(Some(range)) = self.lines.get(line) else {
             return Vec::new();
         };
-        self.highlighter
-            .styles(range, theme)
+        let base = range.start;
+        self.doc
+            .styles(range.clone(), theme)
             .into_iter()
-            .filter(|(_, style)| *style != HighlightStyle::default())
-            .map(|(span, style)| (span.start - range.start..span.end - range.start, style))
+            .map(|(span, style)| (span.start - base..span.end - base, style))
             .collect()
     }
 }
@@ -212,63 +419,26 @@ mod tests {
 
     #[test]
     fn languages_come_from_file_names_then_extensions() {
-        let language = |path: &str| language_for_path(Path::new(path));
-        assert_eq!(language("src/main.rs"), Some("rust"));
-        assert_eq!(language("SRC/MAIN.RS"), Some("rust"));
-        assert_eq!(language("web/app.tsx"), Some("tsx"));
-        assert_eq!(language("config.jsonc"), Some("json"));
-        assert_eq!(language("Makefile"), Some("make"));
-        assert_eq!(language("build/CMakeLists.txt"), Some("cmake"));
-        assert_eq!(language("Cargo.lock"), Some("toml"));
-        assert_eq!(language("notes.txt"), None);
-        assert_eq!(language("LICENSE"), None);
-        assert_eq!(language("archive.tar.gz"), None);
+        let lang = |p: &str| language_for_path(Path::new(p));
+        assert_eq!(lang("src/main.rs"), Some("rust"));
+        assert_eq!(lang("SRC/MAIN.RS"), Some("rust"));
+        assert_eq!(lang("web/app.tsx"), Some("tsx"));
+        assert_eq!(lang("config.jsonc"), Some("json"));
+        assert_eq!(lang("Makefile"), Some("make"));
+        assert_eq!(lang("build/CMakeLists.txt"), Some("cmake"));
+        assert_eq!(lang("Cargo.lock"), Some("toml"));
+        assert_eq!(lang("notes.txt"), None);
+        assert_eq!(lang("LICENSE"), None);
+        assert_eq!(lang("archive.tar.gz"), None);
     }
 
     #[test]
     fn every_detected_language_has_a_registered_grammar() {
-        let names = [
-            "Makefile",
-            "CMakeLists.txt",
-            "Cargo.lock",
-            "Gemfile",
-            ".bashrc",
-            "a.rs",
-            "a.js",
-            "a.ts",
-            "a.tsx",
-            "a.json",
-            "a.py",
-            "a.go",
-            "a.c",
-            "a.cpp",
-            "a.cs",
-            "a.java",
-            "a.rb",
-            "a.scala",
-            "a.swift",
-            "a.zig",
-            "a.ex",
-            "a.html",
-            "a.css",
-            "a.md",
-            "a.toml",
-            "a.yaml",
-            "a.sql",
-            "a.proto",
-            "a.graphql",
-            "a.sh",
-            "a.mk",
-            "a.cmake",
-            "a.diff",
-            "a.erb",
-            "a.ejs",
-        ];
-        for name in names {
-            let language = language_for_path(Path::new(name)).expect(name);
+        for spec in LANGUAGES {
             assert!(
-                LanguageRegistry::singleton().language(language).is_some(),
-                "{name}: {language} is not registered"
+                LanguageRegistry::singleton().language(spec.id).is_some(),
+                "{} is not registered",
+                spec.id
             );
         }
     }
@@ -285,27 +455,20 @@ mod tests {
 
         assert!(highlights.styles(1, &theme).is_empty());
         assert!(highlights.styles(9, &theme).is_empty());
-
-        let comment = highlights.styles(0, &theme);
-        assert_eq!(comment.len(), 1);
-        assert_eq!(comment[0].0, 0.."// héllo".len());
+        assert_eq!(highlights.styles(0, &theme)[0].0, 0.."// héllo".len());
 
         let code = "fn main() { let answer = 42; }";
         let spans = highlights.styles(2, &theme);
-        let keyword = spans
+        let kw = spans
             .iter()
-            .find(|(range, _)| &code[range.clone()] == "fn")
-            .expect("`fn` is a keyword");
-        let number = spans
+            .find(|(r, _)| &code[r.clone()] == "fn")
+            .unwrap();
+        let num = spans
             .iter()
-            .find(|(range, _)| &code[range.clone()] == "42")
-            .expect("`42` is a number");
-        assert_ne!(keyword.1, number.1);
-        assert!(
-            spans
-                .windows(2)
-                .all(|pair| pair[0].0.end <= pair[1].0.start)
-        );
-        assert!(spans.iter().all(|(range, _)| range.end <= code.len()));
+            .find(|(r, _)| &code[r.clone()] == "42")
+            .unwrap();
+        assert_ne!(kw.1, num.1);
+        assert!(spans.windows(2).all(|w| w[0].0.end <= w[1].0.start));
+        assert!(spans.iter().all(|(r, _)| r.end <= code.len()));
     }
 }

@@ -1,45 +1,44 @@
-use super::*;
-use crate::views::controls::{FocusVisible, hover_label, menu_item};
-use gpui_component::input::{Input, InputEvent};
+use std::time::Duration;
+
 use notify::Watcher;
-use std::{sync::atomic::Ordering, time::Duration};
+
+use super::*;
+use crate::views::controls::{deferred_menu_item, menu_item};
 
 #[derive(Clone)]
 pub(super) struct FileDrag {
     pub(super) paths: Arc<Vec<PathBuf>>,
 }
+
 impl Render for FileDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let count = self.paths.len();
+        let n = self.paths.len();
         div()
             .px(px(10.0))
             .py(px(4.0))
-            .rounded(px(chrome::CONTROL_RADIUS))
-            .border_1()
-            .border_color(theme::edge_hard())
-            .bg(theme::panel_lift())
+            .box_border(
+                chrome::CONTROL_RADIUS,
+                theme::edge_hard(),
+                theme::panel_lift(),
+            )
             .font_family(chrome::CHROME_FONT)
             .text_size(px(12.0))
             .text_color(theme::bone())
-            .child(format!("{count} item{}", if count == 1 { "" } else { "s" }))
+            .child(format!("{n} item{}", plural(n)))
     }
 }
 
 #[derive(Clone, Copy)]
 enum FileAction {
     Open,
-    NewFile,
-    NewFolder,
+    New { dir: bool },
     Rename,
-    Copy,
-    Cut,
+    Clip { cut: bool },
     Paste,
     Duplicate,
     Trash,
-    CopyPath,
-    CopyRelative,
-    Reveal,
-    RevealProject,
+    CopyPath { relative: bool },
+    Reveal { root: bool },
     CopyProjectPath,
     Collapse,
     Hidden,
@@ -54,6 +53,7 @@ pub(super) struct NameEdit {
     directory: bool,
     _subscription: Subscription,
 }
+
 impl NameEdit {
     pub(super) fn render(
         &self,
@@ -74,85 +74,55 @@ impl NameEdit {
                 .parent
                 .strip_prefix(root)
                 .ok()
-                .filter(|relative| !relative.as_os_str().is_empty())
+                .filter(|r| !r.as_os_str().is_empty())
             {
-                Some(relative) => format!("{kind} in {}", relative.to_string_lossy()),
+                Some(rel) => format!("{kind} in {}", rel.to_string_lossy()),
                 None => kind.to_owned(),
             }
         };
         div()
+            .col(6.0)
             .mx(px(12.0))
             .mb(px(8.0))
             .p(px(8.0))
-            .rounded(px(chrome::CONTROL_RADIUS))
-            .border_1()
-            .border_color(theme::edge())
-            .bg(theme::chrome())
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
+            .box_border(chrome::CONTROL_RADIUS, theme::edge(), theme::chrome())
             .child(
-                div()
+                detail_text(heading)
                     .truncate()
-                    .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                    .line_height(px(chrome::DETAIL_LINE_HEIGHT))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::bone_dim())
-                    .child(heading),
+                    .text_color(theme::bone_dim()),
             )
             .child(
                 Input::new(&self.input)
                     .h(px(32.0))
                     .disabled(pending)
-                    .when(error.is_some(), |input| input.border_color(theme::error())),
+                    .when(error.is_some(), |i| i.border_color(theme::error())),
             )
-            .when_some(error, |form, error| {
-                form.child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme::error())
-                        .child(error.to_owned()),
-                )
-            })
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(theme::ash())
-                    .child("Enter to save · Esc to cancel"),
-            )
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && view.operation.is_none() {
-                    view.edit = None;
-                    view.operation_error = None;
-                    window.focus(&view.focus);
+            .children(error.map(|e| detail_text(e.to_owned()).text_color(theme::error())))
+            .child(detail_text("Enter to save · Esc to cancel"))
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                if e.keystroke.key == "escape" && v.s.operation.is_none() {
+                    v.cancel_edit(w, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }
             }))
             .child(
                 div()
-                    .flex()
-                    .gap(px(6.0))
-                    .child(control_enabled(
-                        "Apply",
+                    .row(6.0)
+                    .child(quiet_btn("name-apply", "Apply", !pending).on_act(
                         !pending,
-                        cx.listener(|view, _, window, cx| view.finish_name(window, cx)),
+                        cx,
+                        FilesPanel::finish_name,
                     ))
-                    .child(control_enabled(
-                        "Cancel",
+                    .child(quiet_btn("name-cancel", "Cancel", !pending).on_act(
                         !pending,
-                        cx.listener(|view, _, window, cx| {
-                            view.edit = None;
-                            view.operation_error = None;
-                            window.focus(&view.focus);
-                            cx.notify();
-                        }),
+                        cx,
+                        FilesPanel::cancel_edit,
                     )),
             )
     }
 }
 
-/// What a menu was opened on; it decides which actions are offered.
 #[derive(Clone, Copy, PartialEq)]
 enum MenuTarget {
     Panel,
@@ -167,57 +137,96 @@ struct FileClipboard {
     cut: bool,
 }
 
+fn read_file_clipboard(cx: &gpui::App) -> Option<FileClipboard> {
+    cx.read_from_clipboard()
+        .and_then(|item| item.metadata().and_then(|m| serde_json::from_str(m).ok()))
+}
+
+fn clipboard_transfer(cx: &gpui::App) -> Result<(Vec<PathBuf>, bool), String> {
+    if let Some(clip) = read_file_clipboard(cx) {
+        return Ok((clip.paths, clip.cut));
+    }
+    #[cfg(windows)]
+    {
+        file_operations::system_clipboard_files().map(|p| (p, false))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Copy files in the explorer first, or drag files here.".into())
+    }
+}
+
+fn join_paths(paths: &[PathBuf], strip_root: Option<&Path>) -> String {
+    paths
+        .iter()
+        .map(|p| {
+            strip_root
+                .and_then(|r| p.strip_prefix(r).ok())
+                .unwrap_or(p)
+                .to_string_lossy()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl FilesPanel {
+    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.s.edit = None;
+        self.s.operation_error = None;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
     pub(super) fn select(&mut self, index: usize, toggle: bool, range: bool, previous: usize) {
-        if index >= self.rows.len() {
+        if index >= self.s.rows.len() {
             return;
         }
         if range {
-            if self.marked.is_empty() {
-                self.anchor = previous;
+            if self.s.marked.is_empty() {
+                self.s.anchor = previous;
             }
-            self.anchor = self.anchor.min(self.rows.len() - 1);
-            self.marked.clear();
-            for row in &self.rows[self.anchor.min(index)..=self.anchor.max(index)] {
-                self.marked.insert(row.entry.path.clone());
-            }
-        } else if toggle {
-            let path = self.rows[index].entry.path.clone();
-            if !self.marked.remove(&path) {
-                self.marked.insert(path);
-            }
-            self.anchor = index;
-        } else {
-            self.marked.clear();
-            self.marked.insert(self.rows[index].entry.path.clone());
-            self.anchor = index;
-        }
-        self.selected = index;
-    }
-    pub(super) fn selected_paths(&self) -> Vec<PathBuf> {
-        file_operations::unique_roots(
-            self.rows
+            self.s.anchor = self.s.anchor.min(self.s.rows.len() - 1);
+            let (lo, hi) = (self.s.anchor.min(index), self.s.anchor.max(index));
+            self.s.marked = self.s.rows[lo..=hi]
                 .iter()
-                .filter(|row| self.marked.contains(&row.entry.path))
-                .map(|row| row.entry.path.clone())
-                .collect(),
-        )
+                .map(|r| r.entry.path.clone())
+                .collect();
+        } else {
+            let path = self.s.rows[index].entry.path.clone();
+            if !toggle {
+                self.s.marked.clear();
+                self.s.marked.insert(path);
+            } else if !self.s.marked.remove(&path) {
+                self.s.marked.insert(path);
+            }
+            self.s.anchor = index;
+        }
+        self.s.selected = index;
+        self.sync_marked_drag();
     }
+
+    pub(super) fn selected_paths(&self) -> Vec<PathBuf> {
+        let marked = self
+            .s
+            .rows
+            .iter()
+            .filter(|r| self.s.marked.contains(&r.entry.path))
+            .map(|r| r.entry.path.clone())
+            .collect();
+        file_operations::unique_roots(marked)
+    }
+
     fn destination(&self) -> PathBuf {
-        self.rows
-            .get(self.selected)
-            .filter(|row| self.marked.contains(&row.entry.path))
-            .map(|row| {
-                if row.entry.is_dir {
-                    row.entry.path.clone()
-                } else {
-                    row.entry.path.parent().unwrap_or(&self.root).to_path_buf()
-                }
-            })
+        self.s
+            .rows
+            .get(self.s.selected)
+            .filter(|r| self.s.marked.contains(&r.entry.path))
+            .map(|r| entry_dir(&r.entry, &self.root))
             .unwrap_or_else(|| self.root.clone())
     }
+
     pub(super) fn perform(&mut self, operation: Operation, _: &mut Window, cx: &mut Context<Self>) {
-        if self.operation.is_some() {
+        if self.s.operation.is_some() {
             return;
         }
         let affected = match &operation {
@@ -228,107 +237,91 @@ impl FilesPanel {
             | Operation::Trash(paths) => paths.clone(),
             _ => Vec::new(),
         };
-        if self.terminal.upgrade().is_some_and(|terminal| {
-            terminal
-                .read(cx)
-                .paths_busy(&affected, matches!(operation, Operation::Trash(_)), cx)
-        }) {
-            self.operation_error = Some("Save changed files and wait for open files to finish loading or saving, then retry.".into());
-            cx.notify();
-            return;
-        }
-        self.operation_error = None;
         let Some(terminal) = self.terminal.upgrade() else {
             return;
         };
-        if !terminal.update(cx, |terminal, cx| terminal.begin_file_change(true, cx)) {
-            self.operation_error =
-                Some("Wait for the current file operation to finish, then retry.".into());
-            cx.notify();
-            return;
+        if terminal
+            .read(cx)
+            .paths_busy(&affected, matches!(operation, Operation::Trash(_)), cx)
+        {
+            self.s.operation_error = Some(
+                "Save changed files and wait for open files to finish loading or saving, then retry."
+                    .into(),
+            );
+            return cx.notify();
         }
-        let cancellation = Arc::new(AtomicBool::new(false));
-        self.operation = Some(cancellation.clone());
+        self.s.operation_error = None;
+        if !terminal.update(cx, |t, cx| t.begin_file_change(true, cx)) {
+            self.s.operation_error =
+                Some("Wait for the current file operation to finish, then retry.".into());
+            return cx.notify();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.s.operation = Some(cancel.clone());
         let root = self.root.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { file_operations::run(&root, operation, &cancellation) });
+            .spawn(async move { file_operations::run(&root, operation, &cancel) });
         cx.spawn(async move |view, cx| {
             let outcome = work.await;
-            let _ = terminal.update(cx, |terminal, cx| {
-                terminal.files_moved(&outcome.moved, cx);
-                terminal.end_file_change(cx);
+            let _ = terminal.update(cx, |t, cx| {
+                t.files_moved(&outcome.moved, cx);
+                t.end_file_change(cx);
             });
-            let _ = view.update(cx, |view, cx| {
-                view.operation = None;
-                view.operation_error = outcome.error;
-                if view.operation_error.is_none() {
-                    view.edit = None;
-                    if let Some(created) = outcome.created.first() {
-                        let mut parent = created.parent();
-                        while let Some(dir) = parent {
-                            if dir == view.root || !dir.starts_with(&view.root) {
-                                break;
-                            }
-                            view.expanded.insert(dir.to_path_buf());
-                            parent = dir.parent();
-                        }
-                        view.pending_select = Some(created.clone());
-                    }
-                }
-                view.expanded = view
-                    .expanded
-                    .drain()
-                    .filter_map(|path| {
-                        if outcome
-                            .removed
-                            .iter()
-                            .any(|removed| path.starts_with(removed))
-                        {
-                            return None;
-                        }
-                        Some(
-                            outcome
-                                .moved
-                                .iter()
-                                .find_map(|(from, to)| {
-                                    path.strip_prefix(from)
-                                        .ok()
-                                        .map(|relative| to.join(relative))
-                                })
-                                .unwrap_or(path),
-                        )
-                    })
-                    .collect();
-                view.directories.retain(|path, _| {
-                    !outcome
-                        .removed
-                        .iter()
-                        .chain(outcome.moved.iter().map(|(from, _)| from))
-                        .any(|removed| path.starts_with(removed))
-                });
-                if !outcome.moved.is_empty()
-                    && let Some(clipboard) = cx.read_from_clipboard().and_then(|item| {
-                        item.metadata().and_then(|metadata| {
-                            serde_json::from_str::<FileClipboard>(metadata).ok()
-                        })
-                    })
-                    && clipboard.cut
-                    && clipboard
-                        .paths
-                        .iter()
-                        .all(|path| outcome.moved.iter().any(|(from, _)| from == path))
-                {
-                    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-                }
-                view.refresh(cx);
-                cx.emit(ProjectPanelEvent::FilesChanged);
-                cx.notify();
-            });
+            let _ = view.update(cx, |v, cx| v.apply_op_outcome(outcome, cx));
         })
         .detach();
         cx.notify();
     }
+
+    fn apply_op_outcome(&mut self, outcome: file_operations::Outcome, cx: &mut Context<Self>) {
+        self.s.operation = None;
+        self.s.operation_error = outcome.error;
+        if self.s.operation_error.is_none() {
+            self.s.edit = None;
+            if let Some(created) = outcome.created.first() {
+                let anc = created
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|d| *d != self.root && d.starts_with(&self.root));
+                self.s.expanded.extend(anc.map(Path::to_path_buf));
+                self.s.pending_select = Some(created.clone());
+            }
+        }
+        self.s.expanded = self
+            .s
+            .expanded
+            .drain()
+            .filter(|p| !outcome.removed.iter().any(|r| p.starts_with(r)))
+            .map(|p| {
+                outcome
+                    .moved
+                    .iter()
+                    .find_map(|(from, to)| p.strip_prefix(from).ok().map(|rel| to.join(rel)))
+                    .unwrap_or(p)
+            })
+            .collect();
+        self.s.directories.retain(|p, _| {
+            !outcome
+                .removed
+                .iter()
+                .chain(outcome.moved.iter().map(|(f, _)| f))
+                .any(|r| p.starts_with(r))
+        });
+        if !outcome.moved.is_empty()
+            && let Some(clip) = read_file_clipboard(cx)
+            && clip.cut
+            && clip
+                .paths
+                .iter()
+                .all(|p| outcome.moved.iter().any(|(f, _)| f == p))
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+        }
+        self.refresh(cx);
+        cx.emit(ProjectPanelEvent::FilesChanged);
+    }
+
     fn begin_name(
         &mut self,
         directory: bool,
@@ -336,137 +329,108 @@ impl FilesPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.operation.is_some() {
+        if self.s.operation.is_some() {
             return;
         }
-        let source = if rename {
-            self.selected_paths().into_iter().next()
-        } else {
-            None
-        };
+        let source = rename
+            .then(|| self.selected_paths().into_iter().next())
+            .flatten();
         if rename && source.is_none() {
             return;
         }
         let parent = source
             .as_ref()
-            .and_then(|path| path.parent())
+            .and_then(|p| p.parent())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.destination());
         let name = source
             .as_ref()
-            .and_then(|path| path.file_name())
-            .map(|name| name.to_string_lossy().into_owned())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
-        let subscription = cx.subscribe_in(&input, window, |view, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                view.finish_name(window, cx);
+        let _subscription = cx.subscribe_in(&input, window, |v, _, e, w, cx| {
+            if matches!(e, InputEvent::PressEnter { .. }) {
+                v.finish_name(w, cx);
             }
         });
-        input.update(cx, |input, cx| input.focus(window, cx));
-        self.edit = Some(NameEdit {
+        input.update(cx, |i, cx| i.focus(window, cx));
+        self.s.edit = Some(NameEdit {
             input,
             parent,
             source,
             directory,
-            _subscription: subscription,
+            _subscription,
         });
-        self.operation_error = None;
+        self.s.operation_error = None;
         cx.notify();
     }
+
     fn finish_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.operation.is_some() {
+        if self.s.operation.is_some() {
             return;
         }
-        let Some(edit) = &self.edit else {
-            return;
-        };
+        let Some(edit) = &self.s.edit else { return };
         let name = edit.input.read(cx).value().to_string();
         match file_operations::named_path(&edit.parent, &name) {
             Ok(path) => {
-                let operation = if let Some(from) = &edit.source {
-                    Operation::Rename {
+                let op = match &edit.source {
+                    Some(from) => Operation::Rename {
                         from: from.clone(),
                         to: path,
-                    }
-                } else {
-                    Operation::Create {
+                    },
+                    None => Operation::Create {
                         path,
                         directory: edit.directory,
-                    }
+                    },
                 };
-                self.perform(operation, window, cx);
+                self.perform(op, window, cx);
             }
-            Err(error) => {
-                self.operation_error = Some(error);
+            Err(err) => {
+                self.s.operation_error = Some(err);
                 cx.notify();
             }
         }
     }
+
     fn action(&mut self, action: FileAction, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self.selected_paths();
         match action {
-            FileAction::Open => self.open_row(self.selected, cx),
-            FileAction::NewFile | FileAction::NewFolder => {
-                self.begin_name(matches!(action, FileAction::NewFolder), false, window, cx)
-            }
-            FileAction::Rename => self.begin_name(false, true, window, cx),
-            FileAction::Copy | FileAction::Cut if !paths.is_empty() => {
-                let text = paths
-                    .iter()
-                    .map(|path| path.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("\n");
+            FileAction::Open => self.open_row(self.s.selected, cx),
+            FileAction::New { dir } => return self.begin_name(dir, false, window, cx),
+            FileAction::Rename => return self.begin_name(false, true, window, cx),
+            FileAction::Clip { cut } if !paths.is_empty() => {
                 cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
-                    text,
+                    join_paths(&paths, None),
                     FileClipboard {
                         paths: paths.clone(),
-                        cut: matches!(action, FileAction::Cut),
+                        cut,
                     },
                 ));
                 #[cfg(windows)]
-                if matches!(action, FileAction::Copy) {
-                    self.operation_error = file_operations::copy_to_system_clipboard(&paths).err();
+                if !cut {
+                    self.s.operation_error =
+                        file_operations::copy_to_system_clipboard(&paths).err();
                 }
             }
-            FileAction::Paste => {
-                if let Some(clipboard) = cx.read_from_clipboard().and_then(|item| {
-                    item.metadata()
-                        .and_then(|text| serde_json::from_str::<FileClipboard>(text).ok())
-                }) {
-                    self.perform(
+            FileAction::Paste => match clipboard_transfer(cx) {
+                Ok((paths, cut)) => {
+                    let destination = self.destination();
+                    return self.perform(
                         Operation::Transfer {
-                            paths: clipboard.paths,
-                            destination: self.destination(),
-                            cut: clipboard.cut,
+                            paths,
+                            destination,
+                            cut,
                         },
                         window,
                         cx,
                     );
-                } else {
-                    #[cfg(windows)]
-                    match file_operations::system_clipboard_files() {
-                        Ok(paths) => self.perform(
-                            Operation::Transfer {
-                                paths,
-                                destination: self.destination(),
-                                cut: false,
-                            },
-                            window,
-                            cx,
-                        ),
-                        Err(error) => self.operation_error = Some(error),
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        self.operation_error =
-                            Some("Copy files in the explorer first, or drag files here.".into());
-                    }
                 }
-            }
+                Err(err) => self.s.operation_error = Some(err),
+            },
             FileAction::Duplicate if !paths.is_empty() => {
                 let destination = paths[0].parent().unwrap_or(&self.root).to_path_buf();
-                self.perform(
+                return self.perform(
                     Operation::Transfer {
                         paths,
                         destination,
@@ -476,7 +440,7 @@ impl FilesPanel {
                     cx,
                 );
             }
-            FileAction::Trash if !paths.is_empty() && self.operation.is_none() => {
+            FileAction::Trash if !paths.is_empty() && self.s.operation.is_none() => {
                 let prompt = window.prompt(
                     gpui::PromptLevel::Warning,
                     &format!("Move {} item(s) to the Recycle Bin?", paths.len()),
@@ -486,85 +450,81 @@ impl FilesPanel {
                 );
                 cx.spawn_in(window, async move |view, cx| {
                     if prompt.await == Ok(1) {
-                        let _ = view.update_in(cx, |view, window, cx| {
-                            view.perform(Operation::Trash(paths), window, cx)
-                        });
+                        let _ = view
+                            .update_in(cx, |v, w, cx| v.perform(Operation::Trash(paths), w, cx));
                     }
                 })
                 .detach();
             }
-            FileAction::CopyPath | FileAction::CopyRelative => {
-                let text = paths
-                    .iter()
-                    .map(|path| {
-                        if matches!(action, FileAction::CopyRelative) {
-                            path.strip_prefix(&self.root).unwrap_or(path)
-                        } else {
-                            path.as_path()
-                        }
-                        .to_string_lossy()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            FileAction::CopyPath { relative } => {
+                let root = relative.then_some(self.root.as_path());
+                cx.write_to_clipboard(ClipboardItem::new_string(join_paths(&paths, root)));
             }
-            FileAction::Reveal => cx.reveal_path(paths.first().unwrap_or(&self.root)),
-            FileAction::RevealProject => cx.reveal_path(&self.root),
+            FileAction::Reveal { root } => cx.reveal_path(if root {
+                &self.root
+            } else {
+                paths.first().unwrap_or(&self.root)
+            }),
             FileAction::CopyProjectPath => cx.write_to_clipboard(ClipboardItem::new_string(
                 self.root.to_string_lossy().into_owned(),
             )),
             FileAction::Collapse => {
-                self.expanded.clear();
+                self.s.expanded.clear();
                 self.rebuild_rows();
             }
             FileAction::Hidden => {
-                self.hide_hidden = !self.hide_hidden;
+                self.s.hide_hidden = !self.s.hide_hidden;
                 self.rebuild_rows();
             }
             FileAction::HideSidebar => cx.emit(ProjectPanelEvent::ToggleSidebar),
             FileAction::Refresh => {
                 self.refresh(cx);
-                cx.emit(ProjectPanelEvent::FilesChanged);
+                return cx.emit(ProjectPanelEvent::FilesChanged);
             }
             _ => {}
         }
         cx.notify();
     }
+
     pub(super) fn file_shortcut(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let modifiers = event.keystroke.modifiers;
+        let m = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        let action = match (modifiers.control, modifiers.shift, key) {
-            (true, false, "c") => Some(FileAction::Copy),
-            (true, false, "x") => Some(FileAction::Cut),
+        if self.s.operation.is_some() && key != "escape" {
+            cx.stop_propagation();
+            return true;
+        }
+        let action = match (m.control, m.shift, key) {
+            (true, false, "c") => Some(FileAction::Clip { cut: false }),
+            (true, false, "x") => Some(FileAction::Clip { cut: true }),
             (true, false, "v") => Some(FileAction::Paste),
             (true, false, "d") => Some(FileAction::Duplicate),
-            (true, false, "n") => Some(FileAction::NewFile),
-            (true, true, "n") => Some(FileAction::NewFolder),
-            (true, true, "c") => Some(FileAction::CopyRelative),
+            (true, false, "n") => Some(FileAction::New { dir: false }),
+            (true, true, "n") => Some(FileAction::New { dir: true }),
+            (true, true, "c") => Some(FileAction::CopyPath { relative: true }),
             (false, false, "f2") => Some(FileAction::Rename),
             (false, false, "delete") => Some(FileAction::Trash),
             (false, false, "f5") => Some(FileAction::Refresh),
             _ => None,
         };
-        if self.operation.is_some() && key != "escape" {
+        if let Some(action) = action {
+            self.action(action, window, cx);
             cx.stop_propagation();
             return true;
         }
-        if let Some(action) = action {
-            self.action(action, window, cx);
-        } else if modifiers.control && key == "a" {
-            self.marked = self.rows.iter().map(|row| row.entry.path.clone()).collect();
+        if m.control && key == "a" {
+            self.s.marked = self.s.rows.iter().map(|r| r.entry.path.clone()).collect();
+            self.sync_marked_drag();
         } else if key == "escape" {
-            if let Some(cancel) = &self.operation {
+            if let Some(cancel) = &self.s.operation {
                 cancel.store(true, Ordering::Release);
             }
-            self.edit = None;
-            self.operation_error = None;
+            self.s.edit = None;
+            self.s.operation_error = None;
         } else {
             return false;
         }
@@ -572,198 +532,161 @@ impl FilesPanel {
         cx.notify();
         true
     }
+
     pub(super) fn open_context_menu(
         &mut self,
         index: usize,
-        position: gpui::Point<gpui::Pixels>,
+        position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = self.rows.get(index) else {
+        let Some(row) = self.s.rows.get(index) else {
             return;
         };
         let is_dir = row.entry.is_dir;
-        if !self.marked.contains(&row.entry.path) {
+        if !self.s.marked.contains(&row.entry.path) {
             self.select(index, false, false, index);
         }
-        self.selection_visible = true;
-        let target = match self.marked.len() {
+        self.s.selection_visible = true;
+        let target = match self.s.marked.len() {
             0 | 1 if is_dir => MenuTarget::Folder,
             0 | 1 => MenuTarget::File,
             count => MenuTarget::Many(count),
         };
-        let can_paste = Self::can_paste(cx);
-        let owner = cx.weak_entity();
-        let focus = self.focus.clone();
+        let can_paste = clipboard_transfer(cx).is_ok_and(|(p, _)| !p.is_empty());
+        let (owner, focus) = (cx.entity(), self.focus.clone());
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            Self::menu(menu.action_context(focus), owner, target, can_paste, false)
+            Self::menu(menu.action_context(focus), &owner, target, can_paste, false)
         });
-        let subscription = cx.subscribe(&menu, |view, _, _: &gpui::DismissEvent, cx| {
-            view.context_menu = None;
+        let sub = cx.subscribe(&menu, |v, _, _: &gpui::DismissEvent, cx| {
+            v.s.context_menu = None;
             cx.notify();
         });
-        use gpui::Focusable;
         window.focus(&menu.read(cx).focus_handle(cx));
-        self.context_menu = Some((menu, position, subscription));
+        self.s.context_menu = Some((menu, position, sub));
         cx.notify();
-    }
-
-    /// Paste is offered only when the app or Windows clipboard holds files.
-    fn can_paste(cx: &gpui::App) -> bool {
-        let internal = cx.read_from_clipboard().is_some_and(|item| {
-            item.metadata()
-                .and_then(|text| serde_json::from_str::<FileClipboard>(text).ok())
-                .is_some_and(|clipboard| !clipboard.paths.is_empty())
-        });
-        #[cfg(windows)]
-        let internal = internal
-            || file_operations::system_clipboard_files().is_ok_and(|paths| !paths.is_empty());
-        internal
     }
 
     fn menu(
         menu: PopupMenu,
-        owner: WeakEntity<Self>,
+        owner: &Entity<Self>,
         target: MenuTarget,
         can_paste: bool,
         show_hidden: bool,
     ) -> PopupMenu {
-        let item = |label: SharedString, shortcut: Option<&'static str>, action: FileAction| {
-            let owner = owner.clone();
-            menu_item(label, shortcut).on_click(move |_, window, cx| {
-                let owner = owner.clone();
-                // PopupMenu restores focus after invoking handlers. Run after dismissal
-                // so inline naming and native prompts retain their intended focus.
-                window.defer(cx, move |window, cx| {
-                    let _ = owner.update(cx, |view, cx| view.action(action, window, cx));
-                });
+        let act = |label: &str, key: Option<&'static str>, action: FileAction| {
+            deferred_menu_item(label.to_owned(), key, owner, move |v, w, cx| {
+                v.action(action, w, cx)
             })
         };
         if target == MenuTarget::Panel {
             return menu
-                .item(
-                    item("Show hidden files".into(), None, FileAction::Hidden).checked(show_hidden),
-                )
-                .item(item("Refresh".into(), Some("F5"), FileAction::Refresh))
+                .item(act("Show hidden files", None, FileAction::Hidden).checked(show_hidden))
+                .item(act("Refresh", Some("F5"), FileAction::Refresh))
                 .separator()
-                .item(item(
-                    "Reveal project in File Explorer".into(),
+                .item(act(
+                    "Reveal project in File Explorer",
                     None,
-                    FileAction::RevealProject,
+                    FileAction::Reveal { root: true },
                 ))
-                .item(item(
-                    "Copy project path".into(),
-                    None,
-                    FileAction::CopyProjectPath,
-                ))
+                .item(act("Copy project path", None, FileAction::CopyProjectPath))
                 .separator()
-                .item(item(
-                    "Hide sidebar".into(),
+                .item(act(
+                    "Hide sidebar",
                     Some("Ctrl+Shift+B"),
                     FileAction::HideSidebar,
                 ));
         }
         let many = match target {
-            MenuTarget::Many(count) => Some(count),
+            MenuTarget::Many(n) => Some(n),
             _ => None,
         };
-        menu.when_some(many, |menu, count| {
-            menu.item(menu_item(format!("{count} items selected"), None).disabled(true))
+        let trash = match many {
+            Some(n) => format!("Move {n} items to Recycle Bin"),
+            None => "Move to Recycle Bin".to_owned(),
+        };
+        let copy_path = if many.is_some() {
+            "Copy paths"
+        } else {
+            "Copy path"
+        };
+        let copy_rel = if many.is_some() {
+            "Copy relative paths"
+        } else {
+            "Copy relative path"
+        };
+        menu.when_some(many, |m, n| {
+            m.item(menu_item(format!("{n} items selected"), None).disabled(true))
                 .separator()
         })
-        .when(target == MenuTarget::File, |menu| {
-            menu.item(item("Open".into(), Some("Enter"), FileAction::Open))
+        .when(target == MenuTarget::File, |m| {
+            m.item(act("Open", Some("Enter"), FileAction::Open))
                 .separator()
         })
-        .when(target == MenuTarget::Folder, |menu| {
-            menu.item(item("New file".into(), Some("Ctrl+N"), FileAction::NewFile))
-                .item(item(
-                    "New folder".into(),
-                    Some("Ctrl+Shift+N"),
-                    FileAction::NewFolder,
-                ))
-                .separator()
+        .when(target == MenuTarget::Folder, |m| {
+            m.item(act(
+                "New file",
+                Some("Ctrl+N"),
+                FileAction::New { dir: false },
+            ))
+            .item(act(
+                "New folder",
+                Some("Ctrl+Shift+N"),
+                FileAction::New { dir: true },
+            ))
+            .separator()
         })
-        .item(item("Cut".into(), Some("Ctrl+X"), FileAction::Cut))
-        .item(item("Copy".into(), Some("Ctrl+C"), FileAction::Copy))
-        .when(many.is_none(), |menu| {
-            menu.item(item("Paste".into(), Some("Ctrl+V"), FileAction::Paste).disabled(!can_paste))
+        .item(act("Cut", Some("Ctrl+X"), FileAction::Clip { cut: true }))
+        .item(act("Copy", Some("Ctrl+C"), FileAction::Clip { cut: false }))
+        .when(many.is_none(), |m| {
+            m.item(act("Paste", Some("Ctrl+V"), FileAction::Paste).disabled(!can_paste))
         })
-        .item(item(
-            "Duplicate".into(),
-            Some("Ctrl+D"),
-            FileAction::Duplicate,
-        ))
+        .item(act("Duplicate", Some("Ctrl+D"), FileAction::Duplicate))
         .separator()
-        .item(item(
-            if many.is_some() {
-                "Copy paths"
-            } else {
-                "Copy path"
-            }
-            .into(),
+        .item(act(
+            copy_path,
             None,
-            FileAction::CopyPath,
+            FileAction::CopyPath { relative: false },
         ))
-        .item(item(
-            if many.is_some() {
-                "Copy relative paths"
-            } else {
-                "Copy relative path"
-            }
-            .into(),
+        .item(act(
+            copy_rel,
             Some("Ctrl+Shift+C"),
-            FileAction::CopyRelative,
+            FileAction::CopyPath { relative: true },
         ))
-        .when(many.is_none(), |menu| {
-            menu.item(item(
-                "Reveal in File Explorer".into(),
+        .when(many.is_none(), |m| {
+            m.item(act(
+                "Reveal in File Explorer",
                 None,
-                FileAction::Reveal,
+                FileAction::Reveal { root: false },
             ))
         })
         .separator()
-        .when(many.is_none(), |menu| {
-            menu.item(item("Rename".into(), Some("F2"), FileAction::Rename))
+        .when(many.is_none(), |m| {
+            m.item(act("Rename", Some("F2"), FileAction::Rename))
         })
-        .item(item(
-            match many {
-                Some(count) => format!("Move {count} items to Recycle Bin").into(),
-                None => "Move to Recycle Bin".into(),
-            },
-            Some("Delete"),
-            FileAction::Trash,
-        ))
+        .item(act(&trash, Some("Delete"), FileAction::Trash))
     }
+
     pub(super) fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_component::{
             button::{Button, ButtonVariants},
             menu::DropdownMenu,
         };
-        let owner = cx.weak_entity();
-        let pending = self.operation.is_some();
+        let (owner, more_owner) = (cx.entity(), cx.entity());
+        let (pending, show_hidden) = (self.s.operation.is_some(), !self.s.hide_hidden);
         div()
+            .row(2.0)
             .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(2.0))
             .child(
                 Button::new("new-file-menu")
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
+                            .row(4.0)
                             .font_family(chrome::CHROME_FONT)
                             .font_weight(FontWeight::NORMAL)
                             .text_size(px(12.0))
                             .text_color(theme::ash())
-                            .child(
-                                svg()
-                                    .path("icons/plus.svg")
-                                    .size(px(12.0))
-                                    .text_color(theme::ash()),
-                            )
+                            .child(icon_svg("icons/plus.svg", 12.0, theme::ash()))
                             .child("New"),
                     )
                     .px(px(4.0))
@@ -771,50 +694,28 @@ impl FilesPanel {
                     .h(px(28.0))
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .dropdown_menu(move |menu, _, _| {
-                        let file_owner = owner.clone();
-                        let folder_owner = owner.clone();
-                        menu.item(menu_item("New file", None).disabled(pending).on_click(
-                            move |_, window, cx| {
-                                let owner = file_owner.clone();
-                                window.defer(cx, move |window, cx| {
-                                    let _ = owner.update(cx, |view, cx| {
-                                        view.action(FileAction::NewFile, window, cx)
-                                    });
-                                });
-                            },
-                        ))
-                        .item(
-                            menu_item("New folder", None).disabled(pending).on_click(
-                                move |_, window, cx| {
-                                    let owner = folder_owner.clone();
-                                    window.defer(cx, move |window, cx| {
-                                        let _ = owner.update(cx, |view, cx| {
-                                            view.action(FileAction::NewFolder, window, cx)
-                                        });
-                                    });
-                                },
-                            ),
-                        )
+                        let new_item = |label, dir| {
+                            deferred_menu_item(label, None, &owner, move |v, w, cx| {
+                                v.action(FileAction::New { dir }, w, cx)
+                            })
+                            .disabled(pending)
+                        };
+                        menu.item(new_item("New file", false))
+                            .item(new_item("New folder", true))
                     }),
             )
-            .when(!self.expanded.is_empty(), |bar| {
-                bar.child(
-                    super::icon_control(
-                        "collapse-files",
-                        "Collapse all folders",
-                        "icons/collapse-all.svg",
-                    )
-                    .debug_selector(|| "collapse-files".into())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        cx.stop_propagation();
-                        view.action(FileAction::Collapse, window, cx);
-                    })),
+            .children((!self.s.expanded.is_empty()).then(|| {
+                hdr_btn(
+                    "collapse-files",
+                    "icons/collapse-all.svg",
+                    PANEL_ICON_SIZE,
+                    "Collapse all folders",
+                    true,
                 )
-            })
-            .child({
-                let owner = cx.weak_entity();
-                let show_hidden = !self.hide_hidden;
-                // The wrapper owns the tooltip so it follows the workbench reveal delay.
+                .debug_selector(|| "collapse-files".into())
+                .on_row_act(true, cx, |v, w, cx| v.action(FileAction::Collapse, w, cx))
+            }))
+            .child(
                 div()
                     .id("file-tree-actions-tip")
                     .tooltip(text_tooltip("More actions"))
@@ -825,74 +726,55 @@ impl FilesPanel {
                             .p_0()
                             .child(panel_icon("icons/overflow.svg"))
                             .on_click(|_, _, cx| cx.stop_propagation())
-                            .dropdown_menu(move |menu, _, _| {
-                                Self::menu(
-                                    menu,
-                                    owner.clone(),
-                                    MenuTarget::Panel,
-                                    false,
-                                    show_hidden,
-                                )
+                            .dropdown_menu(move |m, _, _| {
+                                Self::menu(m, &more_owner, MenuTarget::Panel, false, show_hidden)
                             }),
-                    )
-            })
-            .when(pending, |bar| {
-                bar.child(control(
-                    "Cancel",
-                    cx.listener(|view, _, _, cx| {
-                        if let Some(cancel) = &view.operation {
-                            cancel.store(true, Ordering::Release);
-                        }
-                        cx.notify();
-                    }),
-                ))
-            })
+                    ),
+            )
+            .children(pending.then(|| {
+                quiet_btn("cancel-file-op", "Cancel", true).on_act(true, cx, |v, _, cx| {
+                    if let Some(cancel) = &v.s.operation {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    cx.notify();
+                })
+            }))
     }
+
     pub(super) fn start_watching(&mut self, cx: &mut Context<Self>) {
-        if self.watching {
+        if self.s.watching {
             return;
         }
-        self.watching = true;
-        let root = self.root.clone();
-        let root_filter = root.clone();
-        let (sender, receiver) = async_channel::bounded(1);
+        self.s.watching = true;
+        let (root, root_filter) = (self.root.clone(), self.root.clone());
+        let fs_dirty = Arc::new(AtomicBool::new(false));
+        let watch_failed = Arc::new(AtomicBool::new(false));
+        let (fs_cb, fail_cb) = (Arc::clone(&fs_dirty), Arc::clone(&watch_failed));
+        let (tx, rx) = async_channel::bounded::<()>(1);
         let work = cx.background_executor().spawn(async move {
             let mut watcher =
-                notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                    if let Ok(event) = &event {
-                        if matches!(event.kind, notify::EventKind::Access(_)) {
-                            return;
-                        }
-                        if !event.paths.is_empty()
-                            && event
-                                .paths
-                                .iter()
-                                .all(|path| should_ignore_watch_path(&root_filter, path))
-                        {
-                            return;
-                        }
+                notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
+                    if handle_watch_event(&root_filter, ev, &fs_cb, &fail_cb) {
+                        let _ = tx.try_send(());
                     }
-                    let _ = sender.try_send(event.is_err());
                 })?;
             watcher.watch(&root, notify::RecursiveMode::Recursive)?;
             Ok::<_, notify::Error>(watcher)
         });
-        self.watch_task = Some(cx.spawn(async move |view, cx| {
+        self.s.watch_task = Some(cx.spawn(async move |view, cx| {
             let watcher = work.await;
-            if view
-                .update(cx, |view, cx| match watcher {
-                    Ok(watcher) => view.watcher = Some(watcher),
-                    Err(_) => {
-                        view.operation_error =
-                            Some("Automatic refresh is unavailable. Press F5 to refresh.".into());
-                        cx.notify();
-                    }
-                })
-                .is_err()
-            {
+            let attached = view.update(cx, |v, cx| match watcher {
+                Ok(w) => v.s.watcher = Some(w),
+                Err(_) => {
+                    v.s.operation_error =
+                        Some("Automatic refresh is unavailable. Press F5 to refresh.".into());
+                    cx.notify();
+                }
+            });
+            if attached.is_err() {
                 return;
             }
-            while let Ok(mut failed) = receiver.recv().await {
+            while rx.recv().await.is_ok() {
                 // Trailing-edge debounce bounded to ~1s so build storms coalesce into one refresh.
                 let mut waited = 0u32;
                 loop {
@@ -900,26 +782,23 @@ impl FilesPanel {
                         .timer(Duration::from_millis(250))
                         .await;
                     waited += 250;
-                    let mut saw_more = false;
-                    while let Ok(next_failed) = receiver.try_recv() {
-                        failed |= next_failed;
-                        saw_more = true;
-                    }
-                    if !saw_more || waited >= 1_000 {
+                    if std::iter::from_fn(|| rx.try_recv().ok()).count() == 0 || waited >= 1_000 {
                         break;
                     }
                 }
-                if view
-                    .update(cx, |view, cx| {
-                        if failed {
-                            view.operation_error =
-                                Some("File watching missed a change. Press F5 to refresh.".into());
-                        }
-                        view.refresh(cx);
-                        cx.emit(ProjectPanelEvent::FilesChanged);
-                    })
-                    .is_err()
-                {
+                let fs_changed = fs_dirty.swap(false, Ordering::AcqRel);
+                let failed = watch_failed.swap(false, Ordering::AcqRel);
+                let ok = view.update(cx, |v, cx| {
+                    if failed {
+                        v.s.operation_error =
+                            Some("File watching missed a change. Press F5 to refresh.".into());
+                    }
+                    if fs_changed || failed {
+                        v.refresh(cx);
+                    }
+                    cx.emit(ProjectPanelEvent::FilesChanged);
+                });
+                if ok.is_err() {
                     break;
                 }
             }
@@ -929,110 +808,103 @@ impl FilesPanel {
 
 impl Drop for FilesPanel {
     fn drop(&mut self) {
-        if let Some(cancel) = &self.filter_cancel {
-            cancel.store(true, Ordering::Release);
-        }
-        if let Some(cancel) = &self.operation {
-            cancel.store(true, Ordering::Release);
-        }
+        cancel_flag(&mut self.s.filter.cancel);
+        cancel_flag(&mut self.s.operation);
     }
 }
 
-/// Ignores noisy build/dependency trees and internal `.git` churn while keeping
-/// `.git/HEAD`, `.git/index`, and local branch refs visible so terminal Git
-/// commands still wake the panel.
-fn should_ignore_watch_path(root: &std::path::Path, path: &std::path::Path) -> bool {
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    let mut components = rel.components().filter_map(|c| c.as_os_str().to_str());
-    let Some(first) = components.next() else {
-        return false;
+fn handle_watch_event(
+    root: &Path,
+    event: notify::Result<notify::Event>,
+    fs_dirty: &AtomicBool,
+    watch_failed: &AtomicBool,
+) -> bool {
+    let Ok(event) = event else {
+        fs_dirty.store(true, Ordering::Release);
+        watch_failed.store(true, Ordering::Release);
+        return true;
     };
-    if first.eq_ignore_ascii_case(".git") {
-        let Some(second) = components.next() else {
-            return true;
-        };
-        if second.eq_ignore_ascii_case("index")
-            || second.eq_ignore_ascii_case("HEAD")
-            || second.eq_ignore_ascii_case("MERGE_HEAD")
-            || second.eq_ignore_ascii_case("REBASE_HEAD")
-        {
-            return false;
-        }
-        if second.eq_ignore_ascii_case("refs") {
-            return !components
-                .next()
-                .is_some_and(|c| c.eq_ignore_ascii_case("heads"));
-        }
+    if matches!(event.kind, notify::EventKind::Access(_)) {
+        return false;
+    }
+    if event.paths.is_empty() {
+        fs_dirty.store(true, Ordering::Release);
         return true;
     }
-    std::iter::once(first).chain(components).any(|part| {
-        matches!(
-            part,
-            "target"
-                | "node_modules"
-                | ".next"
-                | ".nuxt"
-                | ".turbo"
-                | ".cache"
-                | ".parcel-cache"
-                | "__pycache__"
-                | ".venv"
-                | "venv"
-        )
-    })
+    let mut relevant = false;
+    for path in &event.paths {
+        match classify_watch_path(root, path) {
+            WatchKind::Ignore => {}
+            WatchKind::GitOnly => relevant = true,
+            WatchKind::Worktree => {
+                relevant = true;
+                fs_dirty.store(true, Ordering::Release);
+            }
+        }
+    }
+    relevant
+}
+
+enum WatchKind {
+    Ignore,
+    GitOnly,
+    Worktree,
+}
+
+const IGNORED_WATCH_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    ".parcel-cache",
+    "__pycache__",
+    ".venv",
+    "venv",
+];
+
+/// Ignores noisy build/dependency trees and internal `.git` churn while classifying
+/// `.git/HEAD`, `.git/index`, and local branch refs as `GitOnly` so terminal Git
+/// commands wake the Git panel without triggering a file-tree reload.
+fn classify_watch_path(root: &Path, path: &Path) -> WatchKind {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let mut parts = rel.components().filter_map(|c| c.as_os_str().to_str());
+    let Some(first) = parts.next() else {
+        return WatchKind::Worktree;
+    };
+    if first.eq_ignore_ascii_case(".git") {
+        let Some(second) = parts.next() else {
+            return WatchKind::Ignore;
+        };
+        let relevant = ["index", "head", "merge_head", "rebase_head"]
+            .iter()
+            .any(|k| second.eq_ignore_ascii_case(k))
+            || (second.eq_ignore_ascii_case("refs")
+                && parts
+                    .next()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("heads")));
+        return if relevant {
+            WatchKind::GitOnly
+        } else {
+            WatchKind::Ignore
+        };
+    }
+    if std::iter::once(first)
+        .chain(parts)
+        .any(|p| IGNORED_WATCH_DIRS.contains(&p))
+    {
+        WatchKind::Ignore
+    } else {
+        WatchKind::Worktree
+    }
 }
 
 /// Rejects drops that would nest a folder in itself or move items where they
 /// already are, so the tree never highlights a target that would only fail.
-pub(super) fn accepts_drop(paths: &[PathBuf], destination: &std::path::Path, cut: bool) -> bool {
+pub(super) fn accepts_drop(paths: &[PathBuf], destination: &Path, cut: bool) -> bool {
     !paths.is_empty()
-        && paths.iter().all(|path| {
-            !destination.starts_with(path) && !(cut && path.parent() == Some(destination))
-        })
-}
-
-pub(super) fn control(
-    label: &'static str,
-    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    control_enabled(label, true, listener)
-}
-
-fn control_enabled(
-    label: &'static str,
-    enabled: bool,
-    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(label)
-        .group(label)
-        .tab_index(0)
-        .px(px(6.0))
-        .h(px(24.0))
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .font_weight(FontWeight::NORMAL)
-        .text_size(px(chrome::DETAIL_TEXT_SIZE))
-        .text_color(theme::ash())
-        .rounded(px(3.0))
-        .when(enabled, |button| {
-            button
-                .cursor_pointer()
-                .hover(|style| style.bg(theme::panel_hover()))
-                .active(|style| style.bg(theme::selection()))
-                .focus_visible(|style| style.bg(theme::selection()).text_color(theme::focus()))
-                .on_click(listener)
-        })
-        .when(!enabled, |button| button.opacity(0.45))
-        .when(matches!(label, "New file" | "New folder"), |button| {
-            button.child(
-                svg()
-                    .path("icons/plus.svg")
-                    .size(px(10.0))
-                    .text_color(theme::ash())
-                    .group_hover(label, |style| style.text_color(theme::bone())),
-            )
-        })
-        .child(hover_label(label, label))
+        && paths
+            .iter()
+            .all(|p| !destination.starts_with(p) && !(cut && p.parent() == Some(destination)))
 }

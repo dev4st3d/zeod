@@ -2,6 +2,7 @@
 //! optional soft wrap, syntax highlighting, selections, bracket matching,
 //! indent guides, IME composition, and interactive scrollbars.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -9,16 +10,17 @@ use std::sync::Arc;
 use gpui::{
     App, Bounds, ContentMask, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
     GlobalElementId, HighlightStyle, InspectorElementId, IntoElement, LayoutId, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, TextStyle,
-    UnderlineStyle, Window, fill, point, px, quad, relative, size,
+    MouseUpEvent, PaintQuad, Pixels, Point, Rgba, ShapedLine, SharedString, Style, TextRun,
+    TextStyle, UnderlineStyle, Window, fill, point, px, quad, relative, size,
 };
-use gpui_component::Theme;
+use gpui_component::{RopeExt, Theme};
 
 use super::FileEditor;
 use super::buffer::{
-    TextBuffer, byte_for_visual_column, clamp_char_boundary_floor, expand_tabs,
-    expanded_byte_to_original, map_orig_to_exp,
+    EditDelta, TextBuffer, byte_for_visual_column, clamp_char_boundary_floor, expand_tabs,
+    expanded_byte_to_original, map_orig_to_exp, visual_column,
 };
+use super::highlight::EditorSyntax;
 use crate::services::terminal_font::TerminalFont;
 use crate::theme;
 
@@ -43,6 +45,7 @@ pub(super) struct LayoutCache {
     version: Option<u64>,
     tab_width: usize,
     max_line_cols: usize,
+    max_line_idx: usize,
     wrap_version: Option<u64>,
     wrap_cols: usize,
     wrap_tab_width: usize,
@@ -51,31 +54,93 @@ pub(super) struct LayoutCache {
 }
 
 impl LayoutCache {
-    pub(super) fn max_line_cols(&mut self, buffer: &TextBuffer, tab_width: usize) -> usize {
-        let tab_width = tab_width.max(1);
-        if self.version != Some(buffer.version()) || self.tab_width != tab_width {
-            let mut max_cols = 0usize;
-            for line in buffer.lines() {
-                let cols = if line.contains('\t') {
-                    super::buffer::visual_column(line, line.len(), tab_width)
-                } else {
-                    line.chars().count()
-                };
-                max_cols = max_cols.max(cols);
+    pub(super) fn clear(&mut self) {
+        self.version = None;
+        self.wrap_version = None;
+    }
+
+    /// Incrementally updates `max_line_cols` and `wrapped_rows` on single-line edits.
+    /// Returns `true` if row indices at or after `delta.start_line` may have shifted.
+    pub(super) fn apply_edit(
+        &mut self,
+        buffer: &TextBuffer,
+        prev_version: u64,
+        delta: EditDelta,
+        tab_width: usize,
+    ) -> bool {
+        let tw = tab_width.max(1);
+        if !delta.is_single_line() {
+            self.clear();
+            return true;
+        }
+        let line_idx = delta.start_line;
+        let line = buffer.line(line_idx);
+        if self.version == Some(prev_version) && self.tab_width == tw {
+            let cols = line_visual_cols(&line, tw);
+            if cols >= self.max_line_cols {
+                (self.max_line_cols, self.max_line_idx, self.version) =
+                    (cols, line_idx, Some(buffer.version()));
+            } else if line_idx != self.max_line_idx {
+                self.version = Some(buffer.version());
+            } else {
+                self.version = None;
             }
-            self.version = Some(buffer.version());
-            self.tab_width = tab_width;
-            self.max_line_cols = max_cols;
+        }
+        if self.wrap_version == Some(prev_version)
+            && self.wrap_tab_width == tw
+            && line_idx < self.line_first_row.len()
+        {
+            let start = self.line_first_row[line_idx];
+            let end = self
+                .line_first_row
+                .get(line_idx + 1)
+                .copied()
+                .unwrap_or(self.wrapped_rows.len());
+            let mut new_rows = Vec::new();
+            push_wrapped_line(line_idx, &line, self.wrap_cols, tw, &mut new_rows);
+            let diff = new_rows.len() as isize - (end - start) as isize;
+            self.wrapped_rows.splice(start..end, new_rows);
+            self.wrap_version = Some(buffer.version());
+            if diff != 0 {
+                for first in &mut self.line_first_row[line_idx + 1..] {
+                    *first = (*first as isize + diff) as usize;
+                }
+                return true;
+            }
+            return false;
+        }
+        if self.wrap_version.is_some() {
+            self.wrap_version = None;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn max_line_cols(&mut self, buffer: &TextBuffer, tab_width: usize) -> usize {
+        let tw = tab_width.max(1);
+        if self.version != Some(buffer.version()) || self.tab_width != tw {
+            let (mut max_cols, mut max_idx) = (0usize, 0usize);
+            for (idx, slice) in buffer.rope().iter_lines().enumerate() {
+                let cols = line_visual_cols(&Cow::from(slice), tw);
+                if cols >= max_cols {
+                    (max_cols, max_idx) = (cols, idx);
+                }
+            }
+            (
+                self.version,
+                self.tab_width,
+                self.max_line_cols,
+                self.max_line_idx,
+            ) = (Some(buffer.version()), tw, max_cols, max_idx);
         }
         self.max_line_cols
     }
 
     pub(super) fn ensure_wrap(&mut self, buffer: &TextBuffer, wrap_cols: usize, tab_width: usize) {
-        let wrap_cols = wrap_cols.max(8);
-        let tab_width = tab_width.max(1);
+        let (wc, tw) = (wrap_cols.max(8), tab_width.max(1));
         if self.wrap_version == Some(buffer.version())
-            && self.wrap_cols == wrap_cols
-            && self.wrap_tab_width == tab_width
+            && self.wrap_cols == wc
+            && self.wrap_tab_width == tw
             && !self.wrapped_rows.is_empty()
         {
             return;
@@ -83,35 +148,11 @@ impl LayoutCache {
         self.wrapped_rows.clear();
         self.line_first_row.clear();
         self.line_first_row.reserve(buffer.line_count());
-
-        for (line_idx, line) in buffer.lines().iter().enumerate() {
+        for (li, slice) in buffer.rope().iter_lines().enumerate() {
             self.line_first_row.push(self.wrapped_rows.len());
-            if line.is_empty() {
-                self.wrapped_rows.push(VisualRow {
-                    line_idx,
-                    byte_start: 0,
-                    byte_end: 0,
-                    is_first: true,
-                });
-                continue;
-            }
-            let mut start = 0usize;
-            let mut is_first = true;
-            while start < line.len() {
-                let end = next_wrap_break(line, start, wrap_cols, tab_width);
-                self.wrapped_rows.push(VisualRow {
-                    line_idx,
-                    byte_start: start,
-                    byte_end: end,
-                    is_first,
-                });
-                start = end;
-                is_first = false;
-            }
+            push_wrapped_line(li, &Cow::from(slice), wc, tw, &mut self.wrapped_rows);
         }
-        self.wrap_version = Some(buffer.version());
-        self.wrap_cols = wrap_cols;
-        self.wrap_tab_width = tab_width;
+        (self.wrap_version, self.wrap_cols, self.wrap_tab_width) = (Some(buffer.version()), wc, tw);
     }
 
     pub(super) fn total_rows(&self, buffer: &TextBuffer, soft_wrap: bool) -> usize {
@@ -138,7 +179,7 @@ impl LayoutCache {
             VisualRow {
                 line_idx,
                 byte_start: 0,
-                byte_end: buffer.line(line_idx).len(),
+                byte_end: buffer.line_len(line_idx),
                 is_first: true,
             }
         }
@@ -167,30 +208,58 @@ impl LayoutCache {
     }
 }
 
+fn line_visual_cols(line: &str, tab_width: usize) -> usize {
+    if line.contains('\t') {
+        visual_column(line, line.len(), tab_width)
+    } else {
+        line.chars().count()
+    }
+}
+
+fn push_wrapped_line(
+    line_idx: usize,
+    line: &str,
+    wrap_cols: usize,
+    tab_width: usize,
+    out: &mut Vec<VisualRow>,
+) {
+    if line.is_empty() {
+        out.push(VisualRow {
+            line_idx,
+            byte_start: 0,
+            byte_end: 0,
+            is_first: true,
+        });
+        return;
+    }
+    let (mut start, mut is_first) = (0usize, true);
+    while start < line.len() {
+        let end = next_wrap_break(line, start, wrap_cols, tab_width);
+        out.push(VisualRow {
+            line_idx,
+            byte_start: start,
+            byte_end: end,
+            is_first,
+        });
+        (start, is_first) = (end, false);
+    }
+}
+
 fn next_wrap_break(line: &str, start: usize, max_cols: usize, tab_width: usize) -> usize {
-    let mut col = 0usize;
-    let mut last_space_end: Option<usize> = None;
-    let mut last_end = start;
-    for (rel_idx, ch) in line[start..].char_indices() {
-        let byte_idx = start + rel_idx;
-        let next_byte = byte_idx + ch.len_utf8();
-        let width = if ch == '\t' {
+    let (mut col, mut last_space, mut last_end) = (0usize, None, start);
+    for (rel, ch) in line[start..].char_indices() {
+        let next = start + rel + ch.len_utf8();
+        let w = if ch == '\t' {
             tab_width - (col % tab_width)
         } else {
             1
         };
-        if col + width > max_cols && last_end > start {
-            if let Some(space_break) = last_space_end
-                && space_break > start
-            {
-                return space_break;
-            }
-            return last_end;
+        if col + w > max_cols && last_end > start {
+            return last_space.filter(|&b| b > start).unwrap_or(last_end);
         }
-        col += width;
-        last_end = next_byte;
+        (col, last_end) = (col + w, next);
         if (ch == ' ' || ch == '\t') && col >= max_cols / 2 {
-            last_space_end = Some(next_byte);
+            last_space = Some(next);
         }
     }
     line.len()
@@ -206,21 +275,20 @@ struct FontKey {
 
 #[derive(Clone)]
 struct CachedCodeRow {
+    line_idx: usize,
     line_slice: SharedString,
     orig_to_exp: Option<Arc<[usize]>>,
     shaped: ShapedLine,
 }
 
-/// Per-editor shaping, syntax-row, line-number, and bracket cache.
-/// Eliminates re-querying tree-sitter and re-shaping lines on cursor blinks,
-/// selection moves, and unchanged scroll rows.
 #[derive(Default)]
 pub(super) struct EditorRenderCache {
     font_key: Option<FontKey>,
     char_width: f32,
     line_height: f32,
     baseline: Pixels,
-    code_key: Option<(u64, u64, theme::Appearance, usize, usize)>,
+    code_key: Option<(u64, theme::Appearance, usize, usize)>,
+    code_buf_version: Option<u64>,
     code_rows: HashMap<usize, CachedCodeRow>,
     line_num_appearance: Option<theme::Appearance>,
     line_numbers: HashMap<(usize, bool), ShapedLine>,
@@ -228,14 +296,76 @@ pub(super) struct EditorRenderCache {
     matching_bracket: Option<(usize, usize)>,
 }
 
-pub(super) struct VisibleRowMetrics {
-    pub(super) row_idx: usize,
-    pub(super) line_idx: usize,
-    pub(super) byte_start: usize,
-    pub(super) byte_end: usize,
-    pub(super) line_slice: SharedString,
-    pub(super) orig_to_exp: Option<Arc<[usize]>>,
-    pub(super) shaped: ShapedLine,
+impl EditorRenderCache {
+    pub(super) fn clear_code(&mut self) {
+        self.code_rows.clear();
+        self.code_buf_version = None;
+    }
+
+    pub(super) fn invalidate_edit(&mut self, new_ver: u64, delta: EditDelta, rows_shifted: bool) {
+        if rows_shifted || !delta.is_single_line() {
+            self.code_rows
+                .retain(|_, row| row.line_idx < delta.start_line);
+        } else {
+            self.code_rows
+                .retain(|_, row| row.line_idx != delta.start_line);
+        }
+        self.code_buf_version = Some(new_ver);
+    }
+
+    pub(super) fn invalidate_from_line(&mut self, new_ver: u64, start_line: usize) {
+        self.code_rows.retain(|_, row| row.line_idx < start_line);
+        self.code_buf_version = Some(new_ver);
+    }
+
+    fn sync_font(
+        &mut self,
+        font_key: FontKey,
+        font_size: Pixels,
+        line_h_px: f32,
+        base_run: &TextRun,
+        window: &mut Window,
+    ) {
+        if self.font_key.as_ref() != Some(&font_key) {
+            let m = window.text_system().shape_line(
+                "0".into(),
+                font_size,
+                &[plain_run(base_run, 1)],
+                None,
+            );
+            self.char_width = f32::from(m.width).max(4.0);
+            self.line_height = line_h_px
+                .max(f32::from(m.ascent + m.descent).ceil() + 2.0)
+                .max(12.0);
+            self.baseline = line_baseline(px(self.line_height), &m);
+            self.font_key = Some(font_key);
+            self.code_rows.clear();
+            self.line_numbers.clear();
+        }
+    }
+
+    fn prune(&mut self, first_row: usize, end_row: usize, first_line: usize, last_line: usize) {
+        if self.code_rows.len() > 256 {
+            let (lo, hi) = (first_row.saturating_sub(64), end_row + 64);
+            self.code_rows.retain(|&row, _| row >= lo && row <= hi);
+        }
+        if self.line_numbers.len() > 256 {
+            let (lo, hi) = (first_line.saturating_sub(64), last_line + 64);
+            self.line_numbers
+                .retain(|&(line, _), _| line >= lo && line <= hi);
+        }
+    }
+}
+
+struct VisibleRowMetrics {
+    row_idx: usize,
+    line_idx: usize,
+    byte_start: usize,
+    byte_end: usize,
+    line_slice: SharedString,
+    orig_to_exp: Option<Arc<[usize]>>,
+    shaped: ShapedLine,
+    origin: Point<Pixels>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -251,16 +381,34 @@ pub(super) struct EditorGeometry {
     pub(super) gutter_width: f32,
     pub(super) line_height: f32,
     pub(super) char_width: f32,
+    pub(super) tab_width: usize,
     pub(super) max_scroll_y: f32,
     pub(super) max_scroll_x: f32,
     pub(super) visible_rows_count: usize,
     pub(super) cursor_bounds: Bounds<Pixels>,
     pub(super) v_scrollbar: Option<ScrollbarMetrics>,
     pub(super) h_scrollbar: Option<ScrollbarMetrics>,
-    pub(super) visible_rows: Vec<VisibleRowMetrics>,
+    visible_rows: Vec<VisibleRowMetrics>,
 }
 
 impl EditorGeometry {
+    fn row_at_y(
+        &self,
+        y: Pixels,
+        buffer: &TextBuffer,
+        scroll_y: f32,
+        soft_wrap: bool,
+        layout: &LayoutCache,
+    ) -> usize {
+        let rel_y = f32::from(y - self.bounds.top()) - TOP_PAD + scroll_y;
+        if rel_y < 0.0 {
+            0
+        } else {
+            ((rel_y / self.line_height).floor() as usize)
+                .min(layout.total_rows(buffer, soft_wrap).saturating_sub(1))
+        }
+    }
+
     pub(super) fn byte_at_point(
         &self,
         pos: Point<Pixels>,
@@ -270,32 +418,25 @@ impl EditorGeometry {
         soft_wrap: bool,
         layout: &LayoutCache,
     ) -> usize {
-        let rel_y = f32::from(pos.y - self.bounds.top()) - TOP_PAD + scroll_y;
-        let total_rows = layout.total_rows(buffer, soft_wrap);
-        let row_idx = if rel_y < 0.0 {
-            0
-        } else {
-            ((rel_y / self.line_height).floor() as usize).min(total_rows.saturating_sub(1))
-        };
-
-        if let Some(metrics) = self.visible_rows.iter().find(|r| r.row_idx == row_idx) {
+        let row_idx = self.row_at_y(pos.y, buffer, scroll_y, soft_wrap, layout);
+        if let Some(m) = self.visible_rows.iter().find(|r| r.row_idx == row_idx) {
             let local_x = (pos.x - self.text_bounds.left() + px(scroll_x)).max(px(0.0));
-            let exp_idx = metrics.shaped.closest_index_for_x(local_x);
             let orig_rel = expanded_byte_to_original(
-                &metrics.line_slice,
-                metrics.orig_to_exp.as_deref(),
-                exp_idx,
+                &m.line_slice,
+                m.orig_to_exp.as_deref(),
+                m.shaped.closest_index_for_x(local_x),
             );
-            let col = (metrics.byte_start + orig_rel).min(metrics.byte_end);
-            return buffer.line_start_byte(metrics.line_idx) + col;
+            return buffer.line_start_byte(m.line_idx) + (m.byte_start + orig_rel).min(m.byte_end);
         }
-
         let row = layout.row(buffer, soft_wrap, row_idx);
-        let line_slice = &buffer.line(row.line_idx)[row.byte_start..row.byte_end];
-        let local_x = (f32::from(pos.x - self.text_bounds.left()) + scroll_x).max(0.0);
-        let col_chars = (local_x / self.char_width.max(1.0)).round() as usize;
-        let rel_byte = byte_for_visual_column(line_slice, col_chars, 4);
-        buffer.line_start_byte(row.line_idx) + row.byte_start + rel_byte
+        let line = buffer.line(row.line_idx);
+        let slice = &line[row.byte_start.min(line.len())..row.byte_end.min(line.len())];
+        let cols = ((f32::from(pos.x - self.text_bounds.left()) + scroll_x).max(0.0)
+            / self.char_width.max(1.0))
+        .round() as usize;
+        buffer.line_start_byte(row.line_idx)
+            + row.byte_start
+            + byte_for_visual_column(slice, cols, self.tab_width)
     }
 
     pub(super) fn line_at_y(
@@ -306,14 +447,13 @@ impl EditorGeometry {
         soft_wrap: bool,
         layout: &LayoutCache,
     ) -> usize {
-        let rel_y = f32::from(y - self.bounds.top()) - TOP_PAD + scroll_y;
-        let total_rows = layout.total_rows(buffer, soft_wrap);
-        let row_idx = if rel_y < 0.0 {
-            0
-        } else {
-            ((rel_y / self.line_height).floor() as usize).min(total_rows.saturating_sub(1))
-        };
-        layout.row(buffer, soft_wrap, row_idx).line_idx
+        layout
+            .row(
+                buffer,
+                soft_wrap,
+                self.row_at_y(y, buffer, scroll_y, soft_wrap, layout),
+            )
+            .line_idx
     }
 
     pub(super) fn is_in_gutter(&self, pos: Point<Pixels>) -> bool {
@@ -321,19 +461,13 @@ impl EditorGeometry {
     }
 }
 
-struct PaintedLine {
-    origin: Point<Pixels>,
-    shaped: ShapedLine,
-}
-
 pub(super) struct PrepaintState {
     geometry: Option<EditorGeometry>,
     text_quads: Vec<PaintQuad>,
-    code_rows: Vec<PaintedLine>,
     caret_quads: Vec<PaintQuad>,
     composition: Option<(Point<Pixels>, ShapedLine)>,
     gutter_quads: Vec<PaintQuad>,
-    line_numbers: Vec<PaintedLine>,
+    line_numbers: Vec<(Point<Pixels>, ShapedLine)>,
     scrollbar_quads: Vec<PaintQuad>,
     baseline: Pixels,
     clamped_scroll_x: f32,
@@ -351,6 +485,97 @@ impl IntoElement for EditorElement {
     }
 }
 
+#[inline]
+fn line_baseline(line_height: Pixels, shaped: &ShapedLine) -> Pixels {
+    (line_height + shaped.ascent - shaped.descent) / 2.0
+}
+
+#[inline]
+fn x_at(
+    text_left: Pixels,
+    shaped: &ShapedLine,
+    map: Option<&[usize]>,
+    rel_byte: usize,
+    scroll_x: f32,
+) -> Pixels {
+    text_left + shaped.x_for_index(map_orig_to_exp(map, rel_byte)) - px(scroll_x)
+}
+
+#[inline]
+fn bordered_rect(rect: Bounds<Pixels>, bg: Rgba, border: Rgba) -> PaintQuad {
+    quad(rect, px(0.0), bg, px(1.0), border, gpui::BorderStyle::Solid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row_x_span(
+    text_left: Pixels,
+    shaped: &ShapedLine,
+    map: Option<&[usize]>,
+    line_slice: &str,
+    row_doc_start: usize,
+    span_start: usize,
+    span_end: usize,
+    scroll_x: f32,
+) -> (Pixels, Pixels) {
+    let s = clamp_char_boundary_floor(line_slice, span_start.saturating_sub(row_doc_start));
+    let e = clamp_char_boundary_floor(
+        line_slice,
+        span_end.saturating_sub(row_doc_start).min(line_slice.len()),
+    );
+    (
+        x_at(text_left, shaped, map, s, scroll_x),
+        x_at(text_left, shaped, map, e, scroll_x),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_scrollbar(
+    vertical: bool,
+    track: Bounds<Pixels>,
+    viewport: f32,
+    content: f32,
+    scroll: f32,
+    max_scroll: f32,
+    active: bool,
+    quads: &mut Vec<PaintQuad>,
+) -> ScrollbarMetrics {
+    let track_len = f32::from(if vertical {
+        track.size.height
+    } else {
+        track.size.width
+    })
+    .max(1.0);
+    let thumb_len =
+        ((viewport / content.max(1.0)) * track_len).clamp(MIN_THUMB_LEN.min(track_len), track_len);
+    let offset = if max_scroll > 0.0 {
+        (scroll / max_scroll) * (track_len - thumb_len).max(0.0)
+    } else {
+        0.0
+    };
+    let pad = (SCROLLBAR_SIZE - SCROLLBAR_THUMB_THICKNESS) * 0.5;
+    let thumb = if vertical {
+        Bounds::new(
+            point(track.left() + px(pad), track.top() + px(offset)),
+            size(px(SCROLLBAR_THUMB_THICKNESS), px(thumb_len)),
+        )
+    } else {
+        Bounds::new(
+            point(track.left() + px(offset), track.top() + px(pad)),
+            size(px(thumb_len), px(SCROLLBAR_THUMB_THICKNESS)),
+        )
+    };
+    quads.push(fill(track, theme::canvas()));
+    quads.push(fill(
+        thumb,
+        if active { theme::ash() } else { theme::edge() },
+    ));
+    ScrollbarMetrics {
+        track,
+        thumb,
+        max_scroll,
+    }
+}
+
 impl Element for EditorElement {
     type RequestLayoutState = ();
     type PrepaintState = PrepaintState;
@@ -358,7 +583,6 @@ impl Element for EditorElement {
     fn id(&self) -> Option<ElementId> {
         Some("file-editor-canvas".into())
     }
-
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
     }
@@ -386,336 +610,281 @@ impl Element for EditorElement {
         cx: &mut App,
     ) -> PrepaintState {
         let font = TerminalFont::global(cx);
-        let font_family = font.family.clone();
         let rem_size = window.rem_size();
         let font_size = theme::text_size(font.size).to_pixels(rem_size);
-        let font_line_height_px = font.line_height_px();
+        let font_line_h = font.line_height_px();
         let font_key = FontKey {
-            family: font_family.clone(),
+            family: font.family.clone(),
             size_bits: font.size.to_bits(),
             line_height_bits: font.line_height.to_bits(),
             rem_bits: f32::from(rem_size).to_bits(),
         };
-        let default_style = TextStyle {
+        let base_run = TextStyle {
             color: theme::bone().into(),
-            font_family: font_family.clone(),
+            font_family: font.family.clone(),
             font_size: font_size.into(),
             ..TextStyle::default()
-        };
+        }
+        .to_run(0);
         let appearance = theme::appearance();
         let highlight_theme = cx.try_global::<Theme>().map(|t| t.highlight_theme.clone());
 
-        let (
-            char_width,
-            line_height,
-            baseline,
-            digits,
-            soft_wrap,
-            tab_width,
-            focused,
-            cursor_visible,
-            head_line,
-            head_col,
-            selection,
-            matching_bracket,
-            scroll_x_in,
-            scroll_y_in,
-            hover_v,
-            hover_h,
-            dragging_v,
-            dragging_h,
-            composition_text,
-            active_match,
-            syntax_gen,
-            buf_version,
-        ) = self.editor.update(cx, |editor, _| {
+        self.editor.update(cx, |editor, _| {
+            let read_only = editor.is_read_only();
             let cache = &mut editor.render_cache;
-            if cache.font_key.as_ref() != Some(&font_key) {
-                let metrics = window.text_system().shape_line(
-                    "0".into(),
-                    font_size,
-                    &[default_style.to_run(1)],
-                    None,
-                );
-                cache.char_width = f32::from(metrics.width).max(4.0);
-                cache.line_height = font_line_height_px
-                    .max(f32::from(metrics.ascent + metrics.descent).ceil() + 2.0)
-                    .max(12.0);
-                cache.baseline = (px(cache.line_height) + metrics.ascent - metrics.descent) / 2.0;
-                cache.font_key = Some(font_key);
-                cache.code_rows.clear();
-                cache.line_numbers.clear();
-            }
+            cache.sync_font(font_key, font_size, font_line_h, &base_run, window);
             if cache.line_num_appearance != Some(appearance) {
                 cache.line_num_appearance = Some(appearance);
                 cache.line_numbers.clear();
             }
-            let buf_version = editor.doc.buffer.version();
-            let bracket_key = (buf_version, editor.doc.selection.head);
-            if cache.bracket_key != Some(bracket_key) {
-                cache.matching_bracket = editor
-                    .doc
-                    .buffer
-                    .matching_bracket(editor.doc.selection.head);
-                cache.bracket_key = Some(bracket_key);
+
+            let buffer = &editor.doc.buffer;
+            let (buf_ver, selection) = (buffer.version(), editor.doc.selection);
+            if cache.bracket_key != Some((buf_ver, selection.head)) {
+                cache.matching_bracket = buffer.matching_bracket(selection.head);
+                cache.bracket_key = Some((buf_ver, selection.head));
             }
 
-            let line_count = editor.doc.buffer.line_count().max(1);
-            let digits = ((line_count as f64).log10().floor() as usize + 1).max(3);
-            let focused = editor.focus_handle.is_focused(window);
-            let (head_line, head_col) = editor
-                .doc
-                .buffer
-                .byte_to_line_col(editor.doc.selection.head);
-            (
+            let (cw, lh, baseline, matching_bracket) = (
                 cache.char_width,
                 cache.line_height,
                 cache.baseline,
-                digits,
-                editor.soft_wrap,
-                editor.doc.indent.width.max(1),
-                focused,
-                editor.cursor_visible,
-                head_line,
-                head_col,
-                editor.doc.selection,
                 cache.matching_bracket,
-                editor.scroll_x,
-                editor.scroll_y,
-                editor.hover_v_scrollbar,
-                editor.hover_h_scrollbar,
-                editor.v_scrollbar_drag.is_some(),
-                editor.h_scrollbar_drag.is_some(),
-                editor.composition.clone(),
-                editor.search.active_match,
-                editor.syntax_installed_generation,
-                buf_version,
-            )
-        });
-        let active_line = head_line;
-
-        let gutter_width = (GUTTER_LEFT_PAD + digits as f32 * char_width + GUTTER_RIGHT_PAD).ceil();
-        let canvas_w = f32::from(bounds.size.width).max(1.0);
-        let canvas_h = f32::from(bounds.size.height).max(1.0);
-        let raw_text_w = (canvas_w - gutter_width - TEXT_LEFT_PAD - SCROLLBAR_SIZE).max(32.0);
-        let wrap_cols = if soft_wrap {
-            (raw_text_w / char_width).floor().max(8.0) as usize
-        } else {
-            0
-        };
-
-        // Update cached line-width (only when unwrapped) / soft-wrap layout and validate row cache.
-        let (total_rows, max_line_cols, head_row) = self.editor.update(cx, |editor, _| {
+            );
+            let digits = ((buffer.line_count().max(1) as f64).log10().floor() as usize + 1).max(3);
+            let gutter_w = (GUTTER_LEFT_PAD + digits as f32 * cw + GUTTER_RIGHT_PAD).ceil();
+            let (canvas_w, canvas_h) = (
+                f32::from(bounds.size.width).max(1.0),
+                f32::from(bounds.size.height).max(1.0),
+            );
+            let raw_text_w = (canvas_w - gutter_w - TEXT_LEFT_PAD - SCROLLBAR_SIZE).max(32.0);
+            let (soft_wrap, tab_width) = (editor.ui.soft_wrap, editor.doc.indent.width.max(1));
+            let wrap_cols = if soft_wrap {
+                (raw_text_w / cw).floor().max(8.0) as usize
+            } else {
+                0
+            };
             let max_cols = if soft_wrap {
-                editor
-                    .layout
-                    .ensure_wrap(&editor.doc.buffer, wrap_cols, tab_width);
+                editor.layout.ensure_wrap(buffer, wrap_cols, tab_width);
                 0
             } else {
-                editor.layout.max_line_cols(&editor.doc.buffer, tab_width)
+                editor.layout.max_line_cols(buffer, tab_width)
             };
-            let code_key = (buf_version, syntax_gen, appearance, tab_width, wrap_cols);
-            if editor.render_cache.code_key != Some(code_key) {
-                editor.render_cache.code_rows.clear();
-                editor.render_cache.code_key = Some(code_key);
+
+            let code_key = (
+                editor.ui.syntax_installed_generation,
+                appearance,
+                tab_width,
+                wrap_cols,
+            );
+            if cache.code_key != Some(code_key) || cache.code_buf_version != Some(buf_ver) {
+                cache.code_rows.clear();
+                (cache.code_key, cache.code_buf_version) = (Some(code_key), Some(buf_ver));
             }
+
+            let total_rows = editor.layout.total_rows(buffer, soft_wrap);
+            let (head_line, head_col) = buffer.byte_to_line_col(selection.head);
             let head_row = editor
                 .layout
                 .row_for_line_col(soft_wrap, head_line, head_col);
-            (
-                editor.layout.total_rows(&editor.doc.buffer, soft_wrap),
-                max_cols,
-                head_row,
-            )
-        });
 
-        let content_width = if soft_wrap {
-            raw_text_w
-        } else {
-            (max_line_cols as f32 + 4.0) * char_width
-        };
-        let needs_h_bar = !soft_wrap && content_width > raw_text_w + 1.0;
-        let text_h =
-            (canvas_h - TOP_PAD - if needs_h_bar { SCROLLBAR_SIZE } else { 0.0 }).max(line_height);
-        let content_height = total_rows as f32 * line_height;
-        // Half-viewport scroll-past-end so the last lines sit comfortably above the bottom bar.
-        let past_end = if total_rows > 1 {
-            (text_h * 0.5).floor()
-        } else {
-            0.0
-        };
-        let max_scroll_y = (content_height + past_end - text_h).max(0.0);
-        let max_scroll_x = if soft_wrap {
-            0.0
-        } else {
-            (content_width - raw_text_w).max(0.0)
-        };
-        let scroll_y = scroll_y_in.clamp(0.0, max_scroll_y);
-        let scroll_x = scroll_x_in.clamp(0.0, max_scroll_x);
+            let content_w = if soft_wrap {
+                raw_text_w
+            } else {
+                (max_cols as f32 + 4.0) * cw
+            };
+            let needs_h_bar = !soft_wrap && content_w > raw_text_w + 1.0;
+            let text_h =
+                (canvas_h - TOP_PAD - if needs_h_bar { SCROLLBAR_SIZE } else { 0.0 }).max(lh);
+            let content_h = total_rows as f32 * lh;
+            let past_end = if total_rows > 1 {
+                (text_h * 0.5).floor()
+            } else {
+                0.0
+            };
+            let max_scroll_y = (content_h + past_end - text_h).max(0.0);
+            let max_scroll_x = if soft_wrap {
+                0.0
+            } else {
+                (content_w - raw_text_w).max(0.0)
+            };
+            let (scroll_y, scroll_x) = (
+                editor.ui.scroll_y.clamp(0.0, max_scroll_y),
+                editor.ui.scroll_x.clamp(0.0, max_scroll_x),
+            );
 
-        let text_bounds = Bounds::new(
-            point(
-                bounds.left() + px(gutter_width + TEXT_LEFT_PAD),
-                bounds.top(),
-            ),
-            size(
-                px((canvas_w - gutter_width - TEXT_LEFT_PAD - SCROLLBAR_SIZE).max(1.0)),
-                px((canvas_h - if needs_h_bar { SCROLLBAR_SIZE } else { 0.0 }).max(1.0)),
-            ),
-        );
+            let text_bounds = Bounds::new(
+                point(bounds.left() + px(gutter_w + TEXT_LEFT_PAD), bounds.top()),
+                size(
+                    px(raw_text_w.max(1.0)),
+                    px((canvas_h - if needs_h_bar { SCROLLBAR_SIZE } else { 0.0 }).max(1.0)),
+                ),
+            );
+            let first_row = ((scroll_y - TOP_PAD) / lh).floor().max(0.0) as usize;
+            let visible_rows_count = (text_h / lh).ceil().max(1.0) as usize;
+            let end_row = (first_row + visible_rows_count + 2).min(total_rows);
+            let row_span = end_row.saturating_sub(first_row);
 
-        // Include TOP_PAD in first_row so the top partially-visible line never pops out early.
-        let first_row = ((scroll_y - TOP_PAD) / line_height).floor().max(0.0) as usize;
-        let visible_rows_count = (text_h / line_height).ceil().max(1.0) as usize;
-        let end_row = (first_row + visible_rows_count + 2).min(total_rows);
+            cache.prune(
+                first_row,
+                end_row,
+                editor.layout.row(buffer, soft_wrap, first_row).line_idx,
+                editor
+                    .layout
+                    .row(buffer, soft_wrap, end_row.saturating_sub(1))
+                    .line_idx,
+            );
 
-        let mut text_quads = Vec::new();
-        let mut code_rows = Vec::with_capacity(end_row.saturating_sub(first_row));
-        let mut line_numbers = Vec::with_capacity(end_row.saturating_sub(first_row));
-        let mut visible_rows = Vec::with_capacity(end_row.saturating_sub(first_row));
-        let mut caret_quads = Vec::new();
-        let mut cursor_bounds = Bounds::new(
-            point(text_bounds.left(), bounds.top() + px(TOP_PAD)),
-            size(px(2.0), px(line_height)),
-        );
-        let mut composition: Option<(Point<Pixels>, ShapedLine)> = None;
-
-        let active_line_bg = theme::floor();
-        let selection_bg = theme::selection();
-        let mut indent_guide_color = theme::edge_soft();
-        indent_guide_color.a *= 0.45;
-        let mut search_bg = theme::modified();
-        search_bg.a *= 0.22;
-        let mut active_search_bg = theme::modified();
-        active_search_bg.a *= 0.40;
-        let active_search_border = theme::modified();
-        let mut bracket_border = theme::edge_hard();
-        bracket_border.a *= 0.60;
-        let bracket_bg = theme::panel_hover();
-
-        let sel_start = selection.start();
-        let sel_end = selection.end();
-
-        self.editor.update(cx, |editor, _| {
-            let buffer = &editor.doc.buffer;
-            let search_matches = &editor.search.matches;
-            let read_only = editor.is_read_only();
-
-            // Keep cache memory bounded when scrolling through huge files.
-            if editor.render_cache.code_rows.len() > 512 {
-                editor.render_cache.code_rows.clear();
-            }
-            if editor.render_cache.line_numbers.len() > 512 {
-                editor.render_cache.line_numbers.clear();
-            }
-
-            let mut cached_line_idx = usize::MAX;
-            let mut cached_line_doc_start = 0usize;
-
+            // Single syntax query per frame spanning only cache-miss visible lines.
+            let mut miss_range: Option<(usize, usize)> = None;
+            let mut vrows = Vec::with_capacity(row_span);
+            let (mut prev_li, mut prev_ls) = (usize::MAX, 0usize);
             for row_idx in first_row..end_row {
                 let vrow = editor.layout.row(buffer, soft_wrap, row_idx);
-                let y = bounds.top() + px(TOP_PAD + row_idx as f32 * line_height - scroll_y);
-                let line_full = buffer.line(vrow.line_idx);
-                let line_doc_start = if vrow.line_idx == cached_line_idx {
-                    cached_line_doc_start
-                } else if cached_line_idx != usize::MAX && vrow.line_idx == cached_line_idx + 1 {
-                    cached_line_doc_start += buffer.line(cached_line_idx).len() + 1;
-                    cached_line_idx = vrow.line_idx;
-                    cached_line_doc_start
+                let lstart = if vrow.line_idx == prev_li {
+                    prev_ls
+                } else if prev_li != usize::MAX && vrow.line_idx == prev_li + 1 {
+                    prev_ls += buffer.line_len(prev_li) + 1;
+                    prev_li = vrow.line_idx;
+                    prev_ls
                 } else {
-                    cached_line_idx = vrow.line_idx;
-                    cached_line_doc_start = buffer.line_start_byte(vrow.line_idx);
-                    cached_line_doc_start
+                    prev_li = vrow.line_idx;
+                    prev_ls = buffer.line_start_byte(vrow.line_idx);
+                    prev_ls
                 };
-                let slice_start = vrow.byte_start.min(line_full.len());
-                let slice_end = vrow.byte_end.min(line_full.len());
-                let line_slice = &line_full[slice_start..slice_end];
+                if !cache.code_rows.contains_key(&row_idx) {
+                    let lend = lstart + buffer.line_len(vrow.line_idx);
+                    miss_range = Some(
+                        miss_range.map_or((lstart, lend), |(s, e)| (s.min(lstart), e.max(lend))),
+                    );
+                }
+                vrows.push((row_idx, vrow, lstart));
+            }
+            let frame_styles = match (miss_range, highlight_theme.as_ref()) {
+                (Some((s, e)), Some(ht)) if s < e => editor.syntax.range_styles(s, e, ht),
+                _ => Vec::new(),
+            };
 
-                // Active line band across the entire text region.
-                if vrow.line_idx == active_line {
+            let focused = editor.focus_handle.is_focused(window);
+            let (sel_start, sel_end) = (selection.start(), selection.end());
+            let (active_line_bg, selection_bg, bracket_bg) =
+                (theme::floor(), theme::selection(), theme::panel_hover());
+            let mut guide_c = theme::edge_soft();
+            guide_c.a *= 0.45;
+            let mut search_bg = theme::modified();
+            search_bg.a *= 0.22;
+            let mut active_search_bg = theme::modified();
+            active_search_bg.a *= 0.40;
+            let mut bracket_border = theme::edge_hard();
+            bracket_border.a *= 0.60;
+
+            let (mut text_quads, mut caret_quads) = (Vec::new(), Vec::new());
+            let mut line_numbers = Vec::with_capacity(row_span);
+            let mut visible_rows = Vec::with_capacity(row_span);
+            let mut cursor_bounds = Bounds::new(
+                point(text_bounds.left(), bounds.top() + px(TOP_PAD)),
+                size(px(2.0), px(lh)),
+            );
+            let mut composition: Option<(Point<Pixels>, ShapedLine)> = None;
+            let (mut cached_spans_line, mut cached_line_spans) = (usize::MAX, Vec::new());
+
+            for (row_idx, vrow, line_doc_start) in vrows {
+                let y = bounds.top() + px(TOP_PAD + row_idx as f32 * lh - scroll_y);
+                let line_full = buffer.line(vrow.line_idx);
+                let (s_start, s_end) = (
+                    vrow.byte_start.min(line_full.len()),
+                    vrow.byte_end.min(line_full.len()),
+                );
+                let line_slice = &line_full[s_start..s_end];
+
+                if vrow.line_idx == head_line {
                     text_quads.push(fill(
                         Bounds::new(
-                            point(bounds.left() + px(gutter_width), y),
-                            size(px((canvas_w - gutter_width).max(1.0)), px(line_height)),
+                            point(bounds.left() + px(gutter_w), y),
+                            size(px((canvas_w - gutter_w).max(1.0)), px(lh)),
                         ),
                         active_line_bg,
                     ));
                 }
 
-                // Indent guides on leading whitespace of the first visual row of a line.
-                if vrow.is_first && !line_slice.is_empty() {
-                    let leading_cols = leading_indent_columns(line_full, tab_width);
-                    let mut stop = tab_width;
-                    while stop <= leading_cols && line_full.len() > leading_cols {
-                        let gx = text_bounds.left()
-                            + px((stop - tab_width) as f32 * char_width - scroll_x);
-                        if gx >= text_bounds.left() && gx < bounds.right() {
-                            text_quads.push(fill(
-                                Bounds::new(point(gx, y), size(px(1.0), px(line_height))),
-                                indent_guide_color,
-                            ));
+                if vrow.is_first {
+                    let ws = line_full
+                        .bytes()
+                        .take_while(|&b| b == b' ' || b == b'\t')
+                        .count();
+                    if ws > 0 && ws < line_full.len() {
+                        let leading_cols = visual_column(&line_full, ws, tab_width);
+                        let mut stop = tab_width;
+                        while stop <= leading_cols {
+                            let gx =
+                                text_bounds.left() + px((stop - tab_width) as f32 * cw - scroll_x);
+                            if gx >= text_bounds.left() && gx < bounds.right() {
+                                text_quads.push(fill(
+                                    Bounds::new(point(gx, y), size(px(1.0), px(lh))),
+                                    guide_c,
+                                ));
+                            }
+                            stop += tab_width;
                         }
-                        stop += tab_width;
                     }
                 }
 
-                // Reuse cached shaped code row (zero tree-sitter query / shaping on hits).
-                let cached = editor
-                    .render_cache
-                    .code_rows
-                    .entry(row_idx)
-                    .or_insert_with(|| {
-                        let (expanded, orig_to_exp) = expand_tabs(line_slice, tab_width);
-                        let runs = if expanded.is_empty() {
-                            Vec::new()
-                        } else {
-                            let syntax_spans =
-                                highlight_theme.as_ref().map_or_else(Vec::new, |ht| {
-                                    editor.syntax.line_styles(line_doc_start, line_full, ht)
-                                });
-                            build_text_runs(
-                                &expanded,
-                                orig_to_exp.as_deref(),
-                                slice_start..slice_end,
-                                &syntax_spans,
-                                &default_style,
-                            )
-                        };
-                        let shaped = if expanded.is_empty() {
-                            window
-                                .text_system()
-                                .shape_line("".into(), font_size, &[], None)
-                        } else {
-                            window.text_system().shape_line(
-                                expanded.into_owned().into(),
-                                font_size,
-                                &runs,
-                                None,
-                            )
-                        };
-                        CachedCodeRow {
-                            line_slice: SharedString::from(line_slice.to_owned()),
-                            orig_to_exp: orig_to_exp.map(Arc::from),
-                            shaped,
+                let cached = cache.code_rows.entry(row_idx).or_insert_with(|| {
+                    let (expanded, orig_to_exp) = expand_tabs(line_slice, tab_width);
+                    let shaped = if expanded.is_empty() {
+                        window
+                            .text_system()
+                            .shape_line("".into(), font_size, &[], None)
+                    } else {
+                        if cached_spans_line != vrow.line_idx {
+                            cached_line_spans = EditorSyntax::slice_line_styles(
+                                &frame_styles,
+                                line_doc_start,
+                                &line_full,
+                            );
+                            cached_spans_line = vrow.line_idx;
                         }
-                    });
-                let shaped = cached.shaped.clone();
-                let orig_to_exp = cached.orig_to_exp.clone();
-                let cached_slice = cached.line_slice.clone();
+                        let runs = build_text_runs(
+                            &expanded,
+                            orig_to_exp.as_deref(),
+                            s_start..s_end,
+                            &cached_line_spans,
+                            &base_run,
+                        );
+                        window.text_system().shape_line(
+                            expanded.into_owned().into(),
+                            font_size,
+                            &runs,
+                            None,
+                        )
+                    };
+                    CachedCodeRow {
+                        line_idx: vrow.line_idx,
+                        line_slice: SharedString::from(line_slice.to_owned()),
+                        orig_to_exp: orig_to_exp.map(Arc::from),
+                        shaped,
+                    }
+                });
+                let (shaped, orig_to_exp, cached_slice) = (
+                    cached.shaped.clone(),
+                    cached.orig_to_exp.clone(),
+                    cached.line_slice.clone(),
+                );
+                let map = orig_to_exp.as_deref();
+                let (row_doc_start, row_doc_end) =
+                    (line_doc_start + s_start, line_doc_start + s_end);
+                let row_has_nl =
+                    s_end == line_full.len() && vrow.line_idx + 1 < buffer.line_count();
 
-                let row_doc_start = line_doc_start + slice_start;
-                let row_doc_end = line_doc_start + slice_end;
-                let row_has_newline =
-                    slice_end == line_full.len() && vrow.line_idx + 1 < buffer.line_count();
-
-                // Search match highlights overlapping this row.
-                if !search_matches.is_empty() {
-                    let first_m = search_matches.partition_point(|m| m.end <= row_doc_start);
-                    for (offset, m) in search_matches[first_m..].iter().enumerate() {
+                if !editor.search.matches.is_empty() {
+                    let first_m = editor
+                        .search
+                        .matches
+                        .partition_point(|m| m.end <= row_doc_start);
+                    for (off, m) in editor.search.matches[first_m..].iter().enumerate() {
                         if m.start >= row_doc_end {
                             break;
                         }
-                        let match_idx = first_m + offset;
                         let s_rel = clamp_char_boundary_floor(
                             line_slice,
                             m.start.saturating_sub(row_doc_start),
@@ -725,336 +894,248 @@ impl Element for EditorElement {
                             m.end.saturating_sub(row_doc_start).min(line_slice.len()),
                         );
                         if s_rel < e_rel {
-                            let x0 = text_bounds.left()
-                                + shaped
-                                    .x_for_index(map_orig_to_exp(orig_to_exp.as_deref(), s_rel))
-                                - px(scroll_x);
-                            let x1 = text_bounds.left()
-                                + shaped
-                                    .x_for_index(map_orig_to_exp(orig_to_exp.as_deref(), e_rel))
-                                - px(scroll_x);
-                            let rect = Bounds::new(
-                                point(x0, y),
-                                size((x1 - x0).max(px(2.0)), px(line_height)),
-                            );
-                            let is_active = active_match == Some(match_idx);
-                            if is_active {
-                                text_quads.push(quad(
-                                    rect,
-                                    px(0.0),
-                                    active_search_bg,
-                                    px(1.0),
-                                    active_search_border,
-                                    gpui::BorderStyle::Solid,
-                                ));
+                            let x0 = x_at(text_bounds.left(), &shaped, map, s_rel, scroll_x);
+                            let x1 = x_at(text_bounds.left(), &shaped, map, e_rel, scroll_x);
+                            let rect =
+                                Bounds::new(point(x0, y), size((x1 - x0).max(px(2.0)), px(lh)));
+                            text_quads.push(if editor.search.active_match == Some(first_m + off) {
+                                bordered_rect(rect, active_search_bg, theme::modified())
                             } else {
-                                text_quads.push(fill(rect, search_bg));
-                            }
+                                fill(rect, search_bg)
+                            });
                         }
                     }
                 }
 
-                // Selection rectangle overlapping this row.
-                if sel_start < sel_end {
-                    let row_sel_end_limit = row_doc_end + usize::from(row_has_newline);
-                    if sel_end > row_doc_start && sel_start < row_sel_end_limit {
-                        let s_rel = clamp_char_boundary_floor(
-                            line_slice,
-                            sel_start.saturating_sub(row_doc_start),
-                        );
-                        let e_rel = clamp_char_boundary_floor(
-                            line_slice,
-                            sel_end.saturating_sub(row_doc_start).min(line_slice.len()),
-                        );
-                        let x0 = text_bounds.left()
-                            + shaped.x_for_index(map_orig_to_exp(orig_to_exp.as_deref(), s_rel))
-                            - px(scroll_x);
-                        let mut x1 = text_bounds.left()
-                            + shaped.x_for_index(map_orig_to_exp(orig_to_exp.as_deref(), e_rel))
-                            - px(scroll_x);
-                        if sel_end > row_doc_end && row_has_newline {
-                            x1 += px(char_width * 0.65);
-                        }
-                        if x1 > x0 {
-                            text_quads.push(fill(
-                                Bounds::new(point(x0, y), size(x1 - x0, px(line_height))),
-                                selection_bg,
-                            ));
-                        }
+                if sel_start < sel_end
+                    && sel_end > row_doc_start
+                    && sel_start < row_doc_end + usize::from(row_has_nl)
+                {
+                    let (x0, mut x1) = row_x_span(
+                        text_bounds.left(),
+                        &shaped,
+                        map,
+                        line_slice,
+                        row_doc_start,
+                        sel_start,
+                        sel_end,
+                        scroll_x,
+                    );
+                    if sel_end > row_doc_end && row_has_nl {
+                        x1 += px(cw * 0.65);
+                    }
+                    if x1 > x0 {
+                        text_quads.push(fill(
+                            Bounds::new(point(x0, y), size(x1 - x0, px(lh))),
+                            selection_bg,
+                        ));
                     }
                 }
 
-                // Matching bracket highlight boxes.
                 if let Some((b0, b1)) = matching_bracket {
                     for b in [b0, b1] {
                         if b >= row_doc_start && b < row_doc_end {
                             let s_rel = b - row_doc_start;
-                            let ch_len =
-                                line_slice[s_rel..].chars().next().map_or(1, char::len_utf8);
-                            let e_rel = (s_rel + ch_len).min(line_slice.len());
-                            let x0 = text_bounds.left()
-                                + shaped
-                                    .x_for_index(map_orig_to_exp(orig_to_exp.as_deref(), s_rel))
-                                - px(scroll_x);
-                            let x1 = text_bounds.left()
-                                + shaped
-                                    .x_for_index(map_orig_to_exp(orig_to_exp.as_deref(), e_rel))
-                                - px(scroll_x);
-                            let rect = Bounds::new(
-                                point(x0, y),
-                                size((x1 - x0).max(px(char_width)), px(line_height)),
-                            );
-                            text_quads.push(quad(
-                                rect,
-                                px(0.0),
+                            let e_rel = (s_rel
+                                + line_slice[s_rel..].chars().next().map_or(1, char::len_utf8))
+                            .min(line_slice.len());
+                            let x0 = x_at(text_bounds.left(), &shaped, map, s_rel, scroll_x);
+                            let x1 = x_at(text_bounds.left(), &shaped, map, e_rel, scroll_x);
+                            text_quads.push(bordered_rect(
+                                Bounds::new(point(x0, y), size((x1 - x0).max(px(cw)), px(lh))),
                                 bracket_bg,
-                                px(1.0),
                                 bracket_border,
-                                gpui::BorderStyle::Solid,
                             ));
                         }
                     }
                 }
 
-                // Caret + IME composition on the cursor's visual row.
                 if row_idx == head_row {
                     let rel_col = clamp_char_boundary_floor(
                         line_slice,
-                        head_col.saturating_sub(slice_start).min(line_slice.len()),
+                        head_col.saturating_sub(s_start).min(line_slice.len()),
                     );
-                    let cx_pos = text_bounds.left()
-                        + shaped.x_for_index(map_orig_to_exp(orig_to_exp.as_deref(), rel_col))
-                        - px(scroll_x);
-                    cursor_bounds = Bounds::new(point(cx_pos, y), size(px(2.0), px(line_height)));
-                    if focused && cursor_visible && !read_only {
+                    let cx_pos = x_at(text_bounds.left(), &shaped, map, rel_col, scroll_x);
+                    cursor_bounds = Bounds::new(point(cx_pos, y), size(px(2.0), px(lh)));
+                    if focused && editor.ui.cursor_visible && !read_only {
                         caret_quads.push(fill(cursor_bounds, theme::focus()));
                     } else if !focused {
-                        let mut dim_caret = theme::ash();
-                        dim_caret.a *= 0.45;
+                        let mut dim = theme::ash();
+                        dim.a *= 0.45;
                         caret_quads.push(fill(
-                            Bounds::new(point(cx_pos, y), size(px(1.0), px(line_height))),
-                            dim_caret,
+                            Bounds::new(point(cx_pos, y), size(px(1.0), px(lh))),
+                            dim,
                         ));
                     }
-
-                    if focused && !composition_text.is_empty() {
-                        let clean = composition_text.replace(['\n', '\r'], " ");
-                        let comp_style = default_style.clone().highlight(HighlightStyle {
-                            color: Some(theme::bone().into()),
-                            background_color: Some(theme::panel_lift().into()),
-                            underline: Some(UnderlineStyle {
-                                thickness: px(1.0),
-                                color: Some(theme::focus().into()),
+                    if focused && !editor.ui.composition.is_empty() {
+                        let clean = editor.ui.composition.replace(['\n', '\r'], " ");
+                        let run = highlighted_run(
+                            &base_run,
+                            clean.len(),
+                            HighlightStyle {
+                                color: Some(theme::bone().into()),
+                                background_color: Some(theme::panel_lift().into()),
+                                underline: Some(UnderlineStyle {
+                                    thickness: px(1.0),
+                                    color: Some(theme::focus().into()),
+                                    ..Default::default()
+                                }),
                                 ..Default::default()
-                            }),
-                            ..Default::default()
-                        });
-                        let comp_shaped = window.text_system().shape_line(
-                            clean.clone().into(),
-                            font_size,
-                            &[comp_style.to_run(clean.len())],
-                            None,
+                            },
                         );
-                        composition = Some((point(cx_pos, y), comp_shaped));
+                        composition = Some((
+                            point(cx_pos, y),
+                            window
+                                .text_system()
+                                .shape_line(clean.into(), font_size, &[run], None),
+                        ));
                     }
                 }
 
-                // Line number in gutter (cached per (line_idx, is_active)).
                 if vrow.is_first {
-                    let is_active = vrow.line_idx == active_line;
-                    let num_shaped = editor
-                        .render_cache
+                    let is_active = vrow.line_idx == head_line;
+                    let num_shaped = cache
                         .line_numbers
                         .entry((vrow.line_idx, is_active))
                         .or_insert_with(|| {
                             let label = (vrow.line_idx + 1).to_string();
-                            let color = if is_active {
+                            let mut run = plain_run(&base_run, label.len());
+                            run.color = if is_active {
                                 theme::bone()
                             } else {
                                 theme::ash()
-                            };
-                            let num_style = TextStyle {
-                                color: color.into(),
-                                font_family: font_family.clone(),
-                                font_size: font_size.into(),
-                                ..TextStyle::default()
-                            };
-                            window.text_system().shape_line(
-                                label.clone().into(),
-                                font_size,
-                                &[num_style.to_run(label.len())],
-                                None,
-                            )
+                            }
+                            .into();
+                            window
+                                .text_system()
+                                .shape_line(label.into(), font_size, &[run], None)
                         })
                         .clone();
-                    let num_x =
-                        bounds.left() + px(gutter_width - GUTTER_RIGHT_PAD) - num_shaped.width;
-                    let num_baseline =
-                        (px(line_height) + num_shaped.ascent - num_shaped.descent) / 2.0;
-                    line_numbers.push(PaintedLine {
-                        origin: point(num_x, y + baseline - num_baseline),
-                        shaped: num_shaped,
-                    });
+                    let num_x = bounds.left() + px(gutter_w - GUTTER_RIGHT_PAD) - num_shaped.width;
+                    line_numbers.push((
+                        point(num_x, y + baseline - line_baseline(px(lh), &num_shaped)),
+                        num_shaped,
+                    ));
                 }
 
-                let row_baseline = (px(line_height) + shaped.ascent - shaped.descent) / 2.0;
-                code_rows.push(PaintedLine {
-                    origin: point(
-                        text_bounds.left() - px(scroll_x),
-                        y + baseline - row_baseline,
-                    ),
-                    shaped: shaped.clone(),
-                });
-
+                let origin = point(
+                    text_bounds.left() - px(scroll_x),
+                    y + baseline - line_baseline(px(lh), &shaped),
+                );
                 visible_rows.push(VisibleRowMetrics {
                     row_idx,
                     line_idx: vrow.line_idx,
-                    byte_start: slice_start,
-                    byte_end: slice_end,
+                    byte_start: s_start,
+                    byte_end: s_end,
                     line_slice: cached_slice,
                     orig_to_exp,
                     shaped,
+                    origin,
                 });
             }
-        });
 
-        // Gutter background & divider (painted above text mask so horizontal scroll clips cleanly).
-        let mut gutter_quads = vec![fill(
-            Bounds::new(bounds.origin, size(px(gutter_width), bounds.size.height)),
-            theme::canvas(),
-        )];
-        // Active line tint covers every wrapped visual row of the active line.
-        for active_row in visible_rows.iter().filter(|r| r.line_idx == active_line) {
-            let y = bounds.top() + px(TOP_PAD + active_row.row_idx as f32 * line_height - scroll_y);
+            let mut gutter_quads = vec![fill(
+                Bounds::new(bounds.origin, size(px(gutter_w), bounds.size.height)),
+                theme::canvas(),
+            )];
+            for r in visible_rows.iter().filter(|r| r.line_idx == head_line) {
+                let y = bounds.top() + px(TOP_PAD + r.row_idx as f32 * lh - scroll_y);
+                gutter_quads.push(fill(
+                    Bounds::new(point(bounds.left(), y), size(px(gutter_w - 1.0), px(lh))),
+                    active_line_bg,
+                ));
+            }
             gutter_quads.push(fill(
                 Bounds::new(
-                    point(bounds.left(), y),
-                    size(px(gutter_width - 1.0), px(line_height)),
+                    point(bounds.left() + px(gutter_w - 1.0), bounds.top()),
+                    size(px(1.0), bounds.size.height),
                 ),
-                active_line_bg,
+                theme::edge_soft(),
             ));
-        }
-        gutter_quads.push(fill(
-            Bounds::new(
-                point(bounds.left() + px(gutter_width - 1.0), bounds.top()),
-                size(px(1.0), bounds.size.height),
-            ),
-            theme::edge_soft(),
-        ));
 
-        // Custom crisp scrollbars (vertical + horizontal); clamp min thumb safely on tiny panes.
-        let mut scrollbar_quads = Vec::new();
-        let v_scrollbar = if max_scroll_y > 0.5 {
-            let track_h = (canvas_h - if needs_h_bar { SCROLLBAR_SIZE } else { 0.0 }).max(1.0);
-            let track = Bounds::new(
-                point(bounds.right() - px(SCROLLBAR_SIZE), bounds.top()),
-                size(px(SCROLLBAR_SIZE), px(track_h)),
-            );
-            let total_h = content_height + past_end;
-            let min_thumb = MIN_THUMB_LEN.min(track_h);
-            let thumb_h = ((text_h / total_h.max(1.0)) * track_h).clamp(min_thumb, track_h);
-            let travel = (track_h - thumb_h).max(0.0);
-            let thumb_y = if max_scroll_y > 0.0 {
-                (scroll_y / max_scroll_y) * travel
-            } else {
-                0.0
-            };
-            let pad = (SCROLLBAR_SIZE - SCROLLBAR_THUMB_THICKNESS) * 0.5;
-            let thumb = Bounds::new(
-                point(track.left() + px(pad), track.top() + px(thumb_y)),
-                size(px(SCROLLBAR_THUMB_THICKNESS), px(thumb_h)),
-            );
-            let thumb_color = if dragging_v || hover_v {
-                theme::ash()
-            } else {
-                theme::edge()
-            };
-            scrollbar_quads.push(fill(track, theme::canvas()));
-            scrollbar_quads.push(fill(thumb, thumb_color));
-            Some(ScrollbarMetrics {
-                track,
-                thumb,
-                max_scroll: max_scroll_y,
-            })
-        } else {
-            None
-        };
-
-        let h_scrollbar = if needs_h_bar {
-            let track_x = bounds.left() + px(gutter_width);
-            let track_w = (canvas_w - gutter_width - SCROLLBAR_SIZE).max(1.0);
-            let track = Bounds::new(
-                point(track_x, bounds.bottom() - px(SCROLLBAR_SIZE)),
-                size(px(track_w), px(SCROLLBAR_SIZE)),
-            );
-            let min_thumb = MIN_THUMB_LEN.min(track_w);
-            let thumb_w =
-                ((raw_text_w / content_width.max(1.0)) * track_w).clamp(min_thumb, track_w);
-            let travel = (track_w - thumb_w).max(0.0);
-            let thumb_x = if max_scroll_x > 0.0 {
-                (scroll_x / max_scroll_x) * travel
-            } else {
-                0.0
-            };
-            let pad = (SCROLLBAR_SIZE - SCROLLBAR_THUMB_THICKNESS) * 0.5;
-            let thumb = Bounds::new(
-                point(track.left() + px(thumb_x), track.top() + px(pad)),
-                size(px(thumb_w), px(SCROLLBAR_THUMB_THICKNESS)),
-            );
-            let thumb_color = if dragging_h || hover_h {
-                theme::ash()
-            } else {
-                theme::edge()
-            };
-            scrollbar_quads.push(fill(track, theme::canvas()));
-            scrollbar_quads.push(fill(thumb, thumb_color));
-            scrollbar_quads.push(fill(
-                Bounds::new(
+            let mut scrollbar_quads = Vec::new();
+            let v_scrollbar = (max_scroll_y > 0.5).then(|| {
+                let track = Bounds::new(
+                    point(bounds.right() - px(SCROLLBAR_SIZE), bounds.top()),
+                    size(
+                        px(SCROLLBAR_SIZE),
+                        px((canvas_h - if needs_h_bar { SCROLLBAR_SIZE } else { 0.0 }).max(1.0)),
+                    ),
+                );
+                layout_scrollbar(
+                    true,
+                    track,
+                    text_h,
+                    content_h + past_end,
+                    scroll_y,
+                    max_scroll_y,
+                    editor.ui.scrollbar_drag.is_some_and(|d| d.vertical)
+                        || editor.ui.hover_v_scrollbar,
+                    &mut scrollbar_quads,
+                )
+            });
+            let h_scrollbar = needs_h_bar.then(|| {
+                let track = Bounds::new(
                     point(
-                        bounds.right() - px(SCROLLBAR_SIZE),
+                        bounds.left() + px(gutter_w),
                         bounds.bottom() - px(SCROLLBAR_SIZE),
                     ),
-                    size(px(SCROLLBAR_SIZE), px(SCROLLBAR_SIZE)),
-                ),
-                theme::canvas(),
-            ));
-            Some(ScrollbarMetrics {
-                track,
-                thumb,
-                max_scroll: max_scroll_x,
-            })
-        } else {
-            None
-        };
+                    size(
+                        px((canvas_w - gutter_w - SCROLLBAR_SIZE).max(1.0)),
+                        px(SCROLLBAR_SIZE),
+                    ),
+                );
+                let m = layout_scrollbar(
+                    false,
+                    track,
+                    raw_text_w,
+                    content_w,
+                    scroll_x,
+                    max_scroll_x,
+                    editor.ui.scrollbar_drag.is_some_and(|d| !d.vertical)
+                        || editor.ui.hover_h_scrollbar,
+                    &mut scrollbar_quads,
+                );
+                scrollbar_quads.push(fill(
+                    Bounds::new(
+                        point(
+                            bounds.right() - px(SCROLLBAR_SIZE),
+                            bounds.bottom() - px(SCROLLBAR_SIZE),
+                        ),
+                        size(px(SCROLLBAR_SIZE), px(SCROLLBAR_SIZE)),
+                    ),
+                    theme::canvas(),
+                ));
+                m
+            });
 
-        let geometry = EditorGeometry {
-            bounds,
-            text_bounds,
-            gutter_width,
-            line_height,
-            char_width,
-            max_scroll_y,
-            max_scroll_x,
-            visible_rows_count,
-            cursor_bounds,
-            v_scrollbar,
-            h_scrollbar,
-            visible_rows,
-        };
-
-        PrepaintState {
-            geometry: Some(geometry),
-            text_quads,
-            code_rows,
-            caret_quads,
-            composition,
-            gutter_quads,
-            line_numbers,
-            scrollbar_quads,
-            baseline,
-            clamped_scroll_x: scroll_x,
-            clamped_scroll_y: scroll_y,
-        }
+            PrepaintState {
+                geometry: Some(EditorGeometry {
+                    bounds,
+                    text_bounds,
+                    gutter_width: gutter_w,
+                    line_height: lh,
+                    char_width: cw,
+                    tab_width,
+                    max_scroll_y,
+                    max_scroll_x,
+                    visible_rows_count,
+                    cursor_bounds,
+                    v_scrollbar,
+                    h_scrollbar,
+                    visible_rows,
+                }),
+                text_quads,
+                caret_quads,
+                composition,
+                gutter_quads,
+                line_numbers,
+                scrollbar_quads,
+                baseline,
+                clamped_scroll_x: scroll_x,
+                clamped_scroll_y: scroll_y,
+            }
+        })
     }
 
     fn paint(
@@ -1076,7 +1157,6 @@ impl Element for EditorElement {
             ElementInputHandler::new(bounds, self.editor.clone()),
             cx,
         );
-
         let text_clip = Bounds::new(
             point(bounds.left() + px(geometry.gutter_width), bounds.top()),
             size(
@@ -1084,98 +1164,102 @@ impl Element for EditorElement {
                 bounds.size.height,
             ),
         );
+        let lh = px(geometry.line_height);
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             window.paint_quad(fill(bounds, theme::canvas()));
-
-            // Text area: highlights, selections, shaped lines, caret, IME.
             window.with_content_mask(Some(ContentMask { bounds: text_clip }), |window| {
-                for quad in prepaint.text_quads.drain(..) {
-                    window.paint_quad(quad);
+                for q in prepaint.text_quads.drain(..) {
+                    window.paint_quad(q);
                 }
-                let line_height = px(geometry.line_height);
-                for row in &prepaint.code_rows {
-                    let _ = row.shaped.paint(row.origin, line_height, window, cx);
+                for r in &geometry.visible_rows {
+                    let _ = r.shaped.paint(r.origin, lh, window, cx);
                 }
-                for caret in prepaint.caret_quads.drain(..) {
-                    window.paint_quad(caret);
+                for c in prepaint.caret_quads.drain(..) {
+                    window.paint_quad(c);
                 }
-                if let Some((origin, comp_line)) = &prepaint.composition {
-                    let comp_base = (line_height + comp_line.ascent - comp_line.descent) / 2.0;
-                    let draw_origin = *origin + point(px(0.0), prepaint.baseline - comp_base);
-                    let _ = comp_line.paint_background(draw_origin, line_height, window, cx);
-                    let _ = comp_line.paint(draw_origin, line_height, window, cx);
+                if let Some((origin, comp)) = &prepaint.composition {
+                    let pos = *origin + point(px(0.0), prepaint.baseline - line_baseline(lh, comp));
+                    let _ = comp.paint_background(pos, lh, window, cx);
+                    let _ = comp.paint(pos, lh, window, cx);
                 }
             });
-
-            // Gutter: painted after text so horizontal scroll never overlaps line numbers.
-            for quad in prepaint.gutter_quads.drain(..) {
-                window.paint_quad(quad);
+            for q in prepaint.gutter_quads.drain(..) {
+                window.paint_quad(q);
             }
-            let line_height = px(geometry.line_height);
-            for num in &prepaint.line_numbers {
-                let _ = num.shaped.paint(num.origin, line_height, window, cx);
+            for (origin, num) in &prepaint.line_numbers {
+                let _ = num.paint(*origin, lh, window, cx);
             }
-
-            // Scrollbars.
-            for quad in prepaint.scrollbar_quads.drain(..) {
-                window.paint_quad(quad);
+            for q in prepaint.scrollbar_quads.drain(..) {
+                window.paint_quad(q);
             }
         });
 
-        let clamped_x = prepaint.clamped_scroll_x;
-        let clamped_y = prepaint.clamped_scroll_y;
-        self.editor.update(cx, |editor, _| {
-            editor.geometry = Some(geometry);
-            editor.scroll_x = clamped_x;
-            editor.scroll_y = clamped_y;
+        let (cx_scroll, cy_scroll) = (prepaint.clamped_scroll_x, prepaint.clamped_scroll_y);
+        self.editor.update(cx, |e, _| {
+            e.geometry = Some(geometry);
+            e.ui.scroll_x = cx_scroll;
+            e.ui.scroll_y = cy_scroll;
         });
 
-        let editor = self.editor.clone();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+        let ed = self.editor.clone();
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble {
                 return;
             }
-            let view = editor.read(cx);
-            let active_drag = view.selecting.is_some()
-                || view.v_scrollbar_drag.is_some()
-                || view.h_scrollbar_drag.is_some();
-            if bounds.contains(&event.position)
-                || active_drag
-                || view.hover_v_scrollbar
-                || view.hover_h_scrollbar
-                || view.hover_gutter
+            let u = &ed.read(cx).ui;
+            if bounds.contains(&ev.position)
+                || u.selecting.is_some()
+                || u.scrollbar_drag.is_some()
+                || u.hover_v_scrollbar
+                || u.hover_h_scrollbar
+                || u.hover_gutter
             {
-                editor.update(cx, |editor, cx| editor.on_mouse_move(event, window, cx));
+                ed.update(cx, |e, cx| e.on_mouse_move(ev, window, cx));
             }
         });
-
-        let editor = self.editor.clone();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble {
-                return;
-            }
-            let view = editor.read(cx);
-            if view.selecting.is_some()
-                || view.v_scrollbar_drag.is_some()
-                || view.h_scrollbar_drag.is_some()
-            {
-                editor.update(cx, |editor, cx| editor.on_mouse_up(event, window, cx));
+        let ed = self.editor.clone();
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && {
+                let u = &ed.read(cx).ui;
+                u.selecting.is_some() || u.scrollbar_drag.is_some()
+            } {
+                ed.update(cx, |e, cx| e.on_mouse_up(ev, window, cx));
             }
         });
     }
 }
 
-fn leading_indent_columns(line: &str, tab_width: usize) -> usize {
-    let mut cols = 0usize;
-    for ch in line.chars() {
-        match ch {
-            ' ' => cols += 1,
-            '\t' => cols += tab_width - (cols % tab_width),
-            _ => break,
-        }
+fn plain_run(base: &TextRun, len: usize) -> TextRun {
+    let mut run = base.clone();
+    run.len = len;
+    run
+}
+
+fn highlighted_run(base: &TextRun, len: usize, style: HighlightStyle) -> TextRun {
+    let mut run = plain_run(base, len);
+    if let Some(w) = style.font_weight {
+        run.font.weight = w;
     }
-    cols
+    if let Some(s) = style.font_style {
+        run.font.style = s;
+    }
+    if let Some(c) = style.color {
+        run.color = run.color.blend(c);
+    }
+    if let Some(f) = style.fade_out {
+        run.color.fade_out(f);
+    }
+    if let Some(bg) = style.background_color {
+        run.background_color = Some(bg);
+    }
+    if let Some(u) = style.underline {
+        run.underline = Some(u);
+    }
+    if let Some(st) = style.strikethrough {
+        run.strikethrough = Some(st);
+    }
+    run
 }
 
 fn build_text_runs(
@@ -1183,17 +1267,19 @@ fn build_text_runs(
     orig_to_exp: Option<&[usize]>,
     slice_range: Range<usize>,
     syntax_spans: &[(Range<usize>, HighlightStyle)],
-    default_style: &TextStyle,
+    base_run: &TextRun,
 ) -> Vec<TextRun> {
     if expanded.is_empty() {
         return Vec::new();
     }
     if syntax_spans.is_empty() {
-        return vec![default_style.to_run(expanded.len())];
+        return vec![plain_run(base_run, expanded.len())];
     }
-    let slice_len = slice_range.end - slice_range.start;
-    let mut runs = Vec::with_capacity(syntax_spans.len() * 2 + 1);
-    let mut cursor = 0usize;
+    let (slice_len, mut runs, mut cur) = (
+        slice_range.end - slice_range.start,
+        Vec::with_capacity(syntax_spans.len() * 2 + 1),
+        0usize,
+    );
     for (span, style) in syntax_spans {
         if span.end <= slice_range.start {
             continue;
@@ -1201,28 +1287,28 @@ fn build_text_runs(
         if span.start >= slice_range.end {
             break;
         }
-        let s_orig = span.start.saturating_sub(slice_range.start).min(slice_len);
-        let e_orig = span.end.saturating_sub(slice_range.start).min(slice_len);
-        let s_exp = map_orig_to_exp(orig_to_exp, s_orig)
-            .max(cursor)
-            .min(expanded.len());
-        let e_exp = map_orig_to_exp(orig_to_exp, e_orig).min(expanded.len());
-        if e_exp <= s_exp {
+        let s = map_orig_to_exp(
+            orig_to_exp,
+            span.start.saturating_sub(slice_range.start).min(slice_len),
+        )
+        .max(cur)
+        .min(expanded.len());
+        let e = map_orig_to_exp(
+            orig_to_exp,
+            span.end.saturating_sub(slice_range.start).min(slice_len),
+        )
+        .min(expanded.len());
+        if e <= s {
             continue;
         }
-        if s_exp > cursor {
-            runs.push(default_style.to_run(s_exp - cursor));
+        if s > cur {
+            runs.push(plain_run(base_run, s - cur));
         }
-        runs.push(
-            default_style
-                .clone()
-                .highlight(*style)
-                .to_run(e_exp - s_exp),
-        );
-        cursor = e_exp;
+        runs.push(highlighted_run(base_run, e - s, *style));
+        cur = e;
     }
-    if cursor < expanded.len() {
-        runs.push(default_style.to_run(expanded.len() - cursor));
+    if cur < expanded.len() {
+        runs.push(plain_run(base_run, expanded.len() - cur));
     }
     runs
 }

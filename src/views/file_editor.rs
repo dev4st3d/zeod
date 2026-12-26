@@ -7,23 +7,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Entity, EntityInputHandler, EventEmitter,
-    FocusHandle, FontWeight, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollWheelEvent, Subscription, Task,
-    UTF16Selection, Window, actions, div, img, prelude::*, px, svg,
+    App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Entity, EntityInputHandler,
+    EventEmitter, FocusHandle, FontWeight, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollWheelEvent,
+    SharedString, Subscription, Task, UTF16Selection, Window, actions, div, img, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Theme, ThemeMode};
 
-use super::controls::{FocusVisible, hover_label, text_tooltip};
+use super::controls::{
+    ButtonVariant, OnClickIf, action_button, button, detail_text, hover_label, icon_button,
+    lazy_tooltip, pane_placeholder, text_tooltip,
+};
 use crate::services::accessibility;
 use crate::services::clipboard::{self, PasteContent};
-use crate::services::keymap::Shortcut;
+use crate::services::keymap::ShortcutGroup;
 use crate::services::project_files::{self, FileError, FileSnapshot, LineEnding};
 use crate::services::terminal_font::TerminalFont;
 use crate::syntax::{self, DocumentHighlights};
-use crate::theme;
-use crate::theme::terminal_manager as chrome;
+use crate::theme::{self, terminal_manager as chrome};
 
 #[path = "file_editor/buffer.rs"]
 mod buffer;
@@ -32,14 +34,15 @@ mod element;
 #[path = "file_editor/highlight.rs"]
 mod highlight;
 
-use buffer::{EditDelta, EditorDoc, Position, Selection, find_matches};
-use element::{EditorElement, EditorGeometry, EditorRenderCache, LayoutCache, TOP_PAD};
+use buffer::{EditDelta, EditorDoc, IndentStyle, Position, Selection, find_matches};
+use element::{
+    EditorElement, EditorGeometry, EditorRenderCache, LayoutCache, ScrollbarMetrics, TOP_PAD,
+};
 use highlight::EditorSyntax;
 
 actions!(file_editor, [SaveFile, Indent, Outdent]);
 
 const SURFACE_CONTEXT: &str = "FileEditorSurface";
-
 const SYNTAX_DEBOUNCE_EDIT: Duration = Duration::from_millis(60);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
@@ -48,11 +51,6 @@ pub(crate) enum FileEditorEvent {
     Changed,
     Saved,
     CloseReady,
-}
-
-struct Source {
-    project: PathBuf,
-    path: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +66,8 @@ enum DragMode {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ScrollbarDrag {
+pub(super) struct ScrollbarDrag {
+    pub(super) vertical: bool,
     pointer_offset: f32,
 }
 
@@ -84,32 +83,19 @@ struct SearchState {
     active_match: Option<usize>,
 }
 
-pub(crate) struct FileEditor {
-    source: Source,
-    language: Option<&'static str>,
-    focus_handle: FocusHandle,
-    doc: EditorDoc,
-    syntax: EditorSyntax,
-    layout: LayoutCache,
-    render_cache: EditorRenderCache,
-    geometry: Option<EditorGeometry>,
-    soft_wrap: bool,
-    scroll_x: f32,
-    scroll_y: f32,
-    cursor_visible: bool,
-    composition: String,
+#[derive(Default)]
+pub(super) struct EditorUiState {
+    pub(super) soft_wrap: bool,
+    pub(super) scroll_x: f32,
+    pub(super) scroll_y: f32,
+    pub(super) cursor_visible: bool,
+    pub(super) composition: String,
     selecting: Option<DragMode>,
-    v_scrollbar_drag: Option<ScrollbarDrag>,
-    h_scrollbar_drag: Option<ScrollbarDrag>,
-    hover_v_scrollbar: bool,
-    hover_h_scrollbar: bool,
-    hover_gutter: bool,
-    search: SearchState,
-    find_input: Option<Entity<InputState>>,
-    replace_input: Option<Entity<InputState>>,
+    pub(super) scrollbar_drag: Option<ScrollbarDrag>,
+    pub(super) hover_v_scrollbar: bool,
+    pub(super) hover_h_scrollbar: bool,
+    pub(super) hover_gutter: bool,
     goto_open: bool,
-    goto_input: Option<Entity<InputState>>,
-    snapshot: Option<Arc<FileSnapshot>>,
     loading: bool,
     saving: bool,
     saves_locked: bool,
@@ -120,8 +106,28 @@ pub(crate) struct FileEditor {
     pending_position: Option<Position>,
     generation: u64,
     syntax_generation: u64,
-    syntax_installed_generation: u64,
+    pub(super) syntax_installed_generation: u64,
     syntax_trailing_edits: Vec<(u64, EditDelta)>,
+    selected_chars_cache: (u64, usize, usize, usize),
+}
+
+pub(crate) struct FileEditor {
+    project: PathBuf,
+    path: PathBuf,
+    language: Option<&'static str>,
+    focus_handle: FocusHandle,
+    doc: EditorDoc,
+    syntax: EditorSyntax,
+    parked_syntax: Option<DocumentHighlights>,
+    layout: LayoutCache,
+    render_cache: EditorRenderCache,
+    geometry: Option<EditorGeometry>,
+    search: SearchState,
+    find_input: Option<Entity<InputState>>,
+    replace_input: Option<Entity<InputState>>,
+    goto_input: Option<Entity<InputState>>,
+    snapshot: Option<Arc<FileSnapshot>>,
+    pub(super) ui: EditorUiState,
     _subscriptions: Vec<Subscription>,
     _load_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
@@ -133,9 +139,7 @@ impl FileEditor {
     pub(crate) fn initialize(cx: &mut App) {
         gpui_component::init(cx);
         Self::apply_appearance(cx);
-        super::shortcuts::bind(cx, Shortcut::SaveFile);
-        // Bind Tab and Shift+Tab inside the code surface so GPUI Component's
-        // global FocusNext/FocusPrev never pulls focus out of the editor.
+        super::shortcuts::bind_group(cx, ShortcutGroup::Editor);
         cx.bind_keys([
             KeyBinding::new("tab", Indent, Some(SURFACE_CONTEXT)),
             KeyBinding::new("shift-tab", Outdent, Some(SURFACE_CONTEXT)),
@@ -152,34 +156,28 @@ impl FileEditor {
             None,
             cx,
         );
-        let component_theme = Theme::global_mut(cx);
-        component_theme.font_family = chrome::CHROME_FONT.into();
-        // Root uses this as the rem base; the existing workbench uses 16px.
-        component_theme.font_size = px(16.0);
-        component_theme.mono_font_family = theme::mono();
-        component_theme.mono_font_size = px(theme::T_MONO);
-        component_theme.background = theme::canvas().into();
-        component_theme.foreground = theme::bone().into();
-        component_theme.border = theme::edge().into();
-        component_theme.input = theme::edge().into();
-        component_theme.caret = theme::focus().into();
-        component_theme.ring = theme::focus().into();
-        component_theme.selection = theme::selection().into();
-        component_theme.muted = theme::panel().into();
-        component_theme.muted_foreground = theme::ash().into();
-        component_theme.popover = theme::panel_lift().into();
-        component_theme.popover_foreground = theme::bone().into();
-        // Menu highlights follow the workbench selection, not the library gray.
-        component_theme.accent = theme::selection().into();
-        component_theme.accent_foreground = theme::bone().into();
-        component_theme.scrollbar = theme::canvas().into();
-        component_theme.scrollbar_thumb = theme::edge().into();
-        component_theme.scrollbar_thumb_hover = theme::ash().into();
-        component_theme.radius = px(chrome::CONTROL_RADIUS);
-        component_theme.shadow = false;
-        let highlight = Arc::make_mut(&mut component_theme.highlight_theme);
-        // The diff view and editor both read these colors so code stays in step.
-        highlight.style.syntax = theme::syntax::colors();
+        let t = Theme::global_mut(cx);
+        t.font_family = chrome::CHROME_FONT.into();
+        t.font_size = px(16.0);
+        t.mono_font_family = theme::mono();
+        t.mono_font_size = px(theme::T_MONO);
+        (t.background, t.foreground) = (theme::canvas().into(), theme::bone().into());
+        (t.border, t.input) = (theme::edge().into(), theme::edge().into());
+        (t.caret, t.ring, t.selection) = (
+            theme::focus().into(),
+            theme::focus().into(),
+            theme::selection().into(),
+        );
+        (t.muted, t.muted_foreground) = (theme::panel().into(), theme::ash().into());
+        (t.popover, t.popover_foreground) = (theme::panel_lift().into(), theme::bone().into());
+        (t.accent, t.accent_foreground) = (theme::selection().into(), theme::bone().into());
+        (t.scrollbar, t.scrollbar_thumb, t.scrollbar_thumb_hover) = (
+            theme::canvas().into(),
+            theme::edge().into(),
+            theme::ash().into(),
+        );
+        (t.radius, t.shadow) = (px(chrome::CONTROL_RADIUS), false);
+        Arc::make_mut(&mut t.highlight_theme).style.syntax = theme::syntax::colors();
     }
 
     pub(crate) fn open(
@@ -188,95 +186,77 @@ impl FileEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut editor = Self::new(Source { project, path }, "", window, cx);
-        editor.load(window, cx);
-        editor
-    }
-
-    fn new(source: Source, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let language = syntax::language_for_path(&source.path);
+        let language = syntax::language_for_path(&path);
         let focus_handle = cx.focus_handle();
-        let doc = EditorDoc::new(text, language);
-        let mut subscriptions = Vec::new();
-        subscriptions.push(cx.observe_global::<TerminalFont>(|_, cx| cx.notify()));
-        subscriptions.push(cx.on_focus_in(&focus_handle, window, |editor, window, cx| {
-            editor.reset_cursor_blink(window, cx);
-            cx.notify();
-        }));
-        subscriptions.push(cx.on_focus_out(&focus_handle, window, |editor, _, _, cx| {
-            editor._blink_task = None;
-            editor.cursor_visible = true;
-            editor.composition.clear();
-            cx.notify();
-        }));
-
+        let subs = vec![
+            cx.observe_global::<TerminalFont>(|_, cx| cx.notify()),
+            cx.on_focus_in(&focus_handle, window, |e, w, cx| {
+                e.reset_cursor_blink(w, cx);
+                cx.notify();
+            }),
+            cx.on_focus_out(&focus_handle, window, |e, _, _, cx| {
+                e._blink_task = None;
+                e.ui.cursor_visible = true;
+                e.ui.composition.clear();
+                cx.notify();
+            }),
+        ];
         let mut editor = Self {
-            source,
+            project,
+            path,
             language,
             focus_handle,
-            doc,
+            doc: EditorDoc::new("", language),
             syntax: EditorSyntax::new(),
+            parked_syntax: None,
             layout: LayoutCache::default(),
             render_cache: EditorRenderCache::default(),
             geometry: None,
-            soft_wrap: false,
-            scroll_x: 0.0,
-            scroll_y: 0.0,
-            cursor_visible: true,
-            composition: String::new(),
-            selecting: None,
-            v_scrollbar_drag: None,
-            h_scrollbar_drag: None,
-            hover_v_scrollbar: false,
-            hover_h_scrollbar: false,
-            hover_gutter: false,
             search: SearchState::default(),
             find_input: None,
             replace_input: None,
-            goto_open: false,
             goto_input: None,
             snapshot: None,
-            loading: false,
-            saving: false,
-            saves_locked: false,
-            error: None,
-            error_during_load: false,
-            prompt_pending: false,
-            close_after_save: false,
-            pending_position: None,
-            generation: 0,
-            syntax_generation: 0,
-            syntax_installed_generation: 0,
-            syntax_trailing_edits: Vec::new(),
-            _subscriptions: subscriptions,
+            ui: EditorUiState {
+                cursor_visible: true,
+                selected_chars_cache: (u64::MAX, 0, 0, 0),
+                ..Default::default()
+            },
+            _subscriptions: subs,
             _load_task: None,
             _save_task: None,
             _syntax_task: None,
             _blink_task: None,
         };
-        if !text.is_empty() {
-            editor.schedule_syntax_parse(false, cx);
-        }
+        editor.load(window, cx);
         editor
     }
 
     pub(crate) fn title(&self) -> String {
-        self.source
-            .path
+        self.path
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "File".to_owned())
+            .map_or_else(|| "File".into(), |n| n.to_string_lossy().into_owned())
     }
-
     pub(crate) fn focus(&self, window: &mut Window, _: &mut Context<Self>) {
         window.focus(&self.focus_handle);
     }
-
     fn is_read_only(&self) -> bool {
-        self.loading || self.saves_locked || self.snapshot.is_none()
+        self.ui.loading || self.ui.saves_locked || self.snapshot.is_none()
+    }
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.snapshot.is_some() && self.doc.is_dirty()
+    }
+    pub(crate) fn is_saving(&self) -> bool {
+        self.ui.saving
+    }
+    pub(crate) fn is_busy(&self) -> bool {
+        self.ui.loading || self.ui.saving
+    }
+    pub(crate) fn lock_saves(&mut self, locked: bool, cx: &mut Context<Self>) {
+        self.ui.saves_locked = locked;
+        cx.notify();
     }
 
-    /// Move the caret to a 1-based `(line, column)` once the file buffer is ready.
     pub(crate) fn reveal_position(
         &mut self,
         line: u32,
@@ -284,49 +264,36 @@ impl FileEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let position = Position {
+        let pos = Position {
             line: line.saturating_sub(1),
             character: column.unwrap_or(1).saturating_sub(1),
         };
-        if self.snapshot.is_some() && !self.loading {
-            self.pending_position = None;
-            self.doc.set_cursor_position(position);
-            self.ensure_cursor_visible(true, cx);
+        if self.snapshot.is_some() && !self.ui.loading {
+            self.ui.pending_position = None;
+            self.doc.set_cursor_position(pos);
+            self.ensure_cursor_visible(true);
             self.reset_cursor_blink(window, cx);
             cx.notify();
         } else {
-            self.pending_position = Some(position);
+            self.ui.pending_position = Some(pos);
         }
-    }
-
-    pub(crate) fn is_dirty(&self) -> bool {
-        self.snapshot.is_some() && self.doc.is_dirty()
-    }
-
-    pub(crate) fn is_saving(&self) -> bool {
-        self.saving
-    }
-
-    pub(crate) fn is_busy(&self) -> bool {
-        self.loading || self.saving
-    }
-
-    pub(crate) fn lock_saves(&mut self, locked: bool, cx: &mut Context<Self>) {
-        self.saves_locked = locked;
-        cx.notify();
     }
 
     pub(crate) fn retarget(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let language = syntax::language_for_path(&path);
-        let language_changed = language != self.language;
-        self.language = language;
-        self.source.path = path.clone();
-        if let Some(snapshot) = &mut self.snapshot {
-            Arc::make_mut(snapshot).path = path;
+        let changed = language != self.language;
+        (self.language, self.path) = (language, path.clone());
+        if let Some(snap) = &mut self.snapshot {
+            Arc::make_mut(snap).path = path;
         }
-        if language_changed {
+        if changed {
+            if self.doc.buffer.len_bytes() == 0 {
+                self.doc.indent = IndentStyle::default_for_language(language);
+            }
+            self.parked_syntax = None;
             self.syntax.clear();
-            self.syntax_installed_generation = self.syntax_installed_generation.wrapping_add(1);
+            self.ui.syntax_installed_generation =
+                self.ui.syntax_installed_generation.wrapping_add(1);
             self.schedule_syntax_parse(false, cx);
         }
         cx.notify();
@@ -338,259 +305,296 @@ impl FileEditor {
         }
     }
 
-    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loading || self.saving {
-            return;
-        }
-        let project = self.source.project.clone();
-        let path = self.source.path.clone();
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
-        self.loading = true;
-        self.error = None;
-        self.error_during_load = true;
-        let work = cx
-            .background_executor()
-            .spawn(async move { project_files::load_text_file(&project, &path) });
+    fn spawn_io<T: Send + 'static>(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        generation: u64,
+        work: impl FnOnce() -> T + Send + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
+        let task = cx.background_executor().spawn(async move { work() });
         let handle = window.window_handle();
-        self._load_task = Some(cx.spawn(async move |editor, cx| {
-            let result = work.await;
+        cx.spawn(async move |editor, cx| {
+            let result = task.await;
             let _ = handle.update(cx, |_, window, cx| {
-                let _ = editor.update(cx, |editor, cx| {
-                    if editor.generation != generation {
-                        return;
+                let _ = editor.update(cx, |e, cx| {
+                    if e.ui.generation == generation {
+                        apply(e, result, window, cx);
                     }
-                    editor.loading = false;
-                    match result {
-                        Ok(snapshot) => {
-                            editor.doc.reset(&snapshot.text, editor.language);
-                            editor.syntax.clear();
-                            editor.syntax_installed_generation =
-                                editor.syntax_installed_generation.wrapping_add(1);
-                            editor.syntax_trailing_edits.clear();
-                            editor.scroll_x = 0.0;
-                            editor.scroll_y = 0.0;
-                            editor.snapshot = Some(Arc::new(snapshot));
-                            editor.error = None;
-                            if let Some(position) = editor.pending_position.take() {
-                                editor.doc.set_cursor_position(position);
-                                editor.ensure_cursor_visible(true, cx);
-                            }
-                            editor.recompute_search_matches();
-                            editor.schedule_syntax_parse(false, cx);
-                            editor.reset_cursor_blink(window, cx);
-                        }
-                        Err(error) => editor.error = Some(error),
-                    }
-                    cx.emit(FileEditorEvent::Changed);
-                    cx.notify();
                 });
             });
-        }));
+        })
+    }
+
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ui.loading || self.ui.saving {
+            return;
+        }
+        let (project, path) = (self.project.clone(), self.path.clone());
+        self.ui.generation = self.ui.generation.wrapping_add(1);
+        (self.ui.loading, self.ui.error, self.ui.error_during_load) = (true, None, true);
+        self._load_task = Some(self.spawn_io(
+            window,
+            cx,
+            self.ui.generation,
+            move || project_files::load_text_file(&project, &path),
+            |e, result, window, cx| {
+                e.ui.loading = false;
+                match result {
+                    Ok(snap) => {
+                        if let Some(lang) = e.language
+                            && e.parked_syntax.is_none()
+                        {
+                            e.parked_syntax = e.syntax.take_if_language(lang);
+                        }
+                        e.doc.reset(&snap.text, e.language);
+                        e.syntax.clear();
+                        e.layout.clear();
+                        e.render_cache.clear_code();
+                        e.ui.syntax_installed_generation =
+                            e.ui.syntax_installed_generation.wrapping_add(1);
+                        e.ui.syntax_trailing_edits.clear();
+                        (e.ui.scroll_x, e.ui.scroll_y, e.snapshot, e.ui.error) =
+                            (0.0, 0.0, Some(Arc::new(snap)), None);
+                        if let Some(pos) = e.ui.pending_position.take() {
+                            e.doc.set_cursor_position(pos);
+                            e.ensure_cursor_visible(true);
+                        }
+                        e.recompute_search_matches();
+                        e.schedule_syntax_parse(false, cx);
+                        e.reset_cursor_blink(window, cx);
+                    }
+                    Err(err) => e.ui.error = Some(err),
+                }
+                cx.emit(FileEditorEvent::Changed);
+                cx.notify();
+            },
+        ));
         cx.emit(FileEditorEvent::Changed);
         cx.notify();
     }
 
     pub(crate) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saves_locked || self.loading || self.saving || !self.is_dirty() {
+        if self.ui.saves_locked || self.ui.loading || self.ui.saving || !self.is_dirty() {
             return;
         }
-        let Some(snapshot) = self.snapshot.clone() else {
+        let Some(snap) = self.snapshot.clone() else {
             return;
         };
-        let project = self.source.project.clone();
-        let text = self.doc.buffer.to_string_lossy_joined();
-        let saved_revision = self.doc.revision();
-        self.doc.begin_save(saved_revision);
-        self.saving = true;
-        self.error = None;
-        self.error_during_load = false;
-        let generation = self.generation;
-        let work = cx
-            .background_executor()
-            .spawn(async move { project_files::save_text_file(&project, &snapshot, &text) });
-        let handle = window.window_handle();
-        self._save_task = Some(cx.spawn(async move |editor, cx| {
-            let result = work.await;
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = editor.update(cx, |editor, cx| {
-                    if editor.generation != generation {
-                        return;
+        let (project, rope, saved_rev) = (
+            self.project.clone(),
+            self.doc.buffer.rope().clone(),
+            self.doc.revision(),
+        );
+        self.doc.begin_save(saved_rev);
+        (self.ui.saving, self.ui.error, self.ui.error_during_load) = (true, None, false);
+        self._save_task = Some(self.spawn_io(
+            window,
+            cx,
+            self.ui.generation,
+            move || project_files::save_text_file(&project, &snap, &rope.to_string()),
+            move |e, result, window, cx| {
+                e.ui.saving = false;
+                match result {
+                    Ok(snap) => {
+                        e.snapshot = Some(Arc::new(snap));
+                        e.doc.mark_saved(saved_rev);
+                        e.ui.error = None;
+                        cx.emit(FileEditorEvent::Saved);
+                        if e.ui.close_after_save {
+                            e.ui.close_after_save = false;
+                            if e.is_dirty() {
+                                e.request_close(window, cx);
+                            } else {
+                                cx.emit(FileEditorEvent::CloseReady);
+                            }
+                        }
                     }
-                    editor.complete_save(result, saved_revision, window, cx);
-                });
-            });
-        }));
+                    Err(err) => {
+                        e.doc.finish_save(None);
+                        e.ui.error = Some(err);
+                        e.ui.close_after_save = false;
+                    }
+                }
+                cx.emit(FileEditorEvent::Changed);
+                cx.notify();
+            },
+        ));
         cx.emit(FileEditorEvent::Changed);
         cx.notify();
     }
 
-    fn complete_save(
+    fn confirm_prompt(
         &mut self,
-        result: Result<FileSnapshot, FileError>,
-        saved_revision: u64,
+        title: &str,
+        detail: &str,
+        buttons: &[&str],
         window: &mut Window,
         cx: &mut Context<Self>,
+        on_answer: impl FnOnce(&mut Self, Option<usize>, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        self.saving = false;
-        match result {
-            Ok(snapshot) => {
-                self.snapshot = Some(Arc::new(snapshot));
-                self.doc.mark_saved(saved_revision);
-                self.error = None;
-                cx.emit(FileEditorEvent::Saved);
-                if self.close_after_save {
-                    self.close_after_save = false;
-                    if self.is_dirty() {
-                        self.request_close(window, cx);
-                    } else {
-                        cx.emit(FileEditorEvent::CloseReady);
-                    }
-                }
-            }
-            Err(error) => {
-                self.doc.finish_save(None);
-                self.error = Some(error);
-                self.close_after_save = false;
-            }
+        if self.ui.prompt_pending {
+            return;
         }
-        cx.emit(FileEditorEvent::Changed);
-        cx.notify();
+        self.ui.prompt_pending = true;
+        let answer = window.prompt(gpui::PromptLevel::Warning, title, Some(detail), buttons, cx);
+        let handle = window.window_handle();
+        cx.spawn(async move |editor, cx| {
+            let choice = answer.await.ok();
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = editor.update(cx, |e, cx| {
+                    e.ui.prompt_pending = false;
+                    on_answer(e, choice, window, cx);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.prompt_pending {
+        if self.ui.prompt_pending {
             return;
         }
-        if self.saving {
-            self.close_after_save = true;
+        if self.ui.saving {
+            self.ui.close_after_save = true;
             return;
         }
         if !self.is_dirty() {
             cx.emit(FileEditorEvent::CloseReady);
             return;
         }
-        self.prompt_pending = true;
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
-            &format!("Save changes to {}?", self.title()),
-            Some("Your unsaved edits will be lost if you discard them."),
+        let title = format!("Save changes to {}?", self.title());
+        self.confirm_prompt(
+            &title,
+            "Your unsaved edits will be lost if you discard them.",
             &["Cancel", "Save", "Discard"],
+            window,
             cx,
+            |e, ans, w, cx| match ans {
+                Some(1) if e.is_dirty() => {
+                    e.ui.close_after_save = true;
+                    e.save(w, cx);
+                }
+                Some(1 | 2) => cx.emit(FileEditorEvent::CloseReady),
+                _ => e.focus(w, cx),
+            },
         );
-        let handle = window.window_handle();
-        cx.spawn(async move |editor, cx| {
-            let answer = answer.await.ok();
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = editor.update(cx, |editor, cx| {
-                    editor.prompt_pending = false;
-                    match answer {
-                        Some(1) if editor.is_dirty() => {
-                            editor.close_after_save = true;
-                            editor.save(window, cx);
-                        }
-                        Some(1 | 2) => cx.emit(FileEditorEvent::CloseReady),
-                        _ => editor.focus(window, cx),
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
     }
 
     fn request_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.prompt_pending || self.loading || self.saving {
+        if self.ui.prompt_pending || self.ui.loading || self.ui.saving {
             return;
         }
         if !self.is_dirty() {
             self.load(window, cx);
             return;
         }
-        self.prompt_pending = true;
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
+        self.confirm_prompt(
             "Reload this file from disk?",
-            Some("Reloading discards your unsaved edits. Copy any changes you want to keep first."),
+            "Reloading discards your unsaved edits. Copy any changes you want to keep first.",
             &["Cancel", "Reload"],
+            window,
             cx,
+            |e, ans, w, cx| {
+                if ans == Some(1) {
+                    e.load(w, cx);
+                } else {
+                    e.focus(w, cx);
+                }
+            },
         );
-        let handle = window.window_handle();
-        cx.spawn(async move |editor, cx| {
-            let reload = answer.await.ok() == Some(1);
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = editor.update(cx, |editor, cx| {
-                    editor.prompt_pending = false;
-                    if reload {
-                        editor.load(window, cx);
-                    } else {
-                        editor.focus(window, cx);
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
     }
 
     fn schedule_syntax_parse(&mut self, debounce: bool, cx: &mut Context<Self>) {
         let Some(language) = self.language else {
+            self.parked_syntax = None;
             self.syntax.clear();
-            self.syntax_trailing_edits.clear();
+            self.ui.syntax_trailing_edits.clear();
             self._syntax_task = None;
             return;
         };
-        self.syntax_generation = self.syntax_generation.wrapping_add(1);
-        let syntax_gen = self.syntax_generation;
-        let background = cx.background_executor().clone();
+        self.ui.syntax_generation = self.ui.syntax_generation.wrapping_add(1);
+        let sgen = self.ui.syntax_generation;
+        let bg = cx.background_executor().clone();
         self._syntax_task = Some(cx.spawn(async move |editor, cx| {
-            // Wait for the debounce window BEFORE joining the buffer on the UI thread,
-            // so rapid typing never allocates megabytes per keystroke.
             if debounce {
-                background.timer(SYNTAX_DEBOUNCE_EDIT).await;
+                bg.timer(SYNTAX_DEBOUNCE_EDIT).await;
             }
-            let Ok(Some((version, text))) = editor.update(cx, |editor, _| {
-                if editor.syntax_generation != syntax_gen {
+            let Ok(Some((ver, rope, existing))) = editor.update(cx, |e, _| {
+                if e.ui.syntax_generation != sgen {
                     return None;
                 }
+                let existing = e
+                    .parked_syntax
+                    .take()
+                    .filter(|d| d.language() == language)
+                    .or_else(|| e.syntax.take_if_language(language));
                 Some((
-                    editor.doc.buffer.version(),
-                    editor.doc.buffer.to_string_lossy_joined(),
+                    e.doc.buffer.version(),
+                    e.doc.buffer.rope().clone(),
+                    existing,
                 ))
             }) else {
                 return;
             };
-            let parsed = background
-                .spawn(async move { DocumentHighlights::parse(&text, language) })
+            let parsed = bg
+                .spawn(async move {
+                    match existing {
+                        Some(mut doc) => {
+                            doc.reparse(&rope);
+                            doc
+                        }
+                        None => DocumentHighlights::parse_rope(&rope, language),
+                    }
+                })
                 .await;
-            let _ = editor.update(cx, |editor, cx| {
-                if editor.syntax_generation != syntax_gen {
+            let _ = editor.update(cx, |e, cx| {
+                if e.ui.syntax_generation != sgen {
+                    if e.language == Some(parsed.language()) && e.parked_syntax.is_none() {
+                        e.parked_syntax = Some(parsed);
+                    }
                     return;
                 }
-                let trailing: Vec<EditDelta> = editor
-                    .syntax_trailing_edits
-                    .iter()
-                    .filter(|(edit_ver, _)| *edit_ver > version)
-                    .map(|(_, delta)| *delta)
-                    .collect();
-                editor.syntax_trailing_edits.clear();
-                editor.syntax.install(parsed, trailing);
-                editor.syntax_installed_generation =
-                    editor.syntax_installed_generation.wrapping_add(1);
+                let trailing =
+                    e.ui.syntax_trailing_edits
+                        .iter()
+                        .filter(|(v, _)| *v > ver)
+                        .map(|(_, d)| *d)
+                        .collect();
+                e.ui.syntax_trailing_edits.clear();
+                e.syntax.install(parsed, trailing);
+                e.ui.syntax_installed_generation = e.ui.syntax_installed_generation.wrapping_add(1);
                 cx.notify();
             });
         }));
     }
 
     fn after_edit(&mut self, deltas: &[EditDelta], window: &mut Window, cx: &mut Context<Self>) {
-        let changed = deltas.iter().any(|d| d.old_len > 0 || d.new_len > 0);
-        if changed {
+        let active: Vec<EditDelta> = deltas.iter().copied().filter(|d| !d.is_noop()).collect();
+        if !active.is_empty() {
+            let ver = self.doc.buffer.version();
+            if active.len() == 1 {
+                let shifted = self.layout.apply_edit(
+                    &self.doc.buffer,
+                    ver.wrapping_sub(1),
+                    active[0],
+                    self.doc.indent.width,
+                );
+                self.render_cache.invalidate_edit(ver, active[0], shifted);
+            } else {
+                self.layout.clear();
+                self.render_cache.invalidate_from_line(
+                    ver,
+                    active.iter().map(|d| d.start_line).min().unwrap_or(0),
+                );
+            }
             if self.language.is_some() {
-                let version = self.doc.buffer.version();
-                for &delta in deltas {
-                    self.syntax.record_delta(delta);
-                    if self.syntax_trailing_edits.len() < 128 {
-                        self.syntax_trailing_edits.push((version, delta));
+                for &d in &active {
+                    self.syntax.record_delta(d);
+                    if self.ui.syntax_trailing_edits.len() < 128 {
+                        self.ui.syntax_trailing_edits.push((ver, d));
                     }
                 }
             }
@@ -598,209 +602,168 @@ impl FileEditor {
             self.schedule_syntax_parse(true, cx);
             cx.emit(FileEditorEvent::Changed);
         }
-        self.ensure_cursor_visible(false, cx);
+        self.ensure_cursor_visible(false);
         self.reset_cursor_blink(window, cx);
         cx.notify();
     }
 
     fn reset_cursor_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.cursor_visible = true;
+        self.ui.cursor_visible = true;
         if !accessibility::motion_enabled() || !self.focus_handle.is_focused(window) {
             self._blink_task = None;
             return;
         }
-        let executor = cx.background_executor().clone();
+        let exec = cx.background_executor().clone();
         self._blink_task = Some(cx.spawn(async move |editor, cx| {
             loop {
-                executor.timer(CURSOR_BLINK_INTERVAL).await;
-                let Ok(keep_going) = editor.update(cx, |editor, cx| {
-                    if !accessibility::motion_enabled() {
-                        editor.cursor_visible = true;
-                        cx.notify();
-                        return false;
-                    }
-                    editor.cursor_visible = !editor.cursor_visible;
+                exec.timer(CURSOR_BLINK_INTERVAL).await;
+                let Ok(keep) = editor.update(cx, |e, cx| {
+                    let on = accessibility::motion_enabled();
+                    e.ui.cursor_visible = if on { !e.ui.cursor_visible } else { true };
                     cx.notify();
-                    true
+                    on
                 }) else {
                     break;
                 };
-                if !keep_going {
+                if !keep {
                     break;
                 }
             }
         }));
     }
 
-    fn ensure_cursor_visible(&mut self, center: bool, _cx: &mut Context<Self>) {
-        let Some(geometry) = &self.geometry else {
+    fn ensure_cursor_visible(&mut self, center: bool) {
+        let Some(g) = &self.geometry else {
             return;
         };
-        let (line_idx, col_byte) = self.doc.buffer.byte_to_line_col(self.doc.selection.head);
-        let tab_width = self.doc.indent.width.max(1);
-        let lh = geometry.line_height.max(1.0);
-        let cw = geometry.char_width.max(1.0);
-        let viewport_w = f32::from(geometry.text_bounds.size.width).max(1.0);
-        let viewport_h = (f32::from(geometry.text_bounds.size.height) - TOP_PAD).max(lh);
-        if self.soft_wrap {
-            let wrap_cols = (viewport_w / cw).floor().max(8.0) as usize;
+        let (li, col) = self.doc.buffer.byte_to_line_col(self.doc.selection.head);
+        let (tw, lh, cw) = (
+            self.doc.indent.width.max(1),
+            g.line_height.max(1.0),
+            g.char_width.max(1.0),
+        );
+        let (vw, vh) = (
+            f32::from(g.text_bounds.size.width).max(1.0),
+            (f32::from(g.text_bounds.size.height) - TOP_PAD).max(lh),
+        );
+        if self.ui.soft_wrap {
             self.layout
-                .ensure_wrap(&self.doc.buffer, wrap_cols, tab_width);
+                .ensure_wrap(&self.doc.buffer, (vw / cw).floor().max(8.0) as usize, tw);
         }
-        let total_rows = self.layout.total_rows(&self.doc.buffer, self.soft_wrap);
-        let past_end = if total_rows > 1 {
-            (viewport_h * 0.5).floor()
-        } else {
-            0.0
-        };
-        let max_scroll_y = (total_rows as f32 * lh + past_end - viewport_h).max(0.0);
-        let row_idx = self
-            .layout
-            .row_for_line_col(self.soft_wrap, line_idx, col_byte);
-        let row_top = row_idx as f32 * lh;
-        let row_bottom = row_top + lh;
-
+        let total = self.layout.total_rows(&self.doc.buffer, self.ui.soft_wrap);
+        let max_y =
+            (total as f32 * lh + if total > 1 { (vh * 0.5).floor() } else { 0.0 } - vh).max(0.0);
+        let top = self.layout.row_for_line_col(self.ui.soft_wrap, li, col) as f32 * lh;
         if center {
-            let target = (row_top - viewport_h * 0.4).max(0.0);
-            self.scroll_y = target.min(max_scroll_y);
+            self.ui.scroll_y = (top - vh * 0.4).clamp(0.0, max_y);
         } else {
-            let margin = lh.min(viewport_h * 0.25);
-            if row_top < self.scroll_y + margin {
-                self.scroll_y = (row_top - margin).max(0.0);
-            } else if row_bottom > self.scroll_y + viewport_h - margin {
-                self.scroll_y = (row_bottom - viewport_h + margin).clamp(0.0, max_scroll_y);
+            let m = lh.min(vh * 0.25);
+            if top < self.ui.scroll_y + m {
+                self.ui.scroll_y = (top - m).max(0.0);
+            } else if top + lh > self.ui.scroll_y + vh - m {
+                self.ui.scroll_y = (top + lh - vh + m).clamp(0.0, max_y);
             }
         }
-
-        if !self.soft_wrap {
-            let vis_col =
-                buffer::visual_column(self.doc.buffer.line(line_idx), col_byte, tab_width);
-            let caret_x = vis_col as f32 * cw;
-            let h_margin = (cw * 4.0).min(viewport_w * 0.25);
-            if caret_x < self.scroll_x + h_margin {
-                self.scroll_x = (caret_x - h_margin).max(0.0);
-            } else if caret_x > self.scroll_x + viewport_w - h_margin {
-                self.scroll_x = (caret_x - viewport_w + h_margin).max(0.0);
-            }
+        if self.ui.soft_wrap {
+            self.ui.scroll_x = 0.0;
         } else {
-            self.scroll_x = 0.0;
+            let x = buffer::visual_column(&self.doc.buffer.line(li), col, tw) as f32 * cw;
+            let hm = (cw * 4.0).min(vw * 0.25);
+            if x < self.ui.scroll_x + hm {
+                self.ui.scroll_x = (x - hm).max(0.0);
+            } else if x > self.ui.scroll_x + vw - hm {
+                self.ui.scroll_x = (x - vw + hm).max(0.0);
+            }
         }
     }
 
     fn toggle_soft_wrap(&mut self, cx: &mut Context<Self>) {
-        self.soft_wrap = !self.soft_wrap;
-        if self.soft_wrap {
-            self.scroll_x = 0.0;
+        self.ui.soft_wrap = !self.ui.soft_wrap;
+        if self.ui.soft_wrap {
+            self.ui.scroll_x = 0.0;
         }
-        self.ensure_cursor_visible(false, cx);
+        self.ensure_cursor_visible(false);
         cx.notify();
     }
-
-    fn cycle_indent(&mut self, cx: &mut Context<Self>) {
-        self.doc.indent = self.doc.indent.cycle();
-        cx.notify();
-    }
-
-    // --- Find / Replace & Go to Line overlays ---
 
     fn ensure_find_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.find_input.is_none() {
             let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find…"));
-            let sub = cx.subscribe_in(
+            self._subscriptions.push(cx.subscribe_in(
                 &find,
                 window,
-                |editor, input, event: &InputEvent, window, cx| match event {
+                |e, input, ev: &InputEvent, w, cx| match ev {
                     InputEvent::Change => {
-                        let query = input.read(cx).value().to_string();
-                        editor.search.query = query;
-                        editor.recompute_search_matches();
-                        if let Some(active) = editor.search.active_match
-                            && let Some(range) = editor.search.matches.get(active).cloned()
-                        {
-                            editor.jump_to_match(range, window, cx);
-                        }
-                        cx.notify();
+                        e.search.query = input.read(cx).value().to_string();
+                        e.refresh_search(true, w, cx);
                     }
                     InputEvent::PressEnter { secondary } => {
-                        if *secondary {
-                            editor.find_prev(window, cx);
-                        } else {
-                            editor.find_next(window, cx);
-                        }
+                        e.step_match(if *secondary { -1 } else { 1 }, w, cx)
                     }
                     _ => {}
                 },
-            );
-            self._subscriptions.push(sub);
+            ));
             self.find_input = Some(find);
         }
         if self.replace_input.is_none() {
             let replace = cx.new(|cx| InputState::new(window, cx).placeholder("Replace…"));
-            let sub = cx.subscribe_in(
+            self._subscriptions.push(cx.subscribe_in(
                 &replace,
                 window,
-                |editor, input, event: &InputEvent, window, cx| match event {
+                |e, input, ev: &InputEvent, w, cx| match ev {
                     InputEvent::Change => {
-                        editor.search.replace_text = input.read(cx).value().to_string();
+                        e.search.replace_text = input.read(cx).value().to_string();
                         cx.notify();
                     }
-                    InputEvent::PressEnter { .. } => {
-                        editor.replace_current(window, cx);
-                    }
+                    InputEvent::PressEnter { .. } => e.replace_current(w, cx),
                     _ => {}
                 },
-            );
-            self._subscriptions.push(sub);
+            ));
             self.replace_input = Some(replace);
         }
     }
 
     fn open_find(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.goto_open = false;
+        self.ui.goto_open = false;
         self.ensure_find_inputs(window, cx);
-        self.search.open = true;
-        self.search.replace_open = with_replace;
-
+        (self.search.open, self.search.replace_open) = (true, with_replace);
         let sel_len = self.doc.selection.end() - self.doc.selection.start();
-        if sel_len > 0 && sel_len <= 200 {
+        if (1..=200).contains(&sel_len) {
             let selected = self.doc.selected_text();
             if !selected.contains('\n') {
                 self.search.query = selected.clone();
                 if let Some(find) = &self.find_input {
-                    find.update(cx, |input, cx| input.set_value(selected, window, cx));
+                    find.update(cx, |i, cx| i.set_value(selected, window, cx));
                 }
             }
         }
         self.recompute_search_matches();
         if let Some(find) = &self.find_input {
-            find.update(cx, |input, cx| input.focus(window, cx));
+            find.update(cx, |i, cx| i.focus(window, cx));
         }
         cx.notify();
     }
 
     fn open_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.open = false;
-        self.goto_open = true;
+        (self.search.open, self.ui.goto_open) = (false, true);
         if self.goto_input.is_none() {
             let goto = cx.new(|cx| InputState::new(window, cx).placeholder("Line or line:col…"));
-            let sub = cx.subscribe_in(
+            self._subscriptions.push(cx.subscribe_in(
                 &goto,
                 window,
-                |editor, _, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
-                        editor.submit_goto(window, cx);
+                |e, _, ev: &InputEvent, w, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        e.submit_goto(w, cx);
                     }
                 },
-            );
-            self._subscriptions.push(sub);
+            ));
             self.goto_input = Some(goto);
         }
         if let Some(goto) = &self.goto_input {
-            let pos = self.doc.cursor_position();
-            let current = format!("{}", pos.line + 1);
-            goto.update(cx, |input, cx| {
-                input.set_value(current, window, cx);
-                input.focus(window, cx);
+            let cur = (self.doc.cursor_position().line + 1).to_string();
+            goto.update(cx, |i, cx| {
+                i.set_value(cur, window, cx);
+                i.focus(window, cx);
             });
         }
         cx.notify();
@@ -810,9 +773,8 @@ impl FileEditor {
         let Some(goto) = &self.goto_input else {
             return;
         };
-        let raw = goto.read(cx).value().trim().to_owned();
-        if let Some((line, col)) = parse_goto_target(&raw) {
-            self.goto_open = false;
+        if let Some((line, col)) = parse_goto_target(goto.read(cx).value().trim()) {
+            self.ui.goto_open = false;
             self.reveal_position(line, col, window, cx);
             self.focus(window, cx);
         }
@@ -820,12 +782,14 @@ impl FileEditor {
     }
 
     fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let had_overlay = self.search.open || self.goto_open;
-        self.search.open = false;
+        let had = self.search.open || self.ui.goto_open;
+        (
+            self.search.open,
+            self.search.active_match,
+            self.ui.goto_open,
+        ) = (false, None, false);
         self.search.matches.clear();
-        self.search.active_match = None;
-        self.goto_open = false;
-        if had_overlay {
+        if had {
             self.focus(window, cx);
         }
         cx.notify();
@@ -843,17 +807,27 @@ impl FileEditor {
             self.search.case_sensitive,
             self.search.whole_word,
         );
-        if self.search.matches.is_empty() {
-            self.search.active_match = None;
-            return;
+        self.search.active_match = (!self.search.matches.is_empty()).then(|| {
+            let c = self.doc.selection.start();
+            self.search
+                .matches
+                .partition_point(|m| m.start < c)
+                .min(self.search.matches.len() - 1)
+        });
+    }
+
+    fn refresh_search(&mut self, jump: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.recompute_search_matches();
+        if jump
+            && let Some(r) = self
+                .search
+                .active_match
+                .and_then(|i| self.search.matches.get(i))
+                .cloned()
+        {
+            self.jump_to_match(r, window, cx);
         }
-        let cursor = self.doc.selection.start();
-        let idx = self
-            .search
-            .matches
-            .partition_point(|m| m.start < cursor)
-            .min(self.search.matches.len() - 1);
-        self.search.active_match = Some(idx);
+        cx.notify();
     }
 
     fn jump_to_match(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -862,88 +836,80 @@ impl FileEditor {
             head: range.end,
         };
         self.doc.goal_column = None;
-        self.ensure_cursor_visible(true, cx);
+        self.ensure_cursor_visible(true);
         self.reset_cursor_blink(window, cx);
     }
 
-    fn find_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn step_match(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         if self.search.matches.is_empty() {
             self.recompute_search_matches();
         }
-        if self.search.matches.is_empty() {
+        let len = self.search.matches.len();
+        if len == 0 {
             return;
         }
         let next = match self.search.active_match {
-            Some(idx) => (idx + 1) % self.search.matches.len(),
-            None => 0,
+            Some(i) => (i as isize + delta).rem_euclid(len as isize) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    len - 1
+                }
+            }
         };
         self.search.active_match = Some(next);
-        let range = self.search.matches[next].clone();
-        self.jump_to_match(range, window, cx);
-        cx.notify();
-    }
-
-    fn find_prev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search.matches.is_empty() {
-            self.recompute_search_matches();
-        }
-        if self.search.matches.is_empty() {
-            return;
-        }
-        let prev = match self.search.active_match {
-            Some(0) | None => self.search.matches.len() - 1,
-            Some(idx) => idx - 1,
-        };
-        self.search.active_match = Some(prev);
-        let range = self.search.matches[prev].clone();
-        self.jump_to_match(range, window, cx);
+        self.jump_to_match(self.search.matches[next].clone(), window, cx);
         cx.notify();
     }
 
     fn replace_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_read_only() || self.search.matches.is_empty() {
+        if self.is_read_only() {
             return;
         }
         let idx = self.search.active_match.unwrap_or(0);
         let Some(range) = self.search.matches.get(idx).cloned() else {
             return;
         };
-        let replacement = self.search.replace_text.clone();
+        let repl = self.search.replace_text.clone();
         self.doc.selection = Selection {
             anchor: range.start,
             head: range.end,
         };
-        let delta = self.doc.insert_text(&replacement, true);
+        let delta = self.doc.insert_text(&repl, true);
         self.after_edit(&[delta], window, cx);
         if !self.search.matches.is_empty() {
-            let next_idx = if idx < self.search.matches.len() {
+            let next = if idx < self.search.matches.len() {
                 idx
             } else {
                 0
             };
-            self.search.active_match = Some(next_idx);
-            let next_range = self.search.matches[next_idx].clone();
-            self.jump_to_match(next_range, window, cx);
+            self.search.active_match = Some(next);
+            self.jump_to_match(self.search.matches[next].clone(), window, cx);
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_read_only() || self.search.matches.is_empty() {
             return;
         }
-        let matches = self.search.matches.clone();
-        let replacement = self.search.replace_text.clone();
-        let deltas = self.doc.replace_all_matches(&matches, &replacement);
+        let (matches, repl) = (
+            self.search.matches.clone(),
+            self.search.replace_text.clone(),
+        );
+        let deltas = self.doc.replace_all_matches(&matches, &repl);
         self.after_edit(&deltas, window, cx);
     }
 
-    // --- Clipboard helpers ---
-
     fn copy_selection(&self, cx: &mut Context<Self>) {
         let text = if self.doc.selection.is_empty() {
-            let (line_idx, _) = self.doc.buffer.byte_to_line_col(self.doc.selection.head);
-            format!("{}\n", self.doc.buffer.line(line_idx))
+            format!(
+                "{}\n",
+                self.doc
+                    .buffer
+                    .line(self.doc.buffer.byte_to_line_col(self.doc.selection.head).0)
+            )
         } else {
             self.doc.selected_text()
         };
@@ -954,350 +920,222 @@ impl FileEditor {
         if self.is_read_only() {
             return;
         }
-        if self.doc.selection.is_empty() {
-            let (line_idx, _) = self.doc.buffer.byte_to_line_col(self.doc.selection.head);
-            cx.write_to_clipboard(ClipboardItem::new_string(format!(
-                "{}\n",
-                self.doc.buffer.line(line_idx)
-            )));
-            let delta = self.doc.delete_lines();
-            self.after_edit(&[delta], window, cx);
+        self.copy_selection(cx);
+        let d = if self.doc.selection.is_empty() {
+            self.doc.delete_lines()
         } else {
-            self.copy_selection(cx);
-            let delta = self.doc.backspace();
-            self.after_edit(&[delta], window, cx);
-        }
+            self.doc.backspace()
+        };
+        self.after_edit(&[d], window, cx);
     }
 
     fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_read_only() {
             return;
         }
-        let text = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .or_else(|| match clipboard::paste_content(cx) {
-                Some(PasteContent::Text(text)) => Some(text),
+        let text = cx.read_from_clipboard().and_then(|i| i.text()).or_else(|| {
+            match clipboard::paste_content(cx) {
+                Some(PasteContent::Text(t)) => Some(t),
                 _ => None,
-            });
-        let Some(text) = text else {
-            return;
-        };
-        if text.is_empty() {
-            return;
+            }
+        });
+        if let Some(t) = text
+            && !t.is_empty()
+        {
+            let d = self.doc.insert_text(&t, true);
+            self.after_edit(&[d], window, cx);
         }
-        let delta = self.doc.insert_text(&text, true);
-        self.after_edit(&[delta], window, cx);
     }
 
-    // --- Keyboard & Mouse handlers ---
-
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.composition.is_empty() {
-            return;
+    fn on_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = event.keystroke.modifiers;
+        let ctrl = m.control && !m.alt && !m.platform && !m.shift;
+        let plain = !m.control && !m.alt && !m.platform;
+        match event.keystroke.key.as_str() {
+            "f" if ctrl => self.open_find(false, window, cx),
+            "h" if ctrl => self.open_find(true, window, cx),
+            "g" if ctrl => self.open_goto(window, cx),
+            "f3" if plain && self.search.open => {
+                self.step_match(if m.shift { -1 } else { 1 }, window, cx)
+            }
+            "escape" if plain && (self.search.open || self.ui.goto_open) => {
+                self.close_overlays(window, cx)
+            }
+            _ => return,
         }
+        cx.stop_propagation();
+    }
+
+    fn try_nav_key(&mut self, ctrl: bool, shift: bool, key: &str, page_step: isize) -> bool {
+        match key {
+            "left" => self.doc.move_left(shift, ctrl),
+            "right" => self.doc.move_right(shift, ctrl),
+            "up" if !ctrl => self.doc.move_vertical(-1, shift),
+            "down" if !ctrl => self.doc.move_vertical(1, shift),
+            "home" => self.doc.move_home(shift, ctrl),
+            "end" => self.doc.move_end(shift, ctrl),
+            "pageup" if !ctrl => self.doc.move_vertical(-page_step, shift),
+            "pagedown" if !ctrl => self.doc.move_vertical(page_step, shift),
+            _ => return false,
+        }
+        true
+    }
+
+    fn try_edit_key(
+        &mut self,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        key: &str,
+    ) -> Option<Vec<EditDelta>> {
+        let one = |d: EditDelta| Some(vec![d]);
+        match (ctrl, alt, shift, key) {
+            (true, false, false, "z") => Some(self.doc.undo()),
+            (true, false, false, "y") | (true, false, true, "z") => Some(self.doc.redo()),
+            (true, false, false, "/") => Some(self.doc.toggle_comment(self.language)),
+            (true, false, false, "backspace") => one(self.doc.delete_word_left()),
+            (true, false, false, "delete") => one(self.doc.delete_word_right()),
+            (true, false, true, "k") => one(self.doc.delete_lines()),
+            (true, false, true, "d") | (false, true, true, "down") => {
+                one(self.doc.duplicate_selection_or_lines())
+            }
+            (false, true, false, "up" | "down") => {
+                Some(self.doc.move_lines(key == "down").into_iter().collect())
+            }
+            (false, false, _, "enter") => one(self.doc.insert_newline_auto_indent()),
+            (false, false, _, "backspace") => one(self.doc.backspace()),
+            (false, false, _, "delete") => one(self.doc.delete_forward()),
+            _ => None,
+        }
+    }
+
+    fn on_surface_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let m = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        let ctrl_only = m.control && !m.alt && !m.platform;
-        let alt_only = m.alt && !m.control && !m.platform;
-        let no_cmd = !m.control && !m.alt && !m.platform;
-
-        if ctrl_only && !m.shift {
-            match key {
-                "a" => {
-                    self.doc.select_all();
-                    self.reset_cursor_blink(window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                "c" => {
-                    self.copy_selection(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "x" => {
-                    self.cut_selection(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "v" => {
-                    self.paste_clipboard(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "z" => {
-                    if !self.is_read_only() {
-                        let deltas = self.doc.undo();
-                        self.after_edit(&deltas, window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                "y" => {
-                    if !self.is_read_only() {
-                        let deltas = self.doc.redo();
-                        self.after_edit(&deltas, window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                "f" => {
-                    self.open_find(false, window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "h" => {
-                    self.open_find(true, window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "g" => {
-                    self.open_goto(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "l" => {
-                    self.doc.select_line();
-                    self.ensure_cursor_visible(false, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                "/" => {
-                    if !self.is_read_only() {
-                        let deltas = self.doc.toggle_comment(self.language);
-                        self.after_edit(&deltas, window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                "backspace" => {
-                    if !self.is_read_only() {
-                        let delta = self.doc.delete_word_left();
-                        self.after_edit(&[delta], window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                "delete" => {
-                    if !self.is_read_only() {
-                        let delta = self.doc.delete_word_right();
-                        self.after_edit(&[delta], window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
-            }
+        if !self.ui.composition.is_empty() || m.platform {
+            return;
         }
 
-        if ctrl_only && m.shift {
-            match key {
-                "z" => {
-                    if !self.is_read_only() {
-                        let deltas = self.doc.redo();
-                        self.after_edit(&deltas, window, cx);
+        let page_step =
+            self.geometry
+                .as_ref()
+                .map_or(20, |g| g.visible_rows_count.saturating_sub(2).max(1)) as isize;
+        match (m.control, m.alt, m.shift, key) {
+            (true, false, false, "a") => {
+                self.doc.select_all();
+                self.reset_cursor_blink(window, cx);
+                cx.notify();
+            }
+            (true, false, false, "c") => self.copy_selection(cx),
+            (true, false, false, "x") => self.cut_selection(window, cx),
+            (true, false, false, "v") => self.paste_clipboard(window, cx),
+            (true, false, false, "l") => {
+                self.doc.select_line();
+                self.ensure_cursor_visible(false);
+                cx.notify();
+            }
+            (false, true, false, "z") => self.toggle_soft_wrap(cx),
+            (false, false, _, "escape") if !self.search.open && !self.ui.goto_open => {
+                if !self.doc.selection.is_empty() {
+                    self.doc.collapse_selection();
+                    self.reset_cursor_blink(window, cx);
+                    cx.notify();
+                }
+            }
+            (ctrl, false, shift, k) if self.try_nav_key(ctrl, shift, k, page_step) => {
+                self.ensure_cursor_visible(false);
+                self.reset_cursor_blink(window, cx);
+                cx.notify();
+            }
+            (ctrl, alt, shift, k) => {
+                if self.is_read_only() {
+                    let is_edit = matches!(
+                        (ctrl, alt, shift, k),
+                        (true, false, false, "z" | "y" | "/" | "backspace" | "delete")
+                            | (true, false, true, "z" | "k" | "d")
+                            | (false, true, true, "down")
+                            | (false, true, false, "up" | "down")
+                            | (false, false, _, "enter" | "backspace" | "delete")
+                    );
+                    if !is_edit {
+                        return;
                     }
-                    cx.stop_propagation();
+                } else if let Some(deltas) = self.try_edit_key(ctrl, alt, shift, k) {
+                    self.after_edit(&deltas, window, cx);
+                } else {
                     return;
                 }
-                "k" => {
-                    if !self.is_read_only() {
-                        let delta = self.doc.delete_lines();
-                        self.after_edit(&[delta], window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                "d" => {
-                    if !self.is_read_only() {
-                        let delta = self.doc.duplicate_selection_or_lines();
-                        self.after_edit(&[delta], window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
             }
         }
+        cx.stop_propagation();
+    }
 
-        if alt_only {
-            match key {
-                "z" if !m.shift => {
-                    self.toggle_soft_wrap(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "up" if !m.shift => {
-                    if !self.is_read_only()
-                        && let Some(delta) = self.doc.move_lines(false)
-                    {
-                        self.after_edit(&[delta], window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                "down" if !m.shift => {
-                    if !self.is_read_only()
-                        && let Some(delta) = self.doc.move_lines(true)
-                    {
-                        self.after_edit(&[delta], window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                "down" if m.shift => {
-                    if !self.is_read_only() {
-                        let delta = self.doc.duplicate_selection_or_lines();
-                        self.after_edit(&[delta], window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
-            }
+    fn set_scrollbar_pos(
+        &mut self,
+        vertical: bool,
+        bar: ScrollbarMetrics,
+        pos: Point<Pixels>,
+        offset: f32,
+    ) {
+        let (p, origin, thumb, track) = if vertical {
+            (
+                pos.y,
+                bar.track.top(),
+                bar.thumb.size.height,
+                bar.track.size.height,
+            )
+        } else {
+            (
+                pos.x,
+                bar.track.left(),
+                bar.thumb.size.width,
+                bar.track.size.width,
+            )
+        };
+        let travel = (f32::from(track) - f32::from(thumb)).max(1.0);
+        let scroll =
+            ((f32::from(p - origin) - offset).clamp(0.0, travel) / travel) * bar.max_scroll;
+        if vertical {
+            self.ui.scroll_y = scroll;
+        } else {
+            self.ui.scroll_x = scroll;
         }
+    }
 
-        // Navigation keys (with optional Shift to extend and Ctrl for word/document jumps).
-        if !m.alt && !m.platform {
-            match key {
-                "left" => {
-                    self.doc.move_left(m.shift, m.control);
-                    self.ensure_cursor_visible(false, cx);
-                    self.reset_cursor_blink(window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                "right" => {
-                    self.doc.move_right(m.shift, m.control);
-                    self.ensure_cursor_visible(false, cx);
-                    self.reset_cursor_blink(window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                "up" if !m.control => {
-                    self.doc.move_vertical(-1, m.shift);
-                    self.ensure_cursor_visible(false, cx);
-                    self.reset_cursor_blink(window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                "down" if !m.control => {
-                    self.doc.move_vertical(1, m.shift);
-                    self.ensure_cursor_visible(false, cx);
-                    self.reset_cursor_blink(window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                "home" => {
-                    self.doc.move_home(m.shift, m.control);
-                    self.ensure_cursor_visible(false, cx);
-                    self.reset_cursor_blink(window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                "end" => {
-                    self.doc.move_end(m.shift, m.control);
-                    self.ensure_cursor_visible(false, cx);
-                    self.reset_cursor_blink(window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                "pageup" if !m.control => {
-                    let step = self
-                        .geometry
-                        .as_ref()
-                        .map_or(20, |g| g.visible_rows_count.saturating_sub(2).max(1))
-                        as isize;
-                    self.doc.move_vertical(-step, m.shift);
-                    self.ensure_cursor_visible(false, cx);
-                    self.reset_cursor_blink(window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                "pagedown" if !m.control => {
-                    let step = self
-                        .geometry
-                        .as_ref()
-                        .map_or(20, |g| g.visible_rows_count.saturating_sub(2).max(1))
-                        as isize;
-                    self.doc.move_vertical(step, m.shift);
-                    self.ensure_cursor_visible(false, cx);
-                    self.reset_cursor_blink(window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                "f3" if !m.control => {
-                    if self.search.open {
-                        if m.shift {
-                            self.find_prev(window, cx);
-                        } else {
-                            self.find_next(window, cx);
-                        }
-                        cx.stop_propagation();
-                    }
-                    return;
-                }
-                _ => {}
-            }
+    fn hit_scrollbar(&mut self, vertical: bool, bar: ScrollbarMetrics, pos: Point<Pixels>) -> bool {
+        if !bar.track.contains(&pos) {
+            return false;
         }
-
-        if no_cmd {
-            match key {
-                "escape" => {
-                    if self.search.open || self.goto_open {
-                        self.close_overlays(window, cx);
-                    } else if !self.doc.selection.is_empty() {
-                        self.doc.collapse_selection();
-                        self.reset_cursor_blink(window, cx);
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                }
-                "enter" => {
-                    if !self.is_read_only() {
-                        let delta = self.doc.insert_newline_auto_indent();
-                        self.after_edit(&[delta], window, cx);
-                    }
-                    cx.stop_propagation();
-                }
-                "backspace" => {
-                    if !self.is_read_only() {
-                        let delta = self.doc.backspace();
-                        self.after_edit(&[delta], window, cx);
-                    }
-                    cx.stop_propagation();
-                }
-                "delete" => {
-                    if !self.is_read_only() {
-                        let delta = self.doc.delete_forward();
-                        self.after_edit(&[delta], window, cx);
-                    }
-                    cx.stop_propagation();
-                }
-                "tab" => {
-                    if !self.is_read_only() {
-                        let deltas = if m.shift {
-                            self.doc.outdent_selection()
-                        } else {
-                            self.doc.indent_selection()
-                        };
-                        self.after_edit(&deltas, window, cx);
-                    }
-                    cx.stop_propagation();
-                }
-                _ => {}
-            }
-        }
+        let offset = if bar.thumb.contains(&pos) {
+            f32::from(if vertical {
+                pos.y - bar.thumb.top()
+            } else {
+                pos.x - bar.thumb.left()
+            })
+        } else {
+            let half = f32::from(if vertical {
+                bar.thumb.size.height
+            } else {
+                bar.thumb.size.width
+            }) * 0.5;
+            self.set_scrollbar_pos(vertical, bar, pos, half);
+            half
+        };
+        self.ui.scrollbar_drag = Some(ScrollbarDrag {
+            vertical,
+            pointer_offset: offset,
+        });
+        true
     }
 
     fn on_mouse_down(
@@ -1310,125 +1148,77 @@ impl FileEditor {
             return;
         }
         window.focus(&self.focus_handle);
-        let Some(geometry) = &self.geometry else {
+        let Some((v_bar, h_bar)) = self
+            .geometry
+            .as_ref()
+            .map(|g| (g.v_scrollbar, g.h_scrollbar))
+        else {
             return;
         };
-
-        // Check vertical scrollbar hit.
-        if let Some(vbar) = geometry.v_scrollbar
-            && vbar.track.contains(&event.position)
+        if v_bar.is_some_and(|b| self.hit_scrollbar(true, b, event.position))
+            || h_bar.is_some_and(|b| self.hit_scrollbar(false, b, event.position))
         {
-            if vbar.thumb.contains(&event.position) {
-                self.v_scrollbar_drag = Some(ScrollbarDrag {
-                    pointer_offset: f32::from(event.position.y - vbar.thumb.top()),
-                });
-            } else {
-                let thumb_h = f32::from(vbar.thumb.size.height);
-                let travel = (f32::from(vbar.track.size.height) - thumb_h).max(1.0);
-                let target_thumb_y = (f32::from(event.position.y - vbar.track.top())
-                    - thumb_h * 0.5)
-                    .clamp(0.0, travel);
-                self.scroll_y = (target_thumb_y / travel) * vbar.max_scroll;
-                self.v_scrollbar_drag = Some(ScrollbarDrag {
-                    pointer_offset: thumb_h * 0.5,
-                });
-            }
             cx.stop_propagation();
             cx.notify();
             return;
         }
-
-        // Check horizontal scrollbar hit.
-        if let Some(hbar) = geometry.h_scrollbar
-            && hbar.track.contains(&event.position)
-        {
-            if hbar.thumb.contains(&event.position) {
-                self.h_scrollbar_drag = Some(ScrollbarDrag {
-                    pointer_offset: f32::from(event.position.x - hbar.thumb.left()),
-                });
-            } else {
-                let thumb_w = f32::from(hbar.thumb.size.width);
-                let travel = (f32::from(hbar.track.size.width) - thumb_w).max(1.0);
-                let target_thumb_x = (f32::from(event.position.x - hbar.track.left())
-                    - thumb_w * 0.5)
-                    .clamp(0.0, travel);
-                self.scroll_x = (target_thumb_x / travel) * hbar.max_scroll;
-                self.h_scrollbar_drag = Some(ScrollbarDrag {
-                    pointer_offset: thumb_w * 0.5,
-                });
-            }
-            cx.stop_propagation();
-            cx.notify();
+        let Some(g) = &self.geometry else {
             return;
-        }
-
-        // Click in line-number gutter selects whole line(s).
-        if geometry.is_in_gutter(event.position) {
-            let line = geometry.line_at_y(
+        };
+        if g.is_in_gutter(event.position) {
+            let line = g.line_at_y(
                 event.position.y,
                 &self.doc.buffer,
-                self.scroll_y,
-                self.soft_wrap,
+                self.ui.scroll_y,
+                self.ui.soft_wrap,
                 &self.layout,
             );
-            let range = self.doc.buffer.line_full_range(line);
-            if event.modifiers.shift {
-                let anchor_line = self
-                    .doc
+            let anchor = if event.modifiers.shift {
+                self.doc
                     .buffer
                     .byte_to_line_col(self.doc.selection.anchor)
-                    .0;
-                self.select_line_span(anchor_line, line);
-                self.selecting = Some(DragMode::Line { anchor_line });
+                    .0
             } else {
-                self.doc.selection = Selection {
-                    anchor: range.start,
-                    head: range.end,
-                };
-                self.doc.goal_column = None;
-                self.selecting = Some(DragMode::Line { anchor_line: line });
-            }
-            self.reset_cursor_blink(window, cx);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-
-        let byte = geometry.byte_at_point(
-            event.position,
-            &self.doc.buffer,
-            self.scroll_x,
-            self.scroll_y,
-            self.soft_wrap,
-            &self.layout,
-        );
-        match event.click_count {
-            2 => {
-                let range = self.doc.buffer.word_range_at(byte);
-                self.doc.selection = Selection {
-                    anchor: range.start,
-                    head: range.end,
-                };
-                self.doc.goal_column = None;
-                self.selecting = Some(DragMode::Word {
-                    anchor_start: range.start,
-                    anchor_end: range.end,
-                });
-            }
-            3.. => {
-                let line = self.doc.buffer.byte_to_line_col(byte).0;
-                let range = self.doc.buffer.line_full_range(line);
-                self.doc.selection = Selection {
-                    anchor: range.start,
-                    head: range.end,
-                };
-                self.doc.goal_column = None;
-                self.selecting = Some(DragMode::Line { anchor_line: line });
-            }
-            _ => {
-                self.doc.move_head_to(byte, event.modifiers.shift);
-                self.doc.goal_column = None;
-                self.selecting = Some(DragMode::Char);
+                line
+            };
+            self.select_line_span(anchor, line);
+            self.ui.selecting = Some(DragMode::Line {
+                anchor_line: anchor,
+            });
+        } else {
+            let byte = g.byte_at_point(
+                event.position,
+                &self.doc.buffer,
+                self.ui.scroll_x,
+                self.ui.scroll_y,
+                self.ui.soft_wrap,
+                &self.layout,
+            );
+            match event.click_count {
+                2 => {
+                    let r = self.doc.buffer.word_range_at(byte);
+                    (self.doc.selection, self.doc.goal_column) = (
+                        Selection {
+                            anchor: r.start,
+                            head: r.end,
+                        },
+                        None,
+                    );
+                    self.ui.selecting = Some(DragMode::Word {
+                        anchor_start: r.start,
+                        anchor_end: r.end,
+                    });
+                }
+                3.. => {
+                    let line = self.doc.buffer.byte_to_line_col(byte).0;
+                    self.select_line_span(line, line);
+                    self.ui.selecting = Some(DragMode::Line { anchor_line: line });
+                }
+                _ => {
+                    self.doc.move_head_to(byte, event.modifiers.shift);
+                    self.doc.goal_column = None;
+                    self.ui.selecting = Some(DragMode::Char);
+                }
             }
         }
         self.reset_cursor_blink(window, cx);
@@ -1437,136 +1227,121 @@ impl FileEditor {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(geometry) = &self.geometry else {
+        if let Some(drag) = self.ui.scrollbar_drag {
+            if let Some(bar) = self.geometry.as_ref().and_then(|g| {
+                if drag.vertical {
+                    g.v_scrollbar
+                } else {
+                    g.h_scrollbar
+                }
+            }) {
+                self.set_scrollbar_pos(drag.vertical, bar, event.position, drag.pointer_offset);
+                cx.notify();
+            }
+            return;
+        }
+        let Some(g) = &self.geometry else {
             return;
         };
-
-        if let Some(drag) = self.v_scrollbar_drag {
-            if let Some(vbar) = geometry.v_scrollbar {
-                let thumb_h = f32::from(vbar.thumb.size.height);
-                let travel = (f32::from(vbar.track.size.height) - thumb_h).max(1.0);
-                let thumb_y = (f32::from(event.position.y - vbar.track.top())
-                    - drag.pointer_offset)
-                    .clamp(0.0, travel);
-                self.scroll_y = (thumb_y / travel) * vbar.max_scroll;
-                cx.notify();
+        if let Some(mode) = self.ui.selecting {
+            if event.position.y < g.bounds.top() {
+                self.ui.scroll_y = (self.ui.scroll_y
+                    - f32::from(g.bounds.top() - event.position.y).min(g.line_height * 2.0))
+                .max(0.0);
+            } else if event.position.y > g.bounds.bottom() {
+                self.ui.scroll_y = (self.ui.scroll_y
+                    + f32::from(event.position.y - g.bounds.bottom()).min(g.line_height * 2.0))
+                .min(g.max_scroll_y);
             }
-            return;
-        }
-
-        if let Some(drag) = self.h_scrollbar_drag {
-            if let Some(hbar) = geometry.h_scrollbar {
-                let thumb_w = f32::from(hbar.thumb.size.width);
-                let travel = (f32::from(hbar.track.size.width) - thumb_w).max(1.0);
-                let thumb_x = (f32::from(event.position.x - hbar.track.left())
-                    - drag.pointer_offset)
-                    .clamp(0.0, travel);
-                self.scroll_x = (thumb_x / travel) * hbar.max_scroll;
-                cx.notify();
-            }
-            return;
-        }
-
-        if let Some(mode) = self.selecting {
-            // Auto-scroll when dragging past top/bottom edges.
-            if event.position.y < geometry.bounds.top() {
-                let overflow = f32::from(geometry.bounds.top() - event.position.y);
-                self.scroll_y = (self.scroll_y - overflow.min(geometry.line_height * 2.0)).max(0.0);
-            } else if event.position.y > geometry.bounds.bottom() {
-                let overflow = f32::from(event.position.y - geometry.bounds.bottom());
-                self.scroll_y = (self.scroll_y + overflow.min(geometry.line_height * 2.0))
-                    .min(geometry.max_scroll_y);
-            }
-
-            let byte = geometry.byte_at_point(
+            let byte = g.byte_at_point(
                 event.position,
                 &self.doc.buffer,
-                self.scroll_x,
-                self.scroll_y,
-                self.soft_wrap,
+                self.ui.scroll_x,
+                self.ui.scroll_y,
+                self.ui.soft_wrap,
                 &self.layout,
             );
             match mode {
-                DragMode::Char => {
-                    self.doc.selection.head = byte;
-                }
+                DragMode::Char => self.doc.selection.head = byte,
                 DragMode::Word {
                     anchor_start,
                     anchor_end,
                 } => {
-                    let range = self.doc.buffer.word_range_at(byte);
-                    if byte < anchor_start {
-                        self.doc.selection = Selection {
+                    let r = self.doc.buffer.word_range_at(byte);
+                    self.doc.selection = if byte < anchor_start {
+                        Selection {
                             anchor: anchor_end,
-                            head: range.start,
-                        };
+                            head: r.start,
+                        }
                     } else {
-                        self.doc.selection = Selection {
+                        Selection {
                             anchor: anchor_start,
-                            head: range.end.max(anchor_end),
-                        };
-                    }
+                            head: r.end.max(anchor_end),
+                        }
+                    };
                 }
                 DragMode::Line { anchor_line } => {
-                    let current_line = geometry.line_at_y(
+                    let line = g.line_at_y(
                         event.position.y,
                         &self.doc.buffer,
-                        self.scroll_y,
-                        self.soft_wrap,
+                        self.ui.scroll_y,
+                        self.ui.soft_wrap,
                         &self.layout,
                     );
-                    self.select_line_span(anchor_line, current_line);
+                    self.select_line_span(anchor_line, line);
                 }
             }
             cx.notify();
             return;
         }
-
-        let hover_v = geometry
-            .v_scrollbar
-            .is_some_and(|bar| bar.track.contains(&event.position));
-        let hover_h = geometry
-            .h_scrollbar
-            .is_some_and(|bar| bar.track.contains(&event.position));
-        let hover_g = geometry.is_in_gutter(event.position);
-        if hover_v != self.hover_v_scrollbar
-            || hover_h != self.hover_h_scrollbar
-            || hover_g != self.hover_gutter
+        let (hv, hh, hg) = (
+            g.v_scrollbar
+                .is_some_and(|b| b.track.contains(&event.position)),
+            g.h_scrollbar
+                .is_some_and(|b| b.track.contains(&event.position)),
+            g.is_in_gutter(event.position),
+        );
+        if (hv, hh, hg)
+            != (
+                self.ui.hover_v_scrollbar,
+                self.ui.hover_h_scrollbar,
+                self.ui.hover_gutter,
+            )
         {
-            self.hover_v_scrollbar = hover_v;
-            self.hover_h_scrollbar = hover_h;
-            self.hover_gutter = hover_g;
+            (
+                self.ui.hover_v_scrollbar,
+                self.ui.hover_h_scrollbar,
+                self.ui.hover_gutter,
+            ) = (hv, hh, hg);
             cx.notify();
         }
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selecting.take().is_some()
-            || self.v_scrollbar_drag.take().is_some()
-            || self.h_scrollbar_drag.take().is_some()
-        {
+        if self.ui.selecting.take().is_some() || self.ui.scrollbar_drag.take().is_some() {
             cx.notify();
         }
     }
 
     fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let line_height = self
+        let lh = self
             .geometry
             .as_ref()
             .map_or(TerminalFont::global(cx).line_height_px(), |g| g.line_height);
-        let delta = event.delta.pixel_delta(px(line_height * 3.0));
-        let max_y = self.geometry.as_ref().map_or(0.0, |g| g.max_scroll_y);
-        let max_x = self.geometry.as_ref().map_or(0.0, |g| g.max_scroll_x);
-
-        if event.modifiers.shift && !self.soft_wrap {
+        let delta = event.delta.pixel_delta(px(lh * 3.0));
+        let (max_y, max_x) = self
+            .geometry
+            .as_ref()
+            .map_or((0.0, 0.0), |g| (g.max_scroll_y, g.max_scroll_x));
+        if event.modifiers.shift && !self.ui.soft_wrap {
             let dx = if delta.y != px(0.0) { delta.y } else { delta.x };
-            self.scroll_x = (self.scroll_x - f32::from(dx)).clamp(0.0, max_x);
+            self.ui.scroll_x = (self.ui.scroll_x - f32::from(dx)).clamp(0.0, max_x);
         } else {
             if delta.y != px(0.0) {
-                self.scroll_y = (self.scroll_y - f32::from(delta.y)).clamp(0.0, max_y);
+                self.ui.scroll_y = (self.ui.scroll_y - f32::from(delta.y)).clamp(0.0, max_y);
             }
-            if delta.x != px(0.0) && !self.soft_wrap {
-                self.scroll_x = (self.scroll_x - f32::from(delta.x)).clamp(0.0, max_x);
+            if delta.x != px(0.0) && !self.ui.soft_wrap {
+                self.ui.scroll_x = (self.ui.scroll_x - f32::from(delta.x)).clamp(0.0, max_x);
             }
         }
         cx.stop_propagation();
@@ -1574,42 +1349,65 @@ impl FileEditor {
     }
 
     fn select_line_span(&mut self, anchor_line: usize, current_line: usize) {
-        if current_line >= anchor_line {
-            let start = self.doc.buffer.line_full_range(anchor_line).start;
-            let end = self.doc.buffer.line_full_range(current_line).end;
-            self.doc.selection = Selection {
-                anchor: start,
-                head: end,
-            };
+        let (lo, hi) = (anchor_line.min(current_line), anchor_line.max(current_line));
+        let (s, e) = (
+            self.doc.buffer.line_full_range(lo).start,
+            self.doc.buffer.line_full_range(hi).end,
+        );
+        self.doc.selection = if current_line >= anchor_line {
+            Selection { anchor: s, head: e }
         } else {
-            let start = self.doc.buffer.line_full_range(current_line).start;
-            let end = self.doc.buffer.line_full_range(anchor_line).end;
-            self.doc.selection = Selection {
-                anchor: end,
-                head: start,
-            };
-        }
+            Selection { anchor: e, head: s }
+        };
         self.doc.goal_column = None;
+    }
+
+    fn cached_selected_char_count(&mut self) -> usize {
+        let key = (
+            self.doc.buffer.version(),
+            self.doc.selection.start(),
+            self.doc.selection.end(),
+        );
+        if (
+            self.ui.selected_chars_cache.0,
+            self.ui.selected_chars_cache.1,
+            self.ui.selected_chars_cache.2,
+        ) != key
+        {
+            self.ui.selected_chars_cache = (key.0, key.1, key.2, self.doc.selected_char_count());
+        }
+        self.ui.selected_chars_cache.3
     }
 
     // --- Chrome rendering helpers ---
 
+    fn bar_shell(&self, id: &'static str, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .flex_shrink_0()
+            .px(px(12.0))
+            .py(px(6.0))
+            .border_b_1()
+            .border_color(theme::edge())
+            .bg(theme::floor())
+            .font_family(chrome::CHROME_FONT)
+            .on_action(
+                cx.listener(|e, _: &gpui_component::input::Escape, w, cx| e.close_overlays(w, cx)),
+            )
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let relative = self
-            .source
             .path
-            .strip_prefix(&self.source.project)
-            .unwrap_or(&self.source.path);
+            .strip_prefix(&self.project)
+            .unwrap_or(&self.path)
+            .to_path_buf();
         let parent = relative
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| format!("{}/", p.to_string_lossy().replace('\\', "/")));
-        let filename = self.title();
-        let dirty = self.is_dirty();
-        let saving = self.saving;
-        let can_save = dirty && !saving && !self.loading && !self.saves_locked;
-        let soft_wrap = self.soft_wrap;
-        let find_open = self.search.open;
+        let (dirty, saving) = (self.is_dirty(), self.ui.saving);
+        let can_save = dirty && !saving && !self.ui.loading && !self.ui.saves_locked;
 
         div()
             .id("file-editor-header")
@@ -1626,7 +1424,7 @@ impl FileEditor {
             .font_family(chrome::CHROME_FONT)
             .text_color(theme::bone())
             .child(
-                img(crate::assets::project_icon(&self.source.path, false, false))
+                img(crate::assets::project_icon(&self.path, false, false))
                     .size(px(16.0))
                     .flex_shrink_0(),
             )
@@ -1639,15 +1437,17 @@ impl FileEditor {
                     .items_center()
                     .gap(px(6.0))
                     .overflow_hidden()
-                    .tooltip(text_tooltip(relative.display().to_string()))
+                    .tooltip(lazy_tooltip(move || {
+                        SharedString::from(relative.display().to_string())
+                    }))
                     .child(
                         div()
                             .min_w_0()
                             .flex()
                             .items_baseline()
                             .overflow_hidden()
-                            .when_some(parent, |row, dir| {
-                                row.child(
+                            .when_some(parent, |r, dir| {
+                                r.child(
                                     div()
                                         .text_size(px(chrome::TITLEBAR_TEXT_SIZE))
                                         .text_color(theme::ash())
@@ -1661,20 +1461,18 @@ impl FileEditor {
                                     .text_size(px(chrome::CHROME_TEXT_SIZE))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::bone())
-                                    .child(filename),
+                                    .child(self.title()),
                             ),
                     )
-                    .when(dirty || saving, |row| {
-                        row.child(
-                            div()
+                    .when(dirty || saving, |r| {
+                        r.child(
+                            detail_text(if saving { "Saving…" } else { "Modified" })
                                 .flex_shrink_0()
-                                .text_size(px(chrome::DETAIL_TEXT_SIZE))
                                 .text_color(if saving {
                                     theme::ash()
                                 } else {
                                     theme::modified()
-                                })
-                                .child(if saving { "Saving…" } else { "Modified" }),
+                                }),
                         )
                     }),
             )
@@ -1684,42 +1482,50 @@ impl FileEditor {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .child(header_icon_button(
-                        "editor-find-btn",
-                        "icons/search.svg",
-                        "Find (Ctrl+F)",
-                        find_open,
-                        cx.listener(|editor, _, window, cx| {
-                            if editor.search.open {
-                                editor.close_overlays(window, cx);
+                    .child(
+                        tool_icon(
+                            "editor-find-btn",
+                            "icons/search.svg",
+                            "Find (Ctrl+F)",
+                            self.search.open,
+                        )
+                        .on_click(cx.listener(|e, _, w, cx| {
+                            if e.search.open {
+                                e.close_overlays(w, cx);
                             } else {
-                                editor.open_find(false, window, cx);
+                                e.open_find(false, w, cx);
                             }
-                        }),
-                    ))
-                    .child(header_text_button(
-                        "editor-wrap-btn",
-                        "Wrap",
-                        "Toggle word wrap (Alt+Z)",
-                        soft_wrap,
-                        true,
-                        cx.listener(|editor, _, _, cx| editor.toggle_soft_wrap(cx)),
-                    ))
-                    .child(header_icon_button(
-                        "editor-reload-btn",
-                        "icons/refresh.svg",
-                        "Reload from disk",
-                        false,
-                        cx.listener(|editor, _, window, cx| editor.request_reload(window, cx)),
-                    ))
-                    .child(header_text_button(
-                        "editor-save-btn",
-                        if saving { "Saving…" } else { "Save" },
-                        "Save file (Ctrl+S)",
-                        can_save,
-                        can_save,
-                        cx.listener(|editor, _, window, cx| editor.save(window, cx)),
-                    )),
+                        })),
+                    )
+                    .child(
+                        tool_button(
+                            "editor-wrap-btn",
+                            "Wrap",
+                            "Toggle word wrap (Alt+Z)",
+                            self.ui.soft_wrap,
+                            true,
+                        )
+                        .on_click(cx.listener(|e, _, _, cx| e.toggle_soft_wrap(cx))),
+                    )
+                    .child(
+                        tool_icon(
+                            "editor-reload-btn",
+                            "icons/refresh.svg",
+                            "Reload from disk",
+                            false,
+                        )
+                        .on_click(cx.listener(|e, _, w, cx| e.request_reload(w, cx))),
+                    )
+                    .child(
+                        tool_button(
+                            "editor-save-btn",
+                            if saving { "Saving…" } else { "Save" },
+                            "Save file (Ctrl+S)",
+                            can_save,
+                            can_save,
+                        )
+                        .on_click_if(can_save, cx.listener(|e, _, w, cx| e.save(w, cx))),
+                    ),
             )
     }
 
@@ -1727,283 +1533,215 @@ impl FileEditor {
         if !self.search.open {
             return None;
         }
-        let find_input = self.find_input.as_ref()?;
-        let replace_input = self.replace_input.as_ref()?;
-        let replace_open = self.search.replace_open;
-        let case_sensitive = self.search.case_sensitive;
-        let whole_word = self.search.whole_word;
-        let match_count = self.search.matches.len();
-        let active_match = self.search.active_match;
+        let (find_input, replace_input) = (self.find_input.as_ref()?, self.replace_input.as_ref()?);
+        let count = self.search.matches.len();
         let status = if self.search.query.is_empty() {
             String::new()
-        } else if match_count == 0 {
-            "No results".to_owned()
+        } else if count == 0 {
+            "No results".into()
         } else {
-            format!("{} of {}", active_match.unwrap_or(0) + 1, match_count)
+            format!("{} of {}", self.search.active_match.unwrap_or(0) + 1, count)
         };
-        let has_matches = match_count > 0;
-        let can_replace = has_matches && !self.is_read_only();
+        let can_replace = count > 0 && !self.is_read_only();
 
         Some(
-            div()
-                .id("editor-find-bar")
-                .flex_shrink_0()
-                .px(px(12.0))
-                .py(px(6.0))
+            self.bar_shell("editor-find-bar", cx)
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .border_b_1()
-                .border_color(theme::edge())
-                .bg(theme::floor())
-                .font_family(chrome::CHROME_FONT)
-                .on_action(
-                    cx.listener(|editor, _: &gpui_component::input::Escape, window, cx| {
-                        editor.close_overlays(window, cx);
-                    }),
-                )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(header_icon_button(
-                            "find-toggle-replace",
-                            if replace_open {
-                                "icons/chevron-down.svg"
-                            } else {
-                                "icons/chevron-right.svg"
-                            },
-                            "Toggle replace (Ctrl+H)",
-                            replace_open,
-                            cx.listener(|editor, _, window, cx| {
-                                editor.search.replace_open = !editor.search.replace_open;
-                                if editor.search.replace_open
-                                    && let Some(replace) = &editor.replace_input
-                                {
-                                    replace.update(cx, |input, cx| input.focus(window, cx));
-                                }
-                                cx.notify();
-                            }),
-                        ))
                         .child(
-                            div().w(px(260.0)).min_w(px(140.0)).flex_shrink().child(
-                                Input::new(find_input)
-                                    .h(px(26.0))
-                                    .font_family(chrome::CHROME_FONT)
-                                    .text_size(px(12.0)),
-                            ),
-                        )
-                        .child(header_icon_button(
-                            "find-case-toggle",
-                            "icons/case-sensitive.svg",
-                            "Match case",
-                            case_sensitive,
-                            cx.listener(|editor, _, window, cx| {
-                                editor.search.case_sensitive = !editor.search.case_sensitive;
-                                editor.recompute_search_matches();
-                                if let Some(idx) = editor.search.active_match
-                                    && let Some(range) = editor.search.matches.get(idx).cloned()
-                                {
-                                    editor.jump_to_match(range, window, cx);
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                        .child(header_text_button(
-                            "find-word-toggle",
-                            "ab",
-                            "Match whole word",
-                            whole_word,
-                            true,
-                            cx.listener(|editor, _, window, cx| {
-                                editor.search.whole_word = !editor.search.whole_word;
-                                editor.recompute_search_matches();
-                                if let Some(idx) = editor.search.active_match
-                                    && let Some(range) = editor.search.matches.get(idx).cloned()
-                                {
-                                    editor.jump_to_match(range, window, cx);
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .min_w(px(64.0))
-                                .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                                .text_color(if match_count == 0 && !self.search.query.is_empty() {
-                                    theme::error()
+                            tool_icon(
+                                "find-toggle-replace",
+                                if self.search.replace_open {
+                                    "icons/chevron-down.svg"
                                 } else {
-                                    theme::ash()
-                                })
-                                .child(status),
+                                    "icons/chevron-right.svg"
+                                },
+                                "Toggle replace (Ctrl+H)",
+                                self.search.replace_open,
+                            )
+                            .on_click(cx.listener(|e, _, w, cx| {
+                                e.search.replace_open = !e.search.replace_open;
+                                if e.search.replace_open
+                                    && let Some(r) = &e.replace_input
+                                {
+                                    r.update(cx, |i, cx| i.focus(w, cx));
+                                }
+                                cx.notify();
+                            })),
                         )
-                        .child(header_icon_button(
-                            "find-prev-btn",
-                            "icons/chevron-up.svg",
-                            "Previous match (Shift+Enter)",
-                            false,
-                            cx.listener(|editor, _, window, cx| editor.find_prev(window, cx)),
-                        ))
-                        .child(header_icon_button(
-                            "find-next-btn",
-                            "icons/chevron-down.svg",
-                            "Next match (Enter)",
-                            false,
-                            cx.listener(|editor, _, window, cx| editor.find_next(window, cx)),
-                        ))
+                        .child(bar_input(find_input, 260.0))
+                        .child(
+                            tool_icon(
+                                "find-case-toggle",
+                                "icons/case-sensitive.svg",
+                                "Match case",
+                                self.search.case_sensitive,
+                            )
+                            .on_click(cx.listener(|e, _, w, cx| {
+                                e.search.case_sensitive = !e.search.case_sensitive;
+                                e.refresh_search(true, w, cx);
+                            })),
+                        )
+                        .child(
+                            tool_button(
+                                "find-word-toggle",
+                                "ab",
+                                "Match whole word",
+                                self.search.whole_word,
+                                true,
+                            )
+                            .on_click(cx.listener(|e, _, w, cx| {
+                                e.search.whole_word = !e.search.whole_word;
+                                e.refresh_search(true, w, cx);
+                            })),
+                        )
+                        .child(
+                            detail_text(status)
+                                .min_w(px(64.0))
+                                .when(count == 0 && !self.search.query.is_empty(), |el| {
+                                    el.text_color(theme::error())
+                                }),
+                        )
+                        .child(
+                            tool_icon(
+                                "find-prev-btn",
+                                "icons/chevron-up.svg",
+                                "Previous match (Shift+Enter)",
+                                false,
+                            )
+                            .on_click(cx.listener(|e, _, w, cx| e.step_match(-1, w, cx))),
+                        )
+                        .child(
+                            tool_icon(
+                                "find-next-btn",
+                                "icons/chevron-down.svg",
+                                "Next match (Enter)",
+                                false,
+                            )
+                            .on_click(cx.listener(|e, _, w, cx| e.step_match(1, w, cx))),
+                        )
                         .child(div().flex_1())
-                        .child(header_icon_button(
-                            "find-close-btn",
-                            "icons/close.svg",
-                            "Close (Escape)",
-                            false,
-                            cx.listener(|editor, _, window, cx| editor.close_overlays(window, cx)),
-                        )),
+                        .child(
+                            tool_icon("find-close-btn", "icons/close.svg", "Close (Escape)", false)
+                                .on_click(cx.listener(|e, _, w, cx| e.close_overlays(w, cx))),
+                        ),
                 )
-                .when(replace_open, |bar| {
+                .when(self.search.replace_open, |bar| {
                     bar.child(
                         div()
                             .pl(px(30.0))
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .child(bar_input(replace_input, 260.0))
                             .child(
-                                div().w(px(260.0)).min_w(px(140.0)).flex_shrink().child(
-                                    Input::new(replace_input)
-                                        .h(px(26.0))
-                                        .font_family(chrome::CHROME_FONT)
-                                        .text_size(px(12.0)),
+                                tool_button(
+                                    "replace-one-btn",
+                                    "Replace",
+                                    "Replace current match (Enter)",
+                                    false,
+                                    can_replace,
+                                )
+                                .on_click_if(
+                                    can_replace,
+                                    cx.listener(|e, _, w, cx| e.replace_current(w, cx)),
                                 ),
                             )
-                            .child(header_text_button(
-                                "replace-one-btn",
-                                "Replace",
-                                "Replace current match (Enter)",
-                                false,
-                                can_replace,
-                                cx.listener(|editor, _, window, cx| {
-                                    editor.replace_current(window, cx)
-                                }),
-                            ))
-                            .child(header_text_button(
-                                "replace-all-btn",
-                                "Replace all",
-                                "Replace all matches",
-                                false,
-                                can_replace,
-                                cx.listener(|editor, _, window, cx| editor.replace_all(window, cx)),
-                            )),
+                            .child(
+                                tool_button(
+                                    "replace-all-btn",
+                                    "Replace all",
+                                    "Replace all matches",
+                                    false,
+                                    can_replace,
+                                )
+                                .on_click_if(
+                                    can_replace,
+                                    cx.listener(|e, _, w, cx| e.replace_all(w, cx)),
+                                ),
+                            ),
                     )
                 }),
         )
     }
 
     fn render_goto_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        if !self.goto_open {
+        if !self.ui.goto_open {
             return None;
         }
         let goto_input = self.goto_input.as_ref()?;
-        let total = self.doc.buffer.line_count();
         Some(
-            div()
-                .id("editor-goto-bar")
-                .flex_shrink_0()
-                .px(px(12.0))
-                .py(px(6.0))
+            self.bar_shell("editor-goto-bar", cx)
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .border_b_1()
-                .border_color(theme::edge())
-                .bg(theme::floor())
-                .font_family(chrome::CHROME_FONT)
-                .on_action(
-                    cx.listener(|editor, _: &gpui_component::input::Escape, window, cx| {
-                        editor.close_overlays(window, cx);
-                    }),
-                )
                 .child(
                     div()
                         .text_size(px(chrome::TITLEBAR_TEXT_SIZE))
                         .text_color(theme::ash())
                         .child("Go to line:"),
                 )
+                .child(bar_input(goto_input, 160.0))
+                .child(detail_text(format!(
+                    "1–{} (or line:col)",
+                    self.doc.buffer.line_count()
+                )))
                 .child(
-                    div().w(px(160.0)).child(
-                        Input::new(goto_input)
-                            .h(px(26.0))
-                            .font_family(chrome::CHROME_FONT)
-                            .text_size(px(12.0)),
-                    ),
+                    tool_button("goto-submit-btn", "Jump", "Go to line (Enter)", false, true)
+                        .on_click(cx.listener(|e, _, w, cx| e.submit_goto(w, cx))),
                 )
-                .child(
-                    div()
-                        .text_size(px(chrome::DETAIL_TEXT_SIZE))
-                        .text_color(theme::ash())
-                        .child(format!("1–{total} (or line:col)")),
-                )
-                .child(header_text_button(
-                    "goto-submit-btn",
-                    "Jump",
-                    "Go to line (Enter)",
-                    false,
-                    true,
-                    cx.listener(|editor, _, window, cx| editor.submit_goto(window, cx)),
-                ))
                 .child(div().flex_1())
-                .child(header_icon_button(
-                    "goto-close-btn",
-                    "icons/close.svg",
-                    "Close (Escape)",
-                    false,
-                    cx.listener(|editor, _, window, cx| editor.close_overlays(window, cx)),
-                )),
+                .child(
+                    tool_icon("goto-close-btn", "icons/close.svg", "Close (Escape)", false)
+                        .on_click(cx.listener(|e, _, w, cx| e.close_overlays(w, cx))),
+                ),
         )
     }
 
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let pos = self.doc.cursor_position();
-        let line_count = self.doc.buffer.line_count();
+    fn render_status_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (pos, line_count) = (self.doc.cursor_position(), self.doc.buffer.line_count());
         let cursor_label = if self.doc.selection.is_empty() {
             format!("Ln {}, Col {}", pos.line + 1, pos.character + 1)
         } else {
-            let selected_chars = self.doc.selected_char_count();
-            let (first_line, last_line) = self.doc.selected_line_bounds();
-            let selected_lines = last_line - first_line + 1;
-            if selected_lines > 1 {
+            let chars = self.cached_selected_char_count();
+            let (f, l) = self.doc.selected_line_bounds();
+            if l > f {
                 format!(
-                    "Ln {}, Col {} ({selected_lines} lines, {selected_chars} selected)",
+                    "Ln {}, Col {} ({} lines, {chars} selected)",
                     pos.line + 1,
-                    pos.character + 1
+                    pos.character + 1,
+                    l - f + 1
                 )
             } else {
                 format!(
-                    "Ln {}, Col {} ({selected_chars} selected)",
+                    "Ln {}, Col {} ({chars} selected)",
                     pos.line + 1,
                     pos.character + 1
                 )
             }
         };
-        let indent_label = self.doc.indent.label();
-        let line_ending = self
+        let indent_label = match self.doc.indent.label() {
+            std::borrow::Cow::Borrowed(s) => SharedString::new_static(s),
+            std::borrow::Cow::Owned(s) => SharedString::from(s),
+        };
+        let eol = self
             .snapshot
             .as_ref()
             .map_or("LF", |s| match s.line_ending {
                 LineEnding::Lf => "LF",
                 LineEnding::CrLf => "CRLF",
             });
-        let encoding = if self.snapshot.as_ref().is_some_and(|s| s.bom) {
+        let enc = if self.snapshot.as_ref().is_some_and(|s| s.bom) {
             "UTF-8 BOM"
         } else {
             "UTF-8"
         };
-        let wrap_label = if self.soft_wrap {
-            "Wrap: On"
-        } else {
-            "Wrap: Off"
-        };
-        let language_label = syntax::language_display_name(self.language);
 
         div()
             .id("file-editor-status")
@@ -2019,56 +1757,103 @@ impl FileEditor {
             .font_family(chrome::CHROME_FONT)
             .text_size(px(chrome::DETAIL_TEXT_SIZE))
             .text_color(theme::ash())
-            .child(
-                div()
-                    .id("status-cursor-pos")
-                    .group("status-cursor-pos")
-                    .cursor_pointer()
-                    .px(px(4.0))
-                    .py(px(1.0))
-                    .rounded(px(3.0))
-                    .hover(|el| el.bg(theme::panel_hover()))
-                    .tooltip(text_tooltip("Go to line (Ctrl+G)"))
-                    .on_click(cx.listener(|editor, _, window, cx| editor.open_goto(window, cx)))
-                    .child(hover_label("status-cursor-pos", cursor_label)),
-            )
+            .child(status_pill(
+                "status-cursor-pos",
+                cursor_label,
+                "Go to line (Ctrl+G)",
+                cx.listener(|e, _, w, cx| e.open_goto(w, cx)),
+            ))
             .child(div().child(format!(
                 "{line_count} {}",
                 if line_count == 1 { "line" } else { "lines" }
             )))
             .child(div().flex_1())
+            .child(status_pill(
+                "status-indent",
+                indent_label,
+                "Cycle indentation (Spaces: 2 / Spaces: 4 / Tabs: 4)",
+                cx.listener(|e, _, _, cx| {
+                    e.doc.indent = e.doc.indent.cycle();
+                    cx.notify();
+                }),
+            ))
+            .child(div().child(eol))
+            .child(div().child(enc))
+            .child(status_pill(
+                "status-wrap",
+                if self.ui.soft_wrap {
+                    "Wrap: On"
+                } else {
+                    "Wrap: Off"
+                },
+                "Toggle word wrap (Alt+Z)",
+                cx.listener(|e, _, _, cx| e.toggle_soft_wrap(cx)),
+            ))
             .child(
                 div()
-                    .id("status-indent")
-                    .group("status-indent")
-                    .cursor_pointer()
-                    .px(px(4.0))
-                    .py(px(1.0))
-                    .rounded(px(3.0))
-                    .hover(|el| el.bg(theme::panel_hover()))
-                    .tooltip(text_tooltip(
-                        "Cycle indentation (Spaces: 2 / Spaces: 4 / Tabs: 4)",
-                    ))
-                    .on_click(cx.listener(|editor, _, _, cx| editor.cycle_indent(cx)))
-                    .child(hover_label("status-indent", indent_label)),
+                    .text_color(theme::bone())
+                    .child(syntax::language_display_name(self.language)),
             )
-            .child(div().child(line_ending))
-            .child(div().child(encoding))
-            .child(
-                div()
-                    .id("status-wrap")
-                    .group("status-wrap")
-                    .cursor_pointer()
-                    .px(px(4.0))
-                    .py(px(1.0))
-                    .rounded(px(3.0))
-                    .hover(|el| el.bg(theme::panel_hover()))
-                    .tooltip(text_tooltip("Toggle word wrap (Alt+Z)"))
-                    .on_click(cx.listener(|editor, _, _, cx| editor.toggle_soft_wrap(cx)))
-                    .child(hover_label("status-wrap", wrap_label)),
-            )
-            .child(div().text_color(theme::bone()).child(language_label))
     }
+}
+
+fn bar_input(input: &Entity<InputState>, width: f32) -> gpui::Div {
+    div().w(px(width)).min_w(px(140.0)).flex_shrink().child(
+        Input::new(input)
+            .h(px(26.0))
+            .font_family(chrome::CHROME_FONT)
+            .text_size(px(12.0)),
+    )
+}
+
+fn tool_icon(
+    id: &'static str,
+    icon: &'static str,
+    tip: &'static str,
+    active: bool,
+) -> gpui::Stateful<gpui::Div> {
+    icon_button(id, icon, 14.0, 24.0, true)
+        .when(active, |el| {
+            el.bg(theme::selection()).border_color(theme::edge())
+        })
+        .tooltip(text_tooltip(tip))
+}
+
+fn tool_button(
+    id: &'static str,
+    label: &'static str,
+    tip: &'static str,
+    active: bool,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    button(id, label, ButtonVariant::Secondary, 24.0, 8.0, enabled)
+        .text_size(px(chrome::DETAIL_TEXT_SIZE))
+        .when(active, |el| {
+            el.bg(theme::selection()).border_color(theme::edge_hard())
+        })
+        .when(!active, |el| {
+            el.border_color(theme::edge_soft()).text_color(theme::ash())
+        })
+        .tooltip(text_tooltip(tip))
+}
+
+fn status_pill(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    tip: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .group(id)
+        .cursor_pointer()
+        .px(px(4.0))
+        .py(px(1.0))
+        .rounded(px(3.0))
+        .hover(|el| el.bg(theme::panel_hover()))
+        .tooltip(text_tooltip(tip))
+        .on_click(on_click)
+        .child(hover_label(id, label.into()))
 }
 
 fn parse_goto_target(raw: &str) -> Option<(u32, Option<u32>)> {
@@ -2076,109 +1861,35 @@ fn parse_goto_target(raw: &str) -> Option<(u32, Option<u32>)> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some((line_part, col_part)) = trimmed.split_once(':') {
-        let line: u32 = line_part.trim().parse().ok()?;
-        let col: u32 = col_part.trim().parse().ok()?;
-        Some((line.max(1), Some(col.max(1))))
+    if let Some((l, c)) = trimmed.split_once(':') {
+        Some((
+            l.trim().parse::<u32>().ok()?.max(1),
+            Some(c.trim().parse::<u32>().ok()?.max(1)),
+        ))
     } else {
-        let line: u32 = trimmed.parse().ok()?;
-        Some((line.max(1), None))
+        Some((trimmed.parse::<u32>().ok()?.max(1), None))
     }
-}
-
-fn header_icon_button(
-    id: &'static str,
-    icon_path: &'static str,
-    tip: &'static str,
-    active: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .tab_index(0)
-        .cursor_pointer()
-        .size(px(24.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(chrome::CONTROL_RADIUS))
-        .when(active, |el| el.bg(theme::panel_hover()))
-        .hover(|el| el.bg(theme::panel_hover()))
-        .focus_visible(|el| el.bg(theme::panel_hover()))
-        .tooltip(text_tooltip(tip))
-        .on_click(on_click)
-        .child(svg().path(icon_path).size(px(14.0)).text_color(if active {
-            theme::bone()
-        } else {
-            theme::ash()
-        }))
-}
-
-fn header_text_button(
-    id: &'static str,
-    label: &'static str,
-    tip: &'static str,
-    active: bool,
-    enabled: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .group(id)
-        .h(px(24.0))
-        .px(px(8.0))
-        .flex()
-        .items_center()
-        .rounded(px(chrome::CONTROL_RADIUS))
-        .border_1()
-        .border_color(if active {
-            theme::edge_hard()
-        } else {
-            theme::edge_soft()
-        })
-        .when(active, |el| el.bg(theme::panel_hover()))
-        .text_size(px(chrome::DETAIL_TEXT_SIZE))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(if active { theme::bone() } else { theme::ash() })
-        .when(!enabled, |el| el.opacity(0.42))
-        .when(enabled, |el| {
-            el.tab_index(0)
-                .cursor_pointer()
-                .hover(|el| el.bg(theme::panel_hover()))
-                .focus_visible(|el| el.bg(theme::panel_hover()).text_color(theme::focus()))
-                .on_click(on_click)
-        })
-        .tooltip(text_tooltip(tip))
-        .map(|el| {
-            if enabled {
-                el.child(hover_label(id, label))
-            } else {
-                el.child(label)
-            }
-        })
 }
 
 fn utf16_byte_range(text: &str, range: Range<usize>) -> Range<usize> {
-    let mut start = text.len();
-    let mut end = text.len();
-    let mut units = 0usize;
-    for (byte_idx, ch) in text.char_indices() {
-        if units >= range.start && start == text.len() {
-            start = byte_idx;
+    let (mut s, mut e, mut u) = (text.len(), text.len(), 0usize);
+    for (b, ch) in text.char_indices() {
+        if u >= range.start && s == text.len() {
+            s = b;
         }
-        if units >= range.end {
-            end = byte_idx;
+        if u >= range.end {
+            e = b;
             break;
         }
-        units += ch.len_utf16();
+        u += ch.len_utf16();
     }
-    if range.start >= units {
-        start = text.len();
+    if range.start >= u {
+        s = text.len();
     }
-    if range.end >= units {
-        end = text.len();
+    if range.end >= u {
+        e = text.len();
     }
-    start.min(end)..end
+    s.min(e)..e
 }
 
 impl EntityInputHandler for FileEditor {
@@ -2189,43 +1900,41 @@ impl EntityInputHandler for FileEditor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let start = self.doc.buffer.utf16_to_byte(range_utf16.start);
-        let end = self
-            .doc
-            .buffer
-            .utf16_to_byte(range_utf16.end.max(range_utf16.start));
-        *actual_range =
-            Some(self.doc.buffer.byte_to_utf16(start)..self.doc.buffer.byte_to_utf16(end));
-        Some(self.doc.buffer.slice_to_string(start..end))
+        let (s, e) = (
+            self.doc.buffer.utf16_to_byte(range_utf16.start),
+            self.doc
+                .buffer
+                .utf16_to_byte(range_utf16.end.max(range_utf16.start)),
+        );
+        *actual_range = Some(self.doc.buffer.byte_to_utf16(s)..self.doc.buffer.byte_to_utf16(e));
+        Some(self.doc.buffer.slice_to_string(s..e))
     }
 
     fn selected_text_range(
         &mut self,
-        ignore_disabled_input: bool,
+        ignore_disabled: bool,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        if !ignore_disabled_input && self.is_read_only() {
+        if !ignore_disabled && self.is_read_only() {
             return None;
         }
-        let start = self.doc.buffer.byte_to_utf16(self.doc.selection.start());
-        let end = self.doc.buffer.byte_to_utf16(self.doc.selection.end());
         Some(UTF16Selection {
-            range: start..end,
+            range: self.doc.buffer.byte_to_utf16(self.doc.selection.start())
+                ..self.doc.buffer.byte_to_utf16(self.doc.selection.end()),
             reversed: self.doc.selection.reversed(),
         })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        if self.composition.is_empty() {
-            return None;
-        }
-        let base = self.doc.buffer.byte_to_utf16(self.doc.selection.start());
-        Some(base..base + self.composition.encode_utf16().count())
+        (!self.ui.composition.is_empty()).then(|| {
+            let base = self.doc.buffer.byte_to_utf16(self.doc.selection.start());
+            base..base + self.ui.composition.encode_utf16().count()
+        })
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.composition.clear();
+        self.ui.composition.clear();
         cx.notify();
     }
 
@@ -2239,42 +1948,16 @@ impl EntityInputHandler for FileEditor {
         if self.is_read_only() {
             return;
         }
-        let had_composition = !self.composition.is_empty();
-        let comp_u16_len = if had_composition {
-            self.composition.encode_utf16().count()
-        } else {
-            0
-        };
-        let marked_base = if had_composition {
-            Some(self.doc.buffer.byte_to_utf16(self.doc.selection.start()))
-        } else {
-            None
-        };
-        self.composition.clear();
-
-        // Out-of-band composition text is not stored in `doc.buffer`. When the IME
-        // commits by passing the synthetic marked range `base..base + comp_u16_len`,
-        // replace the active selection rather than deleting real buffer characters after it.
-        let is_marked_commit = had_composition
-            && matches!(
-                (range_utf16.as_ref(), marked_base),
-                (Some(r), Some(base)) if r.start == base && r.end == base + comp_u16_len
-            );
-        let delta = if let Some(range_utf16) = range_utf16
-            && !is_marked_commit
+        let marked = self.marked_text_range(window, cx);
+        self.ui.composition.clear();
+        let delta = if let Some(r) = range_utf16
+            && marked.as_ref() != Some(&r)
         {
-            let start = self.doc.buffer.utf16_to_byte(range_utf16.start);
-            let end = self
-                .doc
-                .buffer
-                .utf16_to_byte(range_utf16.end.max(range_utf16.start));
-            let normalized_len = if text.contains("\r\n") {
-                text.replace("\r\n", "\n").len()
-            } else {
-                text.len()
-            };
-            self.doc
-                .replace_range_for_ime(start..end, text, start + normalized_len)
+            let (s, e) = (
+                self.doc.buffer.utf16_to_byte(r.start),
+                self.doc.buffer.utf16_to_byte(r.end.max(r.start)),
+            );
+            self.doc.replace_range_for_ime(s..e, text)
         } else {
             self.doc.insert_text(text, false)
         };
@@ -2285,7 +1968,7 @@ impl EntityInputHandler for FileEditor {
         &mut self,
         range_utf16: Option<Range<usize>>,
         new_text: &str,
-        _new_selected_range_utf16: Option<Range<usize>>,
+        _: Option<Range<usize>>,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2295,12 +1978,13 @@ impl EntityInputHandler for FileEditor {
         let bytes = range_utf16
             .map(|r| {
                 let base = self.doc.buffer.byte_to_utf16(self.doc.selection.start());
-                let rel_start = r.start.saturating_sub(base);
-                let rel_end = r.end.saturating_sub(base);
-                utf16_byte_range(&self.composition, rel_start..rel_end)
+                utf16_byte_range(
+                    &self.ui.composition,
+                    r.start.saturating_sub(base)..r.end.saturating_sub(base),
+                )
             })
-            .unwrap_or(0..self.composition.len());
-        self.composition.replace_range(bytes, new_text);
+            .unwrap_or(0..self.ui.composition.len());
+        self.ui.composition.replace_range(bytes, new_text);
         cx.notify();
     }
 
@@ -2320,17 +2004,16 @@ impl EntityInputHandler for FileEditor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        let geometry = self.geometry.as_ref()?;
-        let byte = geometry.byte_at_point(
+        let g = self.geometry.as_ref()?;
+        let b = g.byte_at_point(
             point,
             &self.doc.buffer,
-            self.scroll_x,
-            self.scroll_y,
-            self.soft_wrap,
+            self.ui.scroll_x,
+            self.ui.scroll_y,
+            self.ui.soft_wrap,
             &self.layout,
         );
-        let byte = self.doc.buffer.clamp_byte(byte);
-        Some(self.doc.buffer.byte_to_utf16(byte))
+        Some(self.doc.buffer.byte_to_utf16(self.doc.buffer.clamp_byte(b)))
     }
 }
 
@@ -2339,8 +2022,12 @@ impl EventEmitter<FileEditorEvent> for FileEditor {}
 impl Render for FileEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = self.snapshot.is_some();
-        let find_bar = self.render_find_bar(cx);
-        let goto_bar = self.render_goto_bar(cx);
+        let (header, find_bar, goto_bar) = (
+            self.render_header(cx),
+            self.render_find_bar(cx),
+            self.render_goto_bar(cx),
+        );
+        let status_bar = ready.then(|| self.render_status_bar(cx));
 
         div()
             .id("file-editor")
@@ -2351,105 +2038,59 @@ impl Render for FileEditor {
             .flex()
             .flex_col()
             .bg(theme::canvas())
-            .on_action(cx.listener(|editor, _: &SaveFile, window, cx| editor.save(window, cx)))
-            .on_key_down(cx.listener(|editor, event: &KeyDownEvent, window, cx| {
-                if !editor.search.open && !editor.goto_open {
-                    return;
-                }
-                let m = event.keystroke.modifiers;
-                let ctrl_only = m.control && !m.alt && !m.platform;
-                match event.keystroke.key.as_str() {
-                    "escape" => {
-                        editor.close_overlays(window, cx);
-                        cx.stop_propagation();
-                    }
-                    "f3" if !m.control && !m.alt && !m.platform => {
-                        if m.shift {
-                            editor.find_prev(window, cx);
+            .on_action(cx.listener(|e, _: &SaveFile, w, cx| e.save(w, cx)))
+            .on_key_down(cx.listener(Self::on_root_key_down))
+            .child(header)
+            .when_some(find_bar, |v, b| v.child(b))
+            .when_some(goto_bar, |v, b| v.child(b))
+            .child(if ready {
+                div()
+                    .id("file-editor-surface")
+                    .key_context(SURFACE_CONTEXT)
+                    .track_focus(&self.focus_handle)
+                    .tab_index(0)
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .cursor(
+                        if self.ui.hover_v_scrollbar
+                            || self.ui.hover_h_scrollbar
+                            || self.ui.hover_gutter
+                        {
+                            CursorStyle::Arrow
                         } else {
-                            editor.find_next(window, cx);
+                            CursorStyle::IBeam
+                        },
+                    )
+                    .on_action(cx.listener(|e, _: &Indent, w, cx| {
+                        if !e.is_read_only() {
+                            let d = e.doc.indent_selection();
+                            e.after_edit(&d, w, cx);
                         }
-                        cx.stop_propagation();
-                    }
-                    "f" if ctrl_only && !m.shift => {
-                        editor.open_find(false, window, cx);
-                        cx.stop_propagation();
-                    }
-                    "h" if ctrl_only && !m.shift => {
-                        editor.open_find(true, window, cx);
-                        cx.stop_propagation();
-                    }
-                    "g" if ctrl_only && !m.shift => {
-                        editor.open_goto(window, cx);
-                        cx.stop_propagation();
-                    }
-                    _ => {}
-                }
-            }))
-            .child(self.render_header(cx))
-            .when_some(find_bar, |view, bar| view.child(bar))
-            .when_some(goto_bar, |view, bar| view.child(bar))
-            .when(ready, |view| {
-                view.child(
-                    div()
-                        .id("file-editor-surface")
-                        .key_context(SURFACE_CONTEXT)
-                        .track_focus(&self.focus_handle)
-                        .tab_index(0)
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .cursor(
-                            if self.hover_v_scrollbar || self.hover_h_scrollbar || self.hover_gutter
-                            {
-                                CursorStyle::Arrow
-                            } else {
-                                CursorStyle::IBeam
-                            },
-                        )
-                        .on_action(cx.listener(|editor, _: &Indent, window, cx| {
-                            if !editor.is_read_only() {
-                                let deltas = editor.doc.indent_selection();
-                                editor.after_edit(&deltas, window, cx);
-                            }
-                        }))
-                        .on_action(cx.listener(|editor, _: &Outdent, window, cx| {
-                            if !editor.is_read_only() {
-                                let deltas = editor.doc.outdent_selection();
-                                editor.after_edit(&deltas, window, cx);
-                            }
-                        }))
-                        .on_key_down(cx.listener(Self::on_key_down))
-                        .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-                        .on_scroll_wheel(cx.listener(Self::on_scroll))
-                        .child(EditorElement {
-                            editor: cx.entity(),
-                        }),
-                )
+                    }))
+                    .on_action(cx.listener(|e, _: &Outdent, w, cx| {
+                        if !e.is_read_only() {
+                            let d = e.doc.outdent_selection();
+                            e.after_edit(&d, w, cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(Self::on_surface_key_down))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                    .on_scroll_wheel(cx.listener(Self::on_scroll))
+                    .child(EditorElement {
+                        editor: cx.entity(),
+                    })
+                    .into_any_element()
+            } else {
+                pane_placeholder(if self.ui.loading {
+                    "Opening file…"
+                } else {
+                    "This file could not be opened."
+                })
+                .into_any_element()
             })
-            .when(!ready, |view| {
-                view.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .items_center()
-                        .p(px(chrome::CONTENT_INSET))
-                        .font_family(chrome::CHROME_FONT)
-                        .font_weight(FontWeight::NORMAL)
-                        .text_size(px(chrome::CONTROL_TEXT_SIZE))
-                        .line_height(px(chrome::CONTROL_LINE_HEIGHT))
-                        .text_color(theme::ash())
-                        .child(if self.loading {
-                            "Opening file…"
-                        } else {
-                            "This file could not be opened."
-                        }),
-                )
-            })
-            .when_some(self.error.as_ref(), |view, error| {
+            .when_some(self.ui.error.as_ref(), |view, error| {
                 let conflict = *error == FileError::Conflict;
                 view.child(
                     div()
@@ -2461,51 +2102,35 @@ impl Render for FileEditor {
                         .gap(px(chrome::GAP))
                         .bg(theme::error_wash())
                         .font_family(chrome::CHROME_FONT)
-                        .font_weight(FontWeight::NORMAL)
                         .text_size(px(chrome::CONTROL_TEXT_SIZE))
                         .line_height(px(chrome::CONTROL_LINE_HEIGHT))
                         .text_color(theme::error())
                         .child(div().flex_1().min_w_0().child(error.to_string()))
                         .child(
-                            div()
-                                .id("recover-file")
-                                .tab_index(0)
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .h(px(chrome::CONTROL_HEIGHT))
-                                .px(px(chrome::INSET))
-                                .flex()
-                                .items_center()
-                                .rounded(px(chrome::CONTROL_RADIUS))
-                                .border_1()
-                                .border_color(theme::edge_soft())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_size(px(chrome::CONTROL_TEXT_SIZE))
-                                .line_height(px(chrome::CONTROL_LINE_HEIGHT))
-                                .text_color(theme::bone())
-                                .hover(|button| button.bg(theme::panel_hover()))
-                                .focus_visible(|button| {
-                                    button.bg(theme::panel_hover()).text_color(theme::focus())
-                                })
-                                .on_click(cx.listener(move |editor, _, window, cx| {
-                                    if conflict
-                                        || (editor.error_during_load && editor.snapshot.is_some())
-                                    {
-                                        editor.request_reload(window, cx);
-                                    } else if editor.snapshot.is_some() {
-                                        editor.save(window, cx);
-                                    } else {
-                                        editor.load(window, cx);
-                                    }
-                                }))
-                                .child(if conflict {
+                            action_button(
+                                "recover-file",
+                                if conflict {
                                     "Reload from disk"
                                 } else {
                                     "Retry"
-                                }),
+                                },
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |e, _, w, cx| {
+                                    if conflict || (e.ui.error_during_load && e.snapshot.is_some())
+                                    {
+                                        e.request_reload(w, cx);
+                                    } else if e.snapshot.is_some() {
+                                        e.save(w, cx);
+                                    } else {
+                                        e.load(w, cx);
+                                    }
+                                },
+                            )),
                         ),
                 )
             })
-            .when(ready, |view| view.child(self.render_status_bar(cx)))
+            .when_some(status_bar, |v, b| v.child(b))
     }
 }

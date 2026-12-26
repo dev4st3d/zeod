@@ -1,215 +1,181 @@
-use std::ops::Range;
-use std::path::PathBuf;
+use std::{
+    ops::Range,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    Bounds, Context, EntityInputHandler, KeyDownEvent, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent,
-    UTF16Selection, Window, px,
+    AnyWindowHandle, Bounds, Context, EntityInputHandler, KeyDownEvent, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollWheelEvent, UTF16Selection, Window, px,
 };
 
 use super::{
     ClipboardNotice, HoveredLink, TerminalSession, TerminalSessionEvent, TerminalStatus,
     terminal_key_bytes_for_keymap,
 };
-use crate::services::clipboard::{self, PasteContent};
-use crate::services::keymap::{Keymap, Shortcut};
-use crate::services::terminal_engine::{
-    MouseAction, MouseButton as TerminalMouseButton, MouseModifiers, SelectionKind,
+use crate::services::{
+    clipboard::{self, PasteContent},
+    keymap::{Keymap, Shortcut},
+    terminal_engine::{
+        MouseAction, MouseButton as TerminalMouseButton, MouseModifiers, SelectionKind,
+    },
+    terminal_font::TerminalFont,
+    terminal_links::{self, FileCandidate, LinkTarget, ResolvedLink},
 };
-use crate::services::terminal_font::TerminalFont;
-use crate::services::terminal_links::{self, LinkTarget, ResolvedLink};
+
+#[inline]
+fn is_ctrl_only(m: Modifiers) -> bool {
+    m.control && !m.alt && !m.platform
+}
+
+enum ProbeTarget {
+    Hover(usize, Range<usize>, u64),
+    Open(AnyWindowHandle),
+}
 
 impl TerminalSession {
     pub(super) fn on_key_down(
         &mut self,
-        event: &KeyDownEvent,
+        ev: &KeyDownEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let modifiers = event.keystroke.modifiers;
-        match Keymap::global(cx).terminal_shortcut(&event.keystroke) {
-            Some(Shortcut::TerminalSelectAll) => {
-                self.engine.select_all();
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            Some(Shortcut::TerminalCopy) => {
-                if !self.copy_selection(cx) {
-                    let notice = if self.engine.modes().mouse_tracking {
+        let (m, key) = (ev.keystroke.modifiers, ev.keystroke.key.as_str());
+        if let Some(sc) = Keymap::global(cx).terminal_shortcut(&ev.keystroke) {
+            match sc {
+                Shortcut::TerminalSelectAll => {
+                    self.engine.select_all();
+                    cx.notify();
+                }
+                Shortcut::TerminalCopy if !self.copy_selection(cx) => {
+                    let n = if self.engine.modes().mouse_tracking {
                         ClipboardNotice::SelectWithShift
                     } else {
                         ClipboardNotice::NothingSelected
                     };
-                    self.show_clipboard_notice(notice, cx);
+                    self.show_clipboard_notice(n, cx);
                 }
-                cx.stop_propagation();
-                return;
-            }
-            Some(Shortcut::TerminalPaste) => {
-                if !self.paste_clipboard(cx) {
+                Shortcut::TerminalPaste if !self.paste_clipboard(cx) => {
                     self.show_clipboard_notice(ClipboardNotice::NothingToPaste, cx);
                 }
-                cx.stop_propagation();
-                return;
+                _ => {}
             }
-            _ => {}
+            cx.stop_propagation();
+            return;
         }
-        // Windows Terminal convention: Ctrl+C copies an active selection and
-        // otherwise interrupts. Ctrl+V types clipboard text or copied files;
-        // with neither (say, an image) it reaches the program, which may read
-        // the clipboard itself.
-        let plain_control =
-            modifiers.control && !modifiers.alt && !modifiers.shift && !modifiers.platform;
-        if plain_control
-            && match event.keystroke.key.as_str() {
-                "c" => self.copy_selection(cx),
-                "v" => self.paste_clipboard(cx),
-                _ => false,
-            }
+        // Windows Terminal convention: Ctrl+C copies selection else interrupts;
+        // Ctrl+V pastes text/files else reaches the program (e.g. image paste).
+        if is_ctrl_only(m)
+            && !m.shift
+            && ((key == "c" && self.copy_selection(cx)) || (key == "v" && self.paste_clipboard(cx)))
         {
             cx.stop_propagation();
             return;
         }
-        if modifiers.shift
-            && !modifiers.control
-            && matches!(event.keystroke.key.as_str(), "pageup" | "pagedown")
-        {
+        if m.shift && !m.control && matches!(key, "pageup" | "pagedown") {
             let rows = i32::from(self.size.rows);
-            self.engine.scroll(if event.keystroke.key == "pageup" {
-                rows
-            } else {
-                -rows
-            });
+            self.engine
+                .scroll(if key == "pageup" { rows } else { -rows });
             cx.stop_propagation();
             cx.notify();
             return;
         }
-        // Tab and Shift+Tab belong to the running program. Claude Code cycles
-        // permission mode on Shift+Tab, and a reported key_char must not let
-        // that chord bubble into workspace focus movement.
-        if event.keystroke.key == "tab"
-            && !modifiers.alt
-            && !modifiers.control
-            && !modifiers.platform
-        {
-            if let Some(bytes) = terminal_key_bytes_for_keymap(
-                &event.keystroke,
-                self.engine.modes().app_cursor,
-                Keymap::global(cx),
-            ) {
-                self.send_input(bytes, cx);
-            }
-            cx.stop_propagation();
+        let plain_tab = key == "tab" && !m.alt && !m.control && !m.platform;
+        // Native text input owns printable text, AltGr text, and IME composition.
+        let has_char = ev.keystroke.key_char.is_some();
+        let text_owned = (!m.platform && !m.alt && !m.control && (has_char || key == "space"))
+            || (m.alt && m.control && has_char);
+        if !plain_tab && text_owned {
             return;
         }
-        // Native text input owns printable text and IME composition. Handling
-        // key_char here as well would duplicate committed platform input.
-        if !modifiers.platform
-            && !modifiers.alt
-            && !modifiers.control
-            && (event.keystroke.key_char.is_some() || event.keystroke.key == "space")
-        {
-            return;
-        }
-        // Windows reports AltGr text with Control and Alt held.
-        if modifiers.alt && modifiers.control && event.keystroke.key_char.is_some() {
-            return;
-        }
-        let Some(bytes) = terminal_key_bytes_for_keymap(
-            &event.keystroke,
+        if let Some(bytes) = terminal_key_bytes_for_keymap(
+            &ev.keystroke,
             self.engine.modes().app_cursor,
             Keymap::global(cx),
-        ) else {
-            return;
-        };
-        self.send_input(bytes, cx);
-        cx.stop_propagation();
+        ) {
+            self.send_input(bytes, cx);
+            cx.stop_propagation();
+        } else if plain_tab {
+            cx.stop_propagation();
+        }
     }
 
-    /// Types clipboard text, or copied files as paths. Returns false when the
-    /// clipboard holds neither, such as an image a program may read itself.
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
         let text = match clipboard::paste_content(cx) {
-            Some(PasteContent::Text(text)) => text,
-            Some(PasteContent::Files(paths)) => paste_paths(&paths),
+            Some(PasteContent::Text(t)) => t,
+            Some(PasteContent::Files(p)) => paste_paths(&p),
             None => return false,
         };
         self.send_input(paste_bytes(&text, self.engine.modes().bracketed_paste), cx);
         true
     }
 
-    pub(super) fn ensure_focus_tracking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self._focus_subscriptions.is_some() {
+    fn should_blink(&self) -> bool {
+        self.rt.is_focused
+            && self.rt.cursor_blinking
+            && crate::services::accessibility::motion_enabled()
+    }
+
+    pub(super) fn ensure_focus_tracking(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.rt.focus_subs.is_some() {
             return;
         }
         let handle = self.focus_handle.clone();
-        let focused = cx.on_focus(&handle, window, |session, _, cx| {
-            session.is_focused = true;
-            if session.needs_attention {
-                session.needs_attention = false;
-                cx.emit(TerminalSessionEvent::AttentionChanged);
+        let focused = cx.on_focus(&handle, w, |s, _, cx| {
+            s.rt.is_focused = true;
+            s.clear_attention(cx);
+            if s.engine.modes().focus_reporting {
+                s.write_pty(b"\x1b[I".to_vec(), cx);
             }
-            if session.engine.modes().focus_reporting {
-                session.write_pty(b"\x1b[I".to_vec(), cx);
-            }
-            session.start_cursor_blink(cx);
+            s.start_cursor_blink(cx);
             cx.notify();
         });
-        let blurred = cx.on_blur(&handle, window, |session, _, cx| {
-            session.is_focused = false;
-            session.ctrl_held = false;
-            session.clear_hovered_link();
-            if session.engine.modes().focus_reporting {
-                session.write_pty(b"\x1b[O".to_vec(), cx);
+        let blurred = cx.on_blur(&handle, w, |s, _, cx| {
+            s.rt.is_focused = false;
+            s.rt.ctrl_held = false;
+            s.clear_hovered_link();
+            if s.engine.modes().focus_reporting {
+                s.write_pty(b"\x1b[O".to_vec(), cx);
             }
-            session.selecting = false;
-            session.pressed_button = None;
-            session._cursor_task.take();
-            session.cursor_visible = true;
+            s.rt.selecting = false;
+            s.rt.pressed_button = None;
+            s.rt.cursor_task = None;
+            s.cursor_visible = true;
             cx.notify();
         });
-        self._focus_subscriptions = Some((focused, blurred));
-        if handle.is_focused(window) {
-            self.is_focused = true;
-            if self.needs_attention {
-                self.needs_attention = false;
-                cx.emit(TerminalSessionEvent::AttentionChanged);
-            }
+        self.rt.focus_subs = Some((focused, blurred));
+        if handle.is_focused(w) {
+            self.rt.is_focused = true;
+            self.clear_attention(cx);
             self.start_cursor_blink(cx);
         }
     }
 
     pub(super) fn sync_cursor_blink(&mut self, cx: &mut Context<Self>) {
         self.cursor_visible = true;
-        if !self.is_focused
-            || !self.cursor_blinking
-            || !crate::services::accessibility::motion_enabled()
-        {
-            self._cursor_task.take();
+        if !self.should_blink() {
+            self.rt.cursor_task = None;
             return;
         }
-        if self._cursor_task.is_some() {
+        if self.rt.cursor_task.is_some() {
             return;
         }
-        self._cursor_task = Some(cx.spawn(async move |view, cx| {
+        self.rt.cursor_task = Some(cx.spawn(async move |view, cx| {
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(600))
+                    .timer(Duration::from_millis(600))
                     .await;
                 let alive = view
-                    .update(cx, |view, cx| {
-                        if !view.is_focused
-                            || !view.cursor_blinking
-                            || !crate::services::accessibility::motion_enabled()
-                        {
-                            view.cursor_visible = true;
-                            view._cursor_task = None;
+                    .update(cx, |v, cx| {
+                        if !v.should_blink() {
+                            v.cursor_visible = true;
+                            v.rt.cursor_task = None;
                             cx.notify();
                             return false;
                         }
-                        if view.last_input_at.elapsed() >= std::time::Duration::from_millis(550) {
-                            view.cursor_visible = !view.cursor_visible;
+                        if v.last_input_at.elapsed() >= Duration::from_millis(550) {
+                            v.cursor_visible = !v.cursor_visible;
                             cx.notify();
                         }
                         true
@@ -223,266 +189,243 @@ impl TerminalSession {
     }
 
     pub(super) fn start_cursor_blink(&mut self, cx: &mut Context<Self>) {
-        self.last_input_at = std::time::Instant::now();
+        self.last_input_at = Instant::now();
         self.cursor_visible = true;
         self.sync_cursor_blink(cx);
     }
 
     fn mouse_cell(&self, point: Point<Pixels>) -> Option<(usize, usize, bool)> {
-        self.geometry
-            .as_ref()
-            .map(|geometry| geometry.cell_at(point, self.size))
+        self.rt.geometry.map(|g| g.cell_at(point, self.size))
+    }
+
+    fn report_mouse(
+        &mut self,
+        btn: TerminalMouseButton,
+        act: MouseAction,
+        (r, c): (usize, usize),
+        m: Modifiers,
+        n: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = MouseModifiers {
+            shift: m.shift,
+            alt: m.alt,
+            control: m.control,
+        };
+        if let Some(seq) = self.engine.mouse_report(btn, act, r, c, mods) {
+            self.write_pty(if n == 1 { seq } else { seq.repeat(n) }, cx);
+        }
+    }
+
+    fn cancel_link_probe(&mut self) {
+        self.rt.link_probe_gen = self.rt.link_probe_gen.wrapping_add(1);
+        self.rt.link_probe_task = None;
     }
 
     pub(super) fn clear_hovered_link(&mut self) -> bool {
-        self.link_probe_generation = self.link_probe_generation.wrapping_add(1);
-        self._link_probe_task = None;
-        self.last_hover_cell = None;
-        self.hovered_link.take().is_some()
+        self.cancel_link_probe();
+        self.rt.last_hover_cell = None;
+        self.rt.hovered_link.take().is_some()
     }
 
     pub(super) fn on_modifiers_changed(
         &mut self,
-        event: &ModifiersChangedEvent,
+        ev: &ModifiersChangedEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ctrl = event.modifiers.control && !event.modifiers.alt && !event.modifiers.platform;
-        if self.ctrl_held != ctrl {
-            self.ctrl_held = ctrl;
-            self.last_hover_cell = None;
+        let ctrl = is_ctrl_only(ev.modifiers);
+        if self.rt.ctrl_held != ctrl {
+            self.rt.ctrl_held = ctrl;
+            self.rt.last_hover_cell = None;
             self.update_link_hover(cx);
         }
     }
 
+    /// Resolve a file link candidate on a background worker, reusing `canonical_workspace`.
+    fn probe_file_link(
+        &mut self,
+        cand: FileCandidate,
+        target: ProbeTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let (ws, canonical) = (self.workspace.clone(), self.rt.canonical_workspace.clone());
+        let probe = cx.background_executor().spawn(async move {
+            let root = canonical.or_else(|| std::fs::canonicalize(&ws).ok());
+            let resolved = root.as_deref().and_then(|r| {
+                terminal_links::resolve_project_file_in_root(r, &cand).map(|path| {
+                    ResolvedLink::File {
+                        path,
+                        line: cand.line,
+                        column: cand.column,
+                    }
+                })
+            });
+            (root, resolved)
+        });
+        let is_hover = matches!(target, ProbeTarget::Hover(..));
+        let cleared = is_hover && self.rt.hovered_link.take().is_some();
+        let task = cx.spawn(async move |view, cx| {
+            let (root, resolved) = probe.await;
+            let _ = view.update(cx, |v, cx| {
+                if v.rt.canonical_workspace.is_none() {
+                    v.rt.canonical_workspace = root;
+                }
+                match target {
+                    ProbeTarget::Hover(row, cols, gen_id) => {
+                        if v.rt.link_probe_gen != gen_id || !v.rt.ctrl_held {
+                            return;
+                        }
+                        v.rt.hovered_link = resolved.map(|res| HoveredLink(row, cols, res));
+                        cx.notify();
+                    }
+                    ProbeTarget::Open(win) => {
+                        if let Some(ResolvedLink::File { path, line, column }) = resolved {
+                            cx.emit(TerminalSessionEvent::OpenFile(path, line, column, win));
+                        }
+                    }
+                }
+            });
+        });
+        if is_hover {
+            self.rt.link_probe_task = Some(task);
+            if cleared {
+                cx.notify();
+            }
+        } else {
+            task.detach();
+        }
+    }
+
     pub(super) fn update_link_hover(&mut self, cx: &mut Context<Self>) {
-        if !self.ctrl_held || self.selecting {
-            if self.clear_hovered_link() {
-                cx.notify();
-            }
-            return;
-        }
-        let Some(pointer) = self.last_pointer else {
-            if self.clear_hovered_link() {
+        let active = self.rt.ctrl_held && !self.rt.selecting;
+        let ptr = self.rt.last_pointer.filter(|_| active);
+        let Some((geo, ptr)) = self
+            .rt
+            .geometry
+            .zip(ptr)
+            .filter(|(g, p)| g.bounds.contains(p))
+        else {
+            if (self.rt.geometry.is_some() || !active || self.rt.last_pointer.is_none())
+                && self.clear_hovered_link()
+            {
                 cx.notify();
             }
             return;
         };
-        let Some(geometry) = self.geometry else {
-            return;
-        };
-        if !geometry.bounds.contains(&pointer) {
-            if self.clear_hovered_link() {
-                cx.notify();
-            }
+        let (row, col, _) = geo.cell_at(ptr, self.size);
+        if self.rt.last_hover_cell == Some((row, col)) {
             return;
         }
-        let (row, col, _) = geometry.cell_at(pointer, self.size);
-        // Avoid re-probing and cancelling in-flight file checks on sub-cell pointer jitter.
-        if self.last_hover_cell == Some((row, col)) {
-            return;
-        }
-        self.last_hover_cell = Some((row, col));
+        self.rt.last_hover_cell = Some((row, col));
         if self
+            .rt
             .hovered_link
             .as_ref()
-            .is_some_and(|link| link.row == row && link.cols.contains(&col))
+            .is_some_and(|l| l.0 == row && l.1.contains(&col))
         {
             return;
         }
-        if self.engine.cell_is_blank(row, col) {
-            if self.hovered_link.take().is_some() {
-                self.link_probe_generation = self.link_probe_generation.wrapping_add(1);
-                self._link_probe_task = None;
-                cx.notify();
-            }
-            return;
-        }
-        let Some(cells) = self.engine.row_cells(row) else {
-            if self.clear_hovered_link() {
+        let Some(det) = terminal_links::link_at(&self.engine, row, col) else {
+            if self.rt.hovered_link.take().is_some() {
+                self.cancel_link_probe();
                 cx.notify();
             }
             return;
         };
-        let Some(detected) = terminal_links::link_at(row, &cells, col) else {
-            if self.hovered_link.take().is_some() {
-                self.link_probe_generation = self.link_probe_generation.wrapping_add(1);
-                self._link_probe_task = None;
-                cx.notify();
-            }
-            return;
-        };
-        match detected.target {
+        self.cancel_link_probe();
+        match det.target {
             LinkTarget::Url(url) => {
-                self.link_probe_generation = self.link_probe_generation.wrapping_add(1);
-                self._link_probe_task = None;
-                self.hovered_link = Some(HoveredLink {
-                    row: detected.row,
-                    cols: detected.cols,
-                    resolved: ResolvedLink::Url(url),
-                });
+                self.rt.hovered_link = Some(HoveredLink(det.row, det.cols, ResolvedLink::Url(url)));
                 cx.notify();
             }
-            LinkTarget::File(candidate) => {
-                self.link_probe_generation = self.link_probe_generation.wrapping_add(1);
-                self._link_probe_task = None;
-                let changed = self.hovered_link.take().is_some();
-                let generation = self.link_probe_generation;
-                let workspace = self.workspace.clone();
-                let canonical_root = self.canonical_workspace.clone();
-                let cols = detected.cols;
-                let probe = cx.background_executor().spawn(async move {
-                    let root = match canonical_root {
-                        Some(root) => Some(root),
-                        None => std::fs::canonicalize(&workspace).ok(),
-                    };
-                    let resolved = root.as_deref().and_then(|root| {
-                        terminal_links::resolve_project_file_in_root(root, &candidate).map(|path| {
-                            ResolvedLink::File {
-                                path,
-                                line: candidate.line,
-                                column: candidate.column,
-                            }
-                        })
-                    });
-                    (root, resolved)
-                });
-                self._link_probe_task = Some(cx.spawn(async move |view, cx| {
-                    let (root, resolved) = probe.await;
-                    let _ = view.update(cx, |view, cx| {
-                        if view.canonical_workspace.is_none() {
-                            view.canonical_workspace = root;
-                        }
-                        if view.link_probe_generation != generation || !view.ctrl_held {
-                            return;
-                        }
-                        view.hovered_link = resolved.map(|resolved| HoveredLink {
-                            row,
-                            cols,
-                            resolved,
-                        });
-                        cx.notify();
-                    });
-                }));
-                if changed {
-                    cx.notify();
-                }
+            LinkTarget::File(cand) => {
+                let gen_id = self.rt.link_probe_gen;
+                self.probe_file_link(cand, ProbeTarget::Hover(row, det.cols, gen_id), cx);
             }
         }
     }
 
-    fn activate_resolved_link(
-        &self,
-        resolved: ResolvedLink,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn activate_link(&self, resolved: ResolvedLink, w: &Window, cx: &mut Context<Self>) {
         match resolved {
             ResolvedLink::Url(url) => cx.open_url(&url),
             ResolvedLink::File { path, line, column } => {
-                cx.emit(TerminalSessionEvent::OpenFile {
+                cx.emit(TerminalSessionEvent::OpenFile(
                     path,
                     line,
                     column,
-                    window: window.window_handle(),
-                });
+                    w.window_handle(),
+                ));
             }
         }
     }
 
     pub(super) fn on_mouse_down(
         &mut self,
-        event: &MouseDownEvent,
-        window: &mut Window,
+        ev: &MouseDownEvent,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
-        if self.needs_attention {
-            self.needs_attention = false;
-            cx.emit(TerminalSessionEvent::AttentionChanged);
-            cx.notify();
-        }
-        let Some((row, col, right_half)) = self.mouse_cell(event.position) else {
+        w.focus(&self.focus_handle);
+        let mut notify = self.clear_attention(cx);
+        let Some((row, col, right_half)) = self.mouse_cell(ev.position) else {
+            if notify {
+                cx.notify();
+            }
             return;
         };
-        if event.button == MouseButton::Left
-            && event.modifiers.control
-            && !event.modifiers.alt
-            && !event.modifiers.platform
-        {
-            if let Some(link) = self
+        if ev.button == MouseButton::Left && is_ctrl_only(ev.modifiers) {
+            let hovered = self
+                .rt
                 .hovered_link
                 .as_ref()
-                .filter(|link| link.row == row && link.cols.contains(&col))
-                .cloned()
-            {
-                self.activate_resolved_link(link.resolved, window, cx);
+                .filter(|l| l.0 == row && l.1.contains(&col))
+                .cloned();
+            let opened = if let Some(HoveredLink(_, _, res)) = hovered {
+                self.activate_link(res, w, cx);
+                true
+            } else if let Some(det) = terminal_links::link_at(&self.engine, row, col) {
+                match det.target {
+                    LinkTarget::Url(url) => self.activate_link(ResolvedLink::Url(url), w, cx),
+                    LinkTarget::File(c) => {
+                        self.probe_file_link(c, ProbeTarget::Open(w.window_handle()), cx);
+                    }
+                }
+                true
+            } else {
+                false
+            };
+            if opened {
+                if notify {
+                    cx.notify();
+                }
                 cx.stop_propagation();
                 return;
             }
-            if let Some(cells) = self.engine.row_cells(row)
-                && let Some(detected) = terminal_links::link_at(row, &cells, col)
-            {
-                match detected.target {
-                    LinkTarget::Url(url) => {
-                        self.activate_resolved_link(ResolvedLink::Url(url), window, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    LinkTarget::File(candidate) => {
-                        let workspace = self.workspace.clone();
-                        let handle = window.window_handle();
-                        let probe = cx.background_executor().spawn(async move {
-                            terminal_links::resolve_project_file(&workspace, &candidate).map(
-                                |path| ResolvedLink::File {
-                                    path,
-                                    line: candidate.line,
-                                    column: candidate.column,
-                                },
-                            )
-                        });
-                        cx.spawn(async move |view, cx| {
-                            if let Some(ResolvedLink::File { path, line, column }) = probe.await {
-                                let _ = view.update(cx, |_, cx| {
-                                    cx.emit(TerminalSessionEvent::OpenFile {
-                                        path,
-                                        line,
-                                        column,
-                                        window: handle,
-                                    });
-                                });
-                            }
-                        })
-                        .detach();
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
-            }
         }
-        let button = terminal_mouse_button(event.button);
-        if self.engine.modes().mouse_tracking && !event.modifiers.shift {
-            self.pressed_button = Some(button);
-            self.last_mouse_cell = Some((row, col));
-            if let Some(bytes) = self.engine.mouse_report(
-                button,
-                MouseAction::Press,
-                row,
-                col,
-                mouse_modifiers(event.modifiers),
-            ) {
-                self.write_pty(bytes, cx);
-            }
-        } else if event.button == MouseButton::Left {
-            self.selecting = true;
-            self.last_select_pos = Some((row, col, right_half));
-            let kind = match event.click_count {
+        let btn = match ev.button {
+            MouseButton::Left => TerminalMouseButton::Left,
+            MouseButton::Middle => TerminalMouseButton::Middle,
+            MouseButton::Right => TerminalMouseButton::Right,
+            MouseButton::Navigate(_) => TerminalMouseButton::None,
+        };
+        if self.engine.modes().mouse_tracking && !ev.modifiers.shift {
+            self.rt.pressed_button = Some(btn);
+            self.rt.last_mouse_cell = Some((row, col));
+            self.report_mouse(btn, MouseAction::Press, (row, col), ev.modifiers, 1, cx);
+        } else if ev.button == MouseButton::Left {
+            self.rt.selecting = true;
+            self.rt.last_select_pos = Some((row, col, right_half));
+            let kind = match ev.click_count {
                 2 => SelectionKind::Semantic,
                 3.. => SelectionKind::Lines,
-                _ if event.modifiers.alt => SelectionKind::Block,
+                _ if ev.modifiers.alt => SelectionKind::Block,
                 _ => SelectionKind::Simple,
             };
             self.engine.select_start(kind, row, col, right_half);
+            notify = true;
+        }
+        if notify {
             cx.notify();
         }
         cx.stop_propagation();
@@ -490,125 +433,108 @@ impl TerminalSession {
 
     pub(super) fn on_mouse_move(
         &mut self,
-        event: &MouseMoveEvent,
+        ev: &MouseMoveEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.last_pointer = Some(event.position);
-        let ctrl = event.modifiers.control && !event.modifiers.alt && !event.modifiers.platform;
-        if self.ctrl_held != ctrl {
-            self.ctrl_held = ctrl;
-            self.last_hover_cell = None;
+        self.rt.last_pointer = Some(ev.position);
+        let ctrl = is_ctrl_only(ev.modifiers);
+        if self.rt.ctrl_held != ctrl {
+            self.rt.ctrl_held = ctrl;
+            self.rt.last_hover_cell = None;
         }
-        let Some((row, col, right_half)) = self.mouse_cell(event.position) else {
+        let Some((row, col, right_half)) = self.mouse_cell(ev.position) else {
             return;
         };
-        if self.selecting {
-            let mut scrolled = false;
-            if let Some(geometry) = &self.geometry {
-                if event.position.y < geometry.bounds.top() {
-                    self.engine.scroll(1);
-                    scrolled = true;
-                } else if event.position.y > geometry.bounds.bottom() {
-                    self.engine.scroll(-1);
-                    scrolled = true;
-                }
+        if self.rt.selecting {
+            let dir = self.rt.geometry.map_or(0, |g| {
+                i32::from(ev.position.y < g.bounds.top())
+                    - i32::from(ev.position.y > g.bounds.bottom())
+            });
+            if dir != 0 {
+                self.engine.scroll(dir);
             }
-            if scrolled || self.last_select_pos != Some((row, col, right_half)) {
-                self.last_select_pos = Some((row, col, right_half));
+            if dir != 0 || self.rt.last_select_pos != Some((row, col, right_half)) {
+                self.rt.last_select_pos = Some((row, col, right_half));
                 self.engine.select_update(row, col, right_half);
                 cx.notify();
             }
         } else {
             self.update_link_hover(cx);
-            if !event.modifiers.shift && self.last_mouse_cell != Some((row, col)) {
-                let button = self.pressed_button.unwrap_or(TerminalMouseButton::None);
-                if let Some(bytes) = self.engine.mouse_report(
-                    button,
-                    MouseAction::Motion,
-                    row,
-                    col,
-                    mouse_modifiers(event.modifiers),
-                ) {
-                    self.write_pty(bytes, cx);
-                }
+            if !ev.modifiers.shift && self.rt.last_mouse_cell != Some((row, col)) {
+                let btn = self.rt.pressed_button.unwrap_or(TerminalMouseButton::None);
+                self.report_mouse(btn, MouseAction::Motion, (row, col), ev.modifiers, 1, cx);
             }
         }
-        self.last_mouse_cell = Some((row, col));
+        self.rt.last_mouse_cell = Some((row, col));
     }
 
     pub(super) fn on_mouse_up(
         &mut self,
-        event: &MouseUpEvent,
+        ev: &MouseUpEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(button) = self.pressed_button.take()
-            && let Some((row, col, _)) = self.mouse_cell(event.position)
-            && let Some(bytes) = self.engine.mouse_report(
-                button,
-                MouseAction::Release,
-                row,
-                col,
-                mouse_modifiers(event.modifiers),
-            )
+        if let Some(btn) = self.rt.pressed_button.take()
+            && let Some((row, col, _)) = self.mouse_cell(ev.position)
         {
-            self.write_pty(bytes, cx);
+            self.report_mouse(btn, MouseAction::Release, (row, col), ev.modifiers, 1, cx);
         }
-        self.selecting = false;
-        self.last_select_pos = None;
+        self.rt.selecting = false;
+        self.rt.last_select_pos = None;
     }
 
     pub(super) fn on_scroll(
         &mut self,
-        event: &ScrollWheelEvent,
+        ev: &ScrollWheelEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let row_height = self
+        let row_h = self
+            .rt
             .geometry
-            .map(|g| f32::from(g.cell_height))
-            .unwrap_or_else(|| TerminalFont::global(cx).line_height_px())
+            .map_or_else(
+                || TerminalFont::global(cx).line_height_px(),
+                |g| f32::from(g.cell_height),
+            )
             .max(1.0);
-        let delta_px = f32::from(event.delta.pixel_delta(px(row_height)).y);
+        let delta_px = f32::from(ev.delta.pixel_delta(px(row_h)).y);
         if delta_px == 0.0 {
             return;
         }
-        // Accumulate sub-line precision touchpad deltas so smooth scrolling never jumps.
-        if self.scroll_remainder_px.signum() != delta_px.signum() {
-            self.scroll_remainder_px = 0.0;
+        if self.rt.scroll_remainder_px.signum() != delta_px.signum() {
+            self.rt.scroll_remainder_px = 0.0;
         }
-        let total = self.scroll_remainder_px + delta_px;
-        let whole = (total / row_height).trunc() as i32;
-        self.scroll_remainder_px = total - (whole as f32 * row_height);
+        let total = self.rt.scroll_remainder_px + delta_px;
+        let whole = (total / row_h).trunc() as i32;
+        self.rt.scroll_remainder_px = total - (whole as f32 * row_h);
         if whole == 0 {
             cx.stop_propagation();
             return;
         }
-        let lines = whole.abs().min(20);
-        let upward = whole > 0;
+        let (lines, up) = (whole.abs().min(20), whole > 0);
         let modes = self.engine.modes();
-        self.clear_hovered_link();
-        if !event.modifiers.shift && modes.mouse_tracking {
-            let Some((row, col, _)) = self.mouse_cell(event.position) else {
+        let cleared = self.clear_hovered_link();
+        let mut local = false;
+        if !ev.modifiers.shift && modes.mouse_tracking {
+            let Some((row, col, _)) = self.mouse_cell(ev.position) else {
                 return;
             };
-            let button = if upward {
+            let btn = if up {
                 TerminalMouseButton::WheelUp
             } else {
                 TerminalMouseButton::WheelDown
             };
-            if let Some(seq) = self.engine.mouse_report(
-                button,
+            self.report_mouse(
+                btn,
                 MouseAction::Press,
-                row,
-                col,
-                mouse_modifiers(event.modifiers),
-            ) {
-                self.write_pty(seq.repeat(lines as usize), cx);
-            }
-        } else if !event.modifiers.shift && modes.alternate_screen && modes.alternate_scroll {
-            let key: &[u8] = match (upward, modes.app_cursor) {
+                (row, col),
+                ev.modifiers,
+                lines as usize,
+                cx,
+            );
+        } else if !ev.modifiers.shift && modes.alternate_screen && modes.alternate_scroll {
+            let key: &[u8] = match (up, modes.app_cursor) {
                 (true, true) => b"\x1bOA",
                 (false, true) => b"\x1bOB",
                 (true, false) => b"\x1b[A",
@@ -616,116 +542,93 @@ impl TerminalSession {
             };
             self.write_pty(key.repeat(lines as usize), cx);
         } else {
-            self.engine.scroll(if upward { lines } else { -lines });
+            self.engine.scroll(if up { lines } else { -lines });
+            local = true;
         }
         cx.stop_propagation();
-        cx.notify();
-    }
-}
-
-fn terminal_mouse_button(button: MouseButton) -> TerminalMouseButton {
-    match button {
-        MouseButton::Left => TerminalMouseButton::Left,
-        MouseButton::Middle => TerminalMouseButton::Middle,
-        MouseButton::Right => TerminalMouseButton::Right,
-        MouseButton::Navigate(_) => TerminalMouseButton::None,
-    }
-}
-
-fn mouse_modifiers(modifiers: Modifiers) -> MouseModifiers {
-    MouseModifiers {
-        shift: modifiers.shift,
-        alt: modifiers.alt,
-        control: modifiers.control,
+        if local || cleared {
+            cx.notify();
+        }
     }
 }
 
 /// Pasted text is typed for the program, as in Windows Terminal. Every line
-/// break becomes Enter (`\r`), so Windows CRLF never doubles lines in remote
-/// shells or editors. Other control characters are dropped, so a paste cannot
-/// press keys such as Ctrl+C or close the bracketed-paste delimiters early.
+/// break becomes Enter (`\r`), and other control characters are dropped.
 fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     let mut typed = String::with_capacity(text.len());
-    let mut characters = text.chars().peekable();
-    while let Some(character) = characters.next() {
-        match character {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
             '\r' => {
-                characters.next_if_eq(&'\n');
+                chars.next_if_eq(&'\n');
                 typed.push('\r');
             }
             '\n' => typed.push('\r'),
             '\t' => typed.push('\t'),
-            character if character.is_control() => {}
-            character => typed.push(character),
+            c if c.is_control() => {}
+            c => typed.push(c),
         }
     }
     if typed.is_empty() {
-        return Vec::new();
-    }
-    if bracketed {
+        Vec::new()
+    } else if bracketed {
         format!("\x1b[200~{typed}\x1b[201~").into_bytes()
     } else {
         typed.into_bytes()
     }
 }
 
-/// Files copied in File Explorer paste as paths, quoted when they contain
-/// spaces, like a file dropped on Windows Terminal.
+/// Files copied in File Explorer paste as paths, quoted when they contain spaces.
 fn paste_paths(paths: &[PathBuf]) -> String {
     paths
         .iter()
-        .map(|path| {
-            let path = path.to_string_lossy();
-            if path.contains(char::is_whitespace) {
-                format!("\"{path}\"")
+        .map(|p| {
+            let s = p.to_string_lossy();
+            if s.contains(char::is_whitespace) {
+                format!("\"{s}\"")
             } else {
-                path.into_owned()
+                s.into_owned()
             }
         })
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-// The terminal program owns its input buffer. Only uncommitted platform IME
-// text lives here; committing writes UTF-8 once and clears this composition.
 impl EntityInputHandler for TerminalSession {
     fn text_for_range(
         &mut self,
         range: Range<usize>,
-        actual_range: &mut Option<Range<usize>>,
+        actual: &mut Option<Range<usize>>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let bytes = utf16_byte_range(&self.composition, range);
-        *actual_range = Some(
-            self.composition[..bytes.start].encode_utf16().count()
-                ..self.composition[..bytes.end].encode_utf16().count(),
-        );
-        Some(self.composition[bytes].to_owned())
+        let b = utf16_byte_range(&self.rt.ime_text, range);
+        let t = &self.rt.ime_text;
+        *actual = Some(t[..b.start].encode_utf16().count()..t[..b.end].encode_utf16().count());
+        Some(t[b].to_owned())
     }
 
     fn selected_text_range(
         &mut self,
-        ignore_disabled_input: bool,
+        ignore_disabled: bool,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        if !ignore_disabled_input && !matches!(self.status, TerminalStatus::Running) {
-            return None;
-        }
-        Some(UTF16Selection {
-            range: self.composition_selection.clone(),
-            reversed: false,
+        (ignore_disabled || matches!(self.status, TerminalStatus::Running)).then(|| {
+            UTF16Selection {
+                range: self.rt.ime_sel.clone(),
+                reversed: false,
+            }
         })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        (!self.composition.is_empty()).then(|| 0..self.composition.encode_utf16().count())
+        (!self.rt.ime_text.is_empty()).then(|| 0..self.rt.ime_text.encode_utf16().count())
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.composition.clear();
-        self.composition_selection = 0..0;
+        self.rt.ime_text.clear();
+        self.rt.ime_sel = 0..0;
         cx.notify();
     }
 
@@ -736,10 +639,14 @@ impl EntityInputHandler for TerminalSession {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.composition.clear();
-        self.composition_selection = 0..0;
-        self.send_input(text.as_bytes().to_vec(), cx);
-        cx.notify();
+        let had = !self.rt.ime_text.is_empty();
+        self.rt.ime_text.clear();
+        self.rt.ime_sel = 0..0;
+        if !text.is_empty() && matches!(self.status, TerminalStatus::Running) {
+            self.send_input(text.as_bytes().to_vec(), cx);
+        } else if had {
+            cx.notify();
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -754,12 +661,12 @@ impl EntityInputHandler for TerminalSession {
             return;
         }
         let bytes = range
-            .map(|range| utf16_byte_range(&self.composition, range))
-            .unwrap_or(0..self.composition.len());
-        self.composition.replace_range(bytes, text);
-        let len = self.composition.encode_utf16().count();
-        self.composition_selection = selected
-            .map(|range| range.start.min(len)..range.end.min(len))
+            .map(|r| utf16_byte_range(&self.rt.ime_text, r))
+            .unwrap_or(0..self.rt.ime_text.len());
+        self.rt.ime_text.replace_range(bytes, text);
+        let len = self.rt.ime_text.encode_utf16().count();
+        self.rt.ime_sel = selected
+            .map(|r| r.start.min(len)..r.end.min(len))
             .unwrap_or(len..len);
         cx.notify();
     }
@@ -771,9 +678,7 @@ impl EntityInputHandler for TerminalSession {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        self.geometry
-            .as_ref()
-            .map(|geometry| geometry.cursor_bounds)
+        self.rt.geometry.map(|g| g.cursor_bounds)
     }
 
     fn character_index_for_point(
@@ -782,21 +687,19 @@ impl EntityInputHandler for TerminalSession {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.composition_selection.end)
+        Some(self.rt.ime_sel.end)
     }
 }
 
 fn utf16_byte_range(text: &str, range: Range<usize>) -> Range<usize> {
-    let mut utf16 = 0;
-    let mut start = text.len();
-    let mut end = text.len();
-    for (byte, character) in text.char_indices() {
-        let next = utf16 + character.len_utf16();
+    let (mut utf16, mut start, mut end) = (0, text.len(), text.len());
+    for (byte, ch) in text.char_indices() {
+        let next = utf16 + ch.len_utf16();
         if utf16 <= range.start && range.start < next {
             start = byte;
         }
         if utf16 < range.end && range.end <= next {
-            end = byte + character.len_utf8();
+            end = byte + ch.len_utf8();
         }
         utf16 = next;
     }

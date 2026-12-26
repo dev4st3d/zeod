@@ -32,15 +32,22 @@ impl EditorSyntax {
         self.stale_overflow = false;
     }
 
+    pub(super) fn take_if_language(
+        &mut self,
+        language: &'static str,
+    ) -> Option<DocumentHighlights> {
+        self.parsed.take_if(|d| d.language() == language)
+    }
+
     pub(super) fn record_delta(&mut self, delta: EditDelta) {
-        if self.parsed.is_none() || (delta.old_len == 0 && delta.new_len == 0) {
+        if self.parsed.is_none() || delta.is_noop() {
             return;
         }
         if self.pending_edits.len() >= MAX_PENDING_EDITS {
             self.stale_overflow = true;
-            return;
+        } else {
+            self.pending_edits.push(delta);
         }
-        self.pending_edits.push(delta);
     }
 
     pub(super) fn install(&mut self, parsed: DocumentHighlights, trailing_edits: Vec<EditDelta>) {
@@ -53,57 +60,63 @@ impl EditorSyntax {
         };
     }
 
-    /// Return styled byte ranges relative to `line_text` (at `line_start` in the
-    /// current buffer), safely clamped to UTF-8 char boundaries and non-overlapping.
-    pub(super) fn line_styles(
+    /// Document-absolute styled spans overlapping `doc_start..doc_end`,
+    /// ascending and non-overlapping. Queried once per frame for cache misses.
+    pub(super) fn range_styles(
         &self,
-        line_start: usize,
-        line_text: &str,
+        doc_start: usize,
+        doc_end: usize,
         theme: &HighlightTheme,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
-        if line_text.is_empty() || self.stale_overflow {
-            return Vec::new();
-        }
-        let Some(parsed) = &self.parsed else {
+        let Some(parsed) = self
+            .parsed
+            .as_ref()
+            .filter(|_| doc_start < doc_end && !self.stale_overflow)
+        else {
             return Vec::new();
         };
-        let line_end = line_start + line_text.len();
         if self.pending_edits.is_empty() {
-            return parsed
-                .styles(line_start..line_end, theme)
-                .into_iter()
-                .filter_map(|(span, style)| {
-                    let s =
-                        clamp_char_boundary_floor(line_text, span.start.saturating_sub(line_start));
-                    let e =
-                        clamp_char_boundary_ceil(line_text, span.end.saturating_sub(line_start));
-                    (s < e).then_some((s..e, style))
-                })
-                .collect();
+            return parsed.styles(doc_start..doc_end, theme);
         }
-
-        let old_start = map_backward(line_start, &self.pending_edits).min(parsed.byte_len());
-        let old_end = map_backward(line_end, &self.pending_edits).min(parsed.byte_len());
-        if old_start >= old_end {
-            return Vec::new();
-        }
+        let old_start = map_backward(doc_start, &self.pending_edits).min(parsed.byte_len());
+        let old_end = map_backward(doc_end, &self.pending_edits).min(parsed.byte_len());
         let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
         for (span, style) in parsed.styles(old_start..old_end, theme) {
-            let new_start = map_forward_start(span.start, &self.pending_edits);
-            let new_end = map_forward_end(span.end, &self.pending_edits);
-            if new_end <= line_start || new_start >= line_end || new_start >= new_end {
-                continue;
+            let s = map_forward(span.start, &self.pending_edits, true)
+                .max(doc_start)
+                .max(out.last().map_or(0, |(prev, _)| prev.end));
+            let e = map_forward(span.end, &self.pending_edits, false).min(doc_end);
+            if s < e {
+                out.push((s..e, style));
             }
-            let rel_start =
-                clamp_char_boundary_floor(line_text, new_start.saturating_sub(line_start));
-            let rel_end = clamp_char_boundary_ceil(
+        }
+        out
+    }
+
+    /// Slice document-absolute `doc_styles` to UTF-8-aligned spans relative to `line_text`.
+    pub(super) fn slice_line_styles(
+        doc_styles: &[(Range<usize>, HighlightStyle)],
+        line_start: usize,
+        line_text: &str,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        if line_text.is_empty() || doc_styles.is_empty() {
+            return Vec::new();
+        }
+        let line_end = line_start + line_text.len();
+        let first = doc_styles.partition_point(|(r, _)| r.end <= line_start);
+        let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        for (span, style) in &doc_styles[first..] {
+            if span.start >= line_end {
+                break;
+            }
+            let s = clamp_char_boundary_floor(line_text, span.start.saturating_sub(line_start))
+                .max(out.last().map_or(0, |(prev, _)| prev.end));
+            let e = clamp_char_boundary_ceil(
                 line_text,
-                new_end.saturating_sub(line_start).min(line_text.len()),
+                span.end.saturating_sub(line_start).min(line_text.len()),
             );
-            let min_start = out.last().map_or(0, |(prev, _)| prev.end);
-            let rel_start = rel_start.max(min_start);
-            if rel_start < rel_end {
-                out.push((rel_start..rel_end, style));
+            if s < e {
+                out.push((s..e, *style));
             }
         }
         out
@@ -112,44 +125,27 @@ impl EditorSyntax {
 
 fn map_backward(mut offset: usize, edits: &[EditDelta]) -> usize {
     for edit in edits.iter().rev() {
-        if offset <= edit.start {
-            continue;
-        }
-        let new_end = edit.start + edit.new_len;
-        if offset >= new_end {
-            offset = offset - edit.new_len + edit.old_len;
-        } else {
-            offset = edit.start;
+        if offset > edit.start {
+            offset = if offset >= edit.start + edit.new_len {
+                offset - edit.new_len + edit.old_len
+            } else {
+                edit.start
+            };
         }
     }
     offset
 }
 
-fn map_forward_start(mut offset: usize, edits: &[EditDelta]) -> usize {
+fn map_forward(mut offset: usize, edits: &[EditDelta], after: bool) -> usize {
     for edit in edits {
-        if offset <= edit.start {
-            continue;
-        }
-        let old_end = edit.start + edit.old_len;
-        if offset >= old_end {
-            offset = offset - edit.old_len + edit.new_len;
-        } else {
-            offset = edit.start + edit.new_len;
-        }
-    }
-    offset
-}
-
-fn map_forward_end(mut offset: usize, edits: &[EditDelta]) -> usize {
-    for edit in edits {
-        if offset <= edit.start {
-            continue;
-        }
-        let old_end = edit.start + edit.old_len;
-        if offset >= old_end {
-            offset = offset - edit.old_len + edit.new_len;
-        } else {
-            offset = edit.start;
+        if offset > edit.start {
+            offset = if offset >= edit.start + edit.old_len {
+                offset - edit.old_len + edit.new_len
+            } else if after {
+                edit.start + edit.new_len
+            } else {
+                edit.start
+            };
         }
     }
     offset
@@ -161,27 +157,31 @@ mod tests {
 
     #[test]
     fn optimistic_edit_shifting_keeps_tokens_aligned_before_reparse() {
-        let original = "fn main() {\n    let x = 42;\n}";
         let mut syntax = EditorSyntax::new();
-        syntax.install(DocumentHighlights::parse(original, "rust"), Vec::new());
-        let theme = HighlightTheme::default_dark();
-
-        // Insert "    " at start of line 1 (offset 12) before background reparse lands.
+        syntax.install(
+            DocumentHighlights::parse("fn main() {\n    let x = 42;\n}", "rust"),
+            Vec::new(),
+        );
         syntax.record_delta(EditDelta {
             start: 12,
             old_len: 0,
             new_len: 4,
+            start_line: 1,
+            old_end_line: 1,
+            new_end_line: 1,
         });
-        let edited_line = "        let x = 42;";
-        let spans = syntax.line_styles(12, edited_line, &theme);
+        let edited = "        let x = 42;";
+        let doc_styles =
+            syntax.range_styles(12, 12 + edited.len(), &HighlightTheme::default_dark());
+        let spans = EditorSyntax::slice_line_styles(&doc_styles, 12, edited);
         let let_span = spans
             .iter()
-            .find(|(r, _)| &edited_line[r.clone()] == "let")
-            .expect("`let` stays highlighted after prefix insertion");
+            .find(|(r, _)| &edited[r.clone()] == "let")
+            .unwrap();
         let num_span = spans
             .iter()
-            .find(|(r, _)| &edited_line[r.clone()] == "42")
-            .expect("`42` stays highlighted after prefix insertion");
+            .find(|(r, _)| &edited[r.clone()] == "42")
+            .unwrap();
         assert_ne!(let_span.1, num_span.1);
     }
 }

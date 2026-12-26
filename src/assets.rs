@@ -5,172 +5,94 @@ use std::sync::{LazyLock, OnceLock};
 
 use gpui::{AssetSource, Result, SharedString};
 
-const ICONS: [(&str, &[u8]); 52] = [
-    (
-        "arrow-down.svg",
-        include_bytes!("../assets/icons/arrow-down.svg"),
-    ),
-    (
-        "folder-open.svg",
-        include_bytes!("../assets/icons/folder-open.svg"),
-    ),
-    ("files.svg", include_bytes!("../assets/icons/files.svg")),
-    (
-        "file-code.svg",
-        include_bytes!("../assets/icons/file-code.svg"),
-    ),
-    (
-        "collapse-all.svg",
-        include_bytes!("../assets/icons/collapse-all.svg"),
-    ),
-    (
-        "agent-diamond.svg",
-        include_bytes!("../assets/icons/agent-diamond.svg"),
-    ),
-    (
-        "agent-nodes.svg",
-        include_bytes!("../assets/icons/agent-nodes.svg"),
-    ),
-    (
-        "agent-ring.svg",
-        include_bytes!("../assets/icons/agent-ring.svg"),
-    ),
-    (
-        "agent-tiles.svg",
-        include_bytes!("../assets/icons/agent-tiles.svg"),
-    ),
-    (
-        "arrow-up.svg",
-        include_bytes!("../assets/icons/arrow-up.svg"),
-    ),
-    ("branch.svg", include_bytes!("../assets/icons/branch.svg")),
-    (
-        "case-sensitive.svg",
-        include_bytes!("../assets/icons/case-sensitive.svg"),
-    ),
-    ("check.svg", include_bytes!("../assets/icons/check.svg")),
-    (
-        "checklist.svg",
-        include_bytes!("../assets/icons/checklist.svg"),
-    ),
-    (
-        "chevron-down.svg",
-        include_bytes!("../assets/icons/chevron-down.svg"),
-    ),
-    (
-        "chevron-left.svg",
-        include_bytes!("../assets/icons/chevron-left.svg"),
-    ),
-    (
-        "chevron-right.svg",
-        include_bytes!("../assets/icons/chevron-right.svg"),
-    ),
-    (
-        "chevron-up.svg",
-        include_bytes!("../assets/icons/chevron-up.svg"),
-    ),
-    (
-        "circle-x.svg",
-        include_bytes!("../assets/icons/circle-x.svg"),
-    ),
-    ("close.svg", include_bytes!("../assets/icons/close.svg")),
-    ("cog.svg", include_bytes!("../assets/icons/cog.svg")),
-    ("diff.svg", include_bytes!("../assets/icons/diff.svg")),
-    ("expand.svg", include_bytes!("../assets/icons/expand.svg")),
-    (
-        "external.svg",
-        include_bytes!("../assets/icons/external.svg"),
-    ),
-    ("file.svg", include_bytes!("../assets/icons/file.svg")),
-    ("folder.svg", include_bytes!("../assets/icons/folder.svg")),
-    ("image.svg", include_bytes!("../assets/icons/image.svg")),
-    ("info.svg", include_bytes!("../assets/icons/info.svg")),
-    (
-        "inspector.svg",
-        include_bytes!("../assets/icons/inspector.svg"),
-    ),
-    ("link.svg", include_bytes!("../assets/icons/link.svg")),
-    ("minus.svg", include_bytes!("../assets/icons/minus.svg")),
-    ("moon.svg", include_bytes!("../assets/icons/moon.svg")),
-    (
-        "overflow.svg",
-        include_bytes!("../assets/icons/overflow.svg"),
-    ),
-    (
-        "paperclip.svg",
-        include_bytes!("../assets/icons/paperclip.svg"),
-    ),
-    ("pencil.svg", include_bytes!("../assets/icons/pencil.svg")),
-    ("plus.svg", include_bytes!("../assets/icons/plus.svg")),
-    (
-        "projects.svg",
-        include_bytes!("../assets/icons/projects.svg"),
-    ),
-    (
-        "queue-return.svg",
-        include_bytes!("../assets/icons/queue-return.svg"),
-    ),
-    ("history.svg", include_bytes!("../assets/icons/history.svg")),
-    ("refresh.svg", include_bytes!("../assets/icons/refresh.svg")),
-    ("replace.svg", include_bytes!("../assets/icons/replace.svg")),
-    ("search.svg", include_bytes!("../assets/icons/search.svg")),
-    (
-        "sessions.svg",
-        include_bytes!("../assets/icons/sessions.svg"),
-    ),
-    ("sidebar.svg", include_bytes!("../assets/icons/sidebar.svg")),
-    (
-        "stop-square.svg",
-        include_bytes!("../assets/icons/stop-square.svg"),
-    ),
-    ("sun.svg", include_bytes!("../assets/icons/sun.svg")),
-    (
-        "terminal.svg",
-        include_bytes!("../assets/icons/terminal.svg"),
-    ),
-    ("trash.svg", include_bytes!("../assets/icons/trash.svg")),
-    ("undo.svg", include_bytes!("../assets/icons/undo.svg")),
-    (
-        "window-close.svg",
-        include_bytes!("../assets/icons/window-close.svg"),
-    ),
-    (
-        "window-max.svg",
-        include_bytes!("../assets/icons/window-max.svg"),
-    ),
-    (
-        "window-min.svg",
-        include_bytes!("../assets/icons/window-min.svg"),
-    ),
-];
+macro_rules! icons {
+    ($($name:literal),* $(,)?) => {
+        const ICONS: &[(&str, &[u8])] = &[
+            $(($name, include_bytes!(concat!("../assets/icons/", $name))),)*
+        ];
+    };
+}
 
-static ICON_MAP: LazyLock<HashMap<&'static str, &'static [u8]>> =
-    LazyLock::new(|| ICONS.into_iter().collect());
+// Kept in strict ASCII ascending order for binary_search_by_key (verified by test).
+icons!(
+    "agent-diamond.svg",
+    "agent-nodes.svg",
+    "agent-ring.svg",
+    "agent-tiles.svg",
+    "arrow-down.svg",
+    "arrow-up.svg",
+    "branch.svg",
+    "case-sensitive.svg",
+    "check.svg",
+    "checklist.svg",
+    "chevron-down.svg",
+    "chevron-left.svg",
+    "chevron-right.svg",
+    "chevron-up.svg",
+    "circle-x.svg",
+    "close.svg",
+    "cog.svg",
+    "collapse-all.svg",
+    "diff.svg",
+    "expand.svg",
+    "external.svg",
+    "file-code.svg",
+    "file.svg",
+    "files.svg",
+    "folder-open.svg",
+    "folder.svg",
+    "history.svg",
+    "image.svg",
+    "info.svg",
+    "inspector.svg",
+    "link.svg",
+    "minus.svg",
+    "moon.svg",
+    "overflow.svg",
+    "paperclip.svg",
+    "pencil.svg",
+    "plus.svg",
+    "projects.svg",
+    "queue-return.svg",
+    "refresh.svg",
+    "replace.svg",
+    "search.svg",
+    "sessions.svg",
+    "sidebar.svg",
+    "stop-square.svg",
+    "sun.svg",
+    "terminal.svg",
+    "trash.svg",
+    "undo.svg",
+    "window-close.svg",
+    "window-max.svg",
+    "window-min.svg",
+);
 
 pub(crate) struct Assets;
 
 #[derive(serde::Deserialize)]
-struct RawDirIcon {
+struct DirPaths {
     collapsed: Option<String>,
     expanded: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
-struct RawFileIcon {
+struct FileIcon {
     path: String,
 }
 
 #[derive(serde::Deserialize)]
 struct RawTheme {
-    directory_icons: RawDirIcon,
+    directory_icons: DirPaths,
     #[serde(default)]
-    named_directory_icons: HashMap<String, RawDirIcon>,
+    named_directory_icons: HashMap<String, DirPaths>,
     #[serde(default)]
     file_stems: HashMap<String, String>,
     #[serde(default)]
     file_suffixes: HashMap<String, String>,
     #[serde(default)]
-    file_icons: HashMap<String, RawFileIcon>,
+    file_icons: HashMap<String, FileIcon>,
 }
 
 #[derive(serde::Deserialize)]
@@ -179,154 +101,159 @@ struct RawBundle {
     icons: HashMap<String, String>,
 }
 
-/// Pre-formatted asset paths so `project_icon` performs zero allocations per render.
-struct IconPair {
-    light: SharedString,
-    dark: SharedString,
-}
-
-impl IconPair {
-    fn from_raw(icon: &str) -> Self {
-        Self {
-            light: format!("catppuccin/{icon}").into(),
-            dark: format!("catppuccin-dark/{icon}").into(),
-        }
-    }
-
-    fn resolve(&self, is_dark: bool) -> SharedString {
-        if is_dark {
-            self.dark.clone()
-        } else {
-            self.light.clone()
-        }
-    }
-}
-
-struct DirIcons {
-    collapsed: Option<IconPair>,
-    expanded: Option<IconPair>,
-}
-
-impl DirIcons {
-    fn from_raw(raw: RawDirIcon) -> Self {
-        Self {
-            collapsed: raw.collapsed.as_deref().map(IconPair::from_raw),
-            expanded: raw.expanded.as_deref().map(IconPair::from_raw),
-        }
-    }
-
-    fn get(&self, expanded: bool) -> Option<&IconPair> {
-        if expanded {
-            self.expanded.as_ref()
-        } else {
-            self.collapsed.as_ref()
-        }
-    }
+/// Lazily caches formatted asset paths and remapped dark SVGs only for icons actually rendered.
+struct CachedIcon {
+    light_svg: String,
+    dark_svg: OnceLock<String>,
+    light_path: OnceLock<SharedString>,
+    dark_path: OnceLock<SharedString>,
 }
 
 struct CatppuccinStore {
-    default_dir: DirIcons,
-    named_dirs: HashMap<String, DirIcons>,
-    file_stems: HashMap<String, String>,
-    file_suffixes: HashMap<String, String>,
-    file_icons: HashMap<String, IconPair>,
-    /// Light SVG paired with a lazily remapped dark SVG so only visible icons are remapped.
-    icons: HashMap<String, (String, OnceLock<String>)>,
+    theme: RawTheme,
+    icons: HashMap<String, CachedIcon>,
 }
 
 static CATPPUCCIN: LazyLock<CatppuccinStore> = LazyLock::new(|| {
     let raw: RawBundle = serde_json::from_str(include_str!("../assets/catppuccin/latte.json"))
         .expect("bundled Catppuccin icon data must be valid");
+    let icons = raw
+        .icons
+        .into_iter()
+        .map(|(k, light_svg)| {
+            (
+                k,
+                CachedIcon {
+                    light_svg,
+                    dark_svg: OnceLock::new(),
+                    light_path: OnceLock::new(),
+                    dark_path: OnceLock::new(),
+                },
+            )
+        })
+        .collect();
     CatppuccinStore {
-        default_dir: DirIcons::from_raw(raw.theme.directory_icons),
-        named_dirs: raw
-            .theme
-            .named_directory_icons
-            .into_iter()
-            .map(|(k, v)| (k, DirIcons::from_raw(v)))
-            .collect(),
-        file_stems: raw.theme.file_stems,
-        file_suffixes: raw.theme.file_suffixes,
-        file_icons: raw
-            .theme
-            .file_icons
-            .into_iter()
-            .map(|(k, v)| (k, IconPair::from_raw(&v.path)))
-            .collect(),
-        icons: raw
-            .icons
-            .into_iter()
-            .map(|(k, v)| (k, (v, OnceLock::new())))
-            .collect(),
+        theme: raw.theme,
+        icons,
     }
 });
 
-// Latte outlines are dark (`#4c4f69`). Remap those neutrals so the same
-// accent-colored glyphs stay visible on dark surfaces.
+/// Single-pass neutral outline remapping for Latte SVGs on dark surfaces.
 fn remap_latte_for_dark(svg: &str) -> String {
-    svg.replace("#4c4f69", "#c6c6c6")
-        .replace("#4C4F69", "#c6c6c6")
-        .replace("#8c8fa1", "#9a9a9a")
-        .replace("#8C8FA1", "#9a9a9a")
+    let bytes = svg.as_bytes();
+    let mut out = String::with_capacity(svg.len());
+    let mut i = 0;
+    let mut last = 0;
+    while i + 7 <= bytes.len() {
+        if bytes[i] == b'#' {
+            let hex = &bytes[i + 1..i + 7];
+            let replacement = if hex.eq_ignore_ascii_case(b"4c4f69") {
+                Some("#c6c6c6")
+            } else if hex.eq_ignore_ascii_case(b"8c8fa1") {
+                Some("#9a9a9a")
+            } else {
+                None
+            };
+            if let Some(rep) = replacement {
+                out.push_str(&svg[last..i]);
+                out.push_str(rep);
+                i += 7;
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if last == 0 {
+        return svg.to_owned();
+    }
+    out.push_str(&svg[last..]);
+    out
 }
 
 pub(crate) fn project_icon(path: &Path, directory: bool, expanded: bool) -> SharedString {
     let store = &*CATPPUCCIN;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    let pair = if directory {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let icon_key: Option<&str> = if directory {
+        fn pick(d: &DirPaths, expanded: bool) -> Option<&str> {
+            if expanded {
+                d.expanded.as_deref()
+            } else {
+                d.collapsed.as_deref()
+            }
+        }
         store
-            .named_dirs
+            .theme
+            .named_directory_icons
             .get(name)
-            .and_then(|dir| dir.get(expanded))
-            .or_else(|| store.default_dir.get(expanded))
+            .and_then(|d| pick(d, expanded))
+            .or_else(|| pick(&store.theme.directory_icons, expanded))
     } else {
-        let stem = path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .unwrap_or(name);
+        let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or(name);
         let mut key = store
+            .theme
             .file_stems
             .get(name)
-            .or_else(|| store.file_stems.get(stem));
+            .or_else(|| store.theme.file_stems.get(stem));
         let mut suffix = name;
         while key.is_none() {
-            key = store.file_suffixes.get(suffix);
+            key = store.theme.file_suffixes.get(suffix);
             let Some((_, rest)) = suffix.split_once('.') else {
                 break;
             };
             suffix = rest;
         }
-        key.and_then(|key| store.file_icons.get(key))
+        key.and_then(|k| store.theme.file_icons.get(k))
+            .map(|f| f.path.as_str())
     };
-    pair.map(|pair| pair.resolve(crate::theme::appearance().is_dark()))
-        .unwrap_or_else(|| SharedString::new_static("icons/file.svg"))
+    let Some(icon_key) = icon_key else {
+        return SharedString::new_static("icons/file.svg");
+    };
+    let Some(entry) = store.icons.get(icon_key) else {
+        return SharedString::new_static("icons/file.svg");
+    };
+    if crate::theme::appearance().is_dark() {
+        entry
+            .dark_path
+            .get_or_init(|| format!("catppuccin-dark/{icon_key}").into())
+            .clone()
+    } else {
+        entry
+            .light_path
+            .get_or_init(|| format!("catppuccin/{icon_key}").into())
+            .clone()
+    }
 }
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some(path) = path.strip_prefix("catppuccin-dark/") {
-            return Ok(CATPPUCCIN.icons.get(path).map(|(light, dark)| {
-                Cow::Borrowed(dark.get_or_init(|| remap_latte_for_dark(light)).as_bytes())
+        if let Some(key) = path.strip_prefix("catppuccin-dark/") {
+            return Ok(CATPPUCCIN.icons.get(key).map(|e| {
+                Cow::Borrowed(
+                    e.dark_svg
+                        .get_or_init(|| remap_latte_for_dark(&e.light_svg))
+                        .as_bytes(),
+                )
             }));
         }
-        if let Some(path) = path.strip_prefix("catppuccin/") {
+        if let Some(key) = path.strip_prefix("catppuccin/") {
             return Ok(CATPPUCCIN
                 .icons
-                .get(path)
-                .map(|(light, _)| Cow::Borrowed(light.as_bytes())));
+                .get(key)
+                .map(|e| Cow::Borrowed(e.light_svg.as_bytes())));
         }
         Ok(path
             .strip_prefix("icons/")
-            .and_then(|name| ICON_MAP.get(name).copied())
-            .map(Cow::Borrowed))
+            .and_then(|name| ICONS.binary_search_by_key(&name, |&(k, _)| k).ok())
+            .map(|idx| Cow::Borrowed(ICONS[idx].1)))
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         Ok(if path == "icons" {
-            ICONS.iter().map(|(name, _)| (*name).into()).collect()
+            ICONS
+                .iter()
+                .map(|&(name, _)| SharedString::new_static(name))
+                .collect()
         } else {
             Vec::new()
         })
@@ -340,15 +267,18 @@ mod tests {
 
     #[test]
     fn every_ui_icon_is_bundled() {
+        assert!(
+            ICONS.windows(2).all(|w| w[0].0 < w[1].0),
+            "ICONS must stay sorted"
+        );
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icons");
         let sources: BTreeSet<_> = std::fs::read_dir(directory)
             .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|extension| extension == "svg"))
-            .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "svg"))
+            .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
             .collect();
         let bundled: BTreeSet<_> = ICONS.iter().map(|(name, _)| (*name).to_owned()).collect();
-        assert_eq!(bundled.len(), ICONS.len(), "duplicate icon names");
         assert_eq!(sources, bundled, "the asset bundle must include every SVG");
         for name in bundled {
             assert!(Assets.load(&format!("icons/{name}")).unwrap().is_some());

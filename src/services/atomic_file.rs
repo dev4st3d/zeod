@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
@@ -16,7 +16,6 @@ struct TemporaryFile(PathBuf);
 
 impl Drop for TemporaryFile {
     fn drop(&mut self) {
-        // Never remove the destination, even when a Windows reader denies rename.
         let _ = fs::remove_file(&self.0);
     }
 }
@@ -56,8 +55,6 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    // std::fs::rename replaces an existing file on Windows and Unix. On failure
-    // leave it untouched, rather than unlinking it and attempting a second move.
     fs::rename(&temporary.0, path)?;
     Ok(())
 }
@@ -87,53 +84,71 @@ pub(crate) fn save_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> 
     write(path, &bytes)
 }
 
+#[derive(Deserialize, Serialize)]
+struct Versioned<T> {
+    version: u32,
+    #[serde(flatten)]
+    data: T,
+}
+
+/// Read a `{ "version": N, ... }` JSON document, validating its schema version.
+pub(crate) fn load_versioned_json<T: DeserializeOwned>(
+    path: &Path,
+    expected_version: u32,
+    unsupported_message: &str,
+) -> io::Result<Option<T>> {
+    let Some(stored) = load_json::<Versioned<T>>(path)? else {
+        return Ok(None);
+    };
+    if stored.version != expected_version {
+        return Err(invalid_data(unsupported_message));
+    }
+    Ok(Some(stored.data))
+}
+
+/// Write a `{ "version": N, ... }` JSON document atomically.
+pub(crate) fn save_versioned_json<T: Serialize>(
+    path: &Path,
+    version: u32,
+    data: &T,
+) -> io::Result<()> {
+    save_json(path, &Versioned { version, data })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn directory(label: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "zeod-atomic-{label}-{}-{}",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed),
-        ));
-        fs::create_dir_all(&root).unwrap();
-        root
-    }
+    use crate::services::test_support::TestDir;
 
     #[test]
     fn replacement_is_complete_and_leaves_no_temporary_file() {
-        let root = directory("replace");
+        let root = TestDir::new("atomic-replace");
         let path = root.join("settings.json");
         write(&path, b"old").unwrap();
         write(&path, b"new and longer").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new and longer");
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
-        fs::remove_dir_all(root).unwrap();
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
     }
 
     #[test]
     fn failed_replacement_does_not_destroy_existing_destination() {
-        let root = directory("failure");
+        let root = TestDir::new("atomic-failure");
         let path = root.join("occupied");
         fs::create_dir(&path).unwrap();
         fs::write(path.join("valuable"), b"keep").unwrap();
         assert!(write(&path, b"replacement").is_err());
         assert_eq!(fs::read(path.join("valuable")).unwrap(), b"keep");
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
-        fs::remove_dir_all(root).unwrap();
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
     }
 
     #[test]
     fn concurrent_writes_never_share_a_temporary_name() {
-        let root = directory("concurrent");
+        let root = TestDir::new("atomic-concurrent");
         let path = root.join("projects.json");
         std::thread::scope(|scope| {
             for value in 0..8_u8 {
                 let path = &path;
                 scope.spawn(move || {
-                    // A Windows sharing violation may reject a concurrent move;
-                    // any successful destination must still be one whole write.
                     let _ = write(path, &vec![value; 16_384]);
                 });
             }
@@ -141,7 +156,6 @@ mod tests {
         let bytes = fs::read(&path).unwrap();
         assert_eq!(bytes.len(), 16_384);
         assert!(bytes.iter().all(|byte| *byte == bytes[0]));
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
-        fs::remove_dir_all(root).unwrap();
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
     }
 }

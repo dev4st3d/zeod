@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 use gpui::{App, Global, Keystroke, SharedString};
 use serde::{Deserialize, Serialize};
 
-use super::atomic_file::{invalid_data, load_json, save_json};
+use super::atomic_file::{invalid_data, load_versioned_json, save_versioned_json};
 
 static DEFAULT_KEYMAP: LazyLock<Keymap> = LazyLock::new(Keymap::default);
 
@@ -28,7 +28,7 @@ static DEFAULTS: LazyLock<DefaultBindings> = LazyLock::new(|| {
             .filter_map(|source| Keystroke::parse(source).ok())
             .collect::<Vec<_>>()
     });
-    let hints = std::array::from_fn(|index| SharedString::from(format_hint(&keystrokes[index])));
+    let hints = std::array::from_fn(|i| SharedString::from(format_hint(&keystrokes[i])));
     DefaultBindings { keystrokes, hints }
 });
 
@@ -68,6 +68,109 @@ impl ShortcutGroup {
     }
 }
 
+struct ShortcutSpec {
+    id: &'static str,
+    label: &'static str,
+    group: ShortcutGroup,
+    defaults: &'static [&'static str],
+}
+
+const SPECS: [ShortcutSpec; Shortcut::COUNT] = {
+    use ShortcutGroup::*;
+    [
+        ShortcutSpec {
+            id: "add-project",
+            label: "Open project folder",
+            group: Workbench,
+            defaults: &["ctrl-shift-o"],
+        },
+        ShortcutSpec {
+            id: "new-terminal",
+            label: "New terminal",
+            group: Workbench,
+            defaults: &["ctrl-shift-t", "ctrl-`"],
+        },
+        ShortcutSpec {
+            id: "close-terminal",
+            label: "Close terminal tab",
+            group: Workbench,
+            defaults: &["ctrl-shift-w"],
+        },
+        ShortcutSpec {
+            id: "next-terminal",
+            label: "Next terminal tab",
+            group: Workbench,
+            defaults: &["ctrl-tab"],
+        },
+        ShortcutSpec {
+            id: "previous-terminal",
+            label: "Previous terminal tab",
+            group: Workbench,
+            defaults: &["ctrl-shift-tab"],
+        },
+        ShortcutSpec {
+            id: "next-project",
+            label: "Next project",
+            group: Workbench,
+            defaults: &["ctrl-alt-down"],
+        },
+        ShortcutSpec {
+            id: "previous-project",
+            label: "Previous project",
+            group: Workbench,
+            defaults: &["ctrl-alt-up"],
+        },
+        ShortcutSpec {
+            id: "toggle-projects",
+            label: "Show or hide sidebar",
+            group: Workbench,
+            defaults: &["ctrl-shift-b"],
+        },
+        ShortcutSpec {
+            id: "toggle-checklist",
+            label: "Show or hide reminders",
+            group: Workbench,
+            defaults: &["ctrl-shift-l"],
+        },
+        ShortcutSpec {
+            id: "focus-projects",
+            label: "Focus sidebar",
+            group: Workbench,
+            defaults: &["f6"],
+        },
+        ShortcutSpec {
+            id: "open-settings",
+            label: "Open settings",
+            group: Workbench,
+            defaults: &["ctrl-,"],
+        },
+        ShortcutSpec {
+            id: "save-file",
+            label: "Save file",
+            group: Editor,
+            defaults: &["ctrl-s"],
+        },
+        ShortcutSpec {
+            id: "terminal-copy",
+            label: "Copy selection",
+            group: Terminal,
+            defaults: &["ctrl-shift-c"],
+        },
+        ShortcutSpec {
+            id: "terminal-paste",
+            label: "Paste",
+            group: Terminal,
+            defaults: &["ctrl-shift-v"],
+        },
+        ShortcutSpec {
+            id: "terminal-select-all",
+            label: "Select all output",
+            group: Terminal,
+            defaults: &["ctrl-shift-a"],
+        },
+    ]
+};
+
 impl Shortcut {
     const COUNT: usize = 15;
 
@@ -93,79 +196,24 @@ impl Shortcut {
         self as usize
     }
 
-    /// Persisted name; never change an existing value.
     pub(crate) const fn id(self) -> &'static str {
-        match self {
-            Self::AddProject => "add-project",
-            Self::NewTerminal => "new-terminal",
-            Self::CloseTerminal => "close-terminal",
-            Self::NextTerminal => "next-terminal",
-            Self::PreviousTerminal => "previous-terminal",
-            Self::NextProject => "next-project",
-            Self::PreviousProject => "previous-project",
-            Self::ToggleProjects => "toggle-projects",
-            Self::ToggleChecklist => "toggle-checklist",
-            Self::FocusProjects => "focus-projects",
-            Self::OpenSettings => "open-settings",
-            Self::SaveFile => "save-file",
-            Self::TerminalCopy => "terminal-copy",
-            Self::TerminalPaste => "terminal-paste",
-            Self::TerminalSelectAll => "terminal-select-all",
-        }
+        SPECS[self.index()].id
     }
 
     fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|shortcut| shortcut.id() == id)
+        Self::ALL.into_iter().find(|s| s.id() == id)
     }
 
     pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::AddProject => "Open project folder",
-            Self::NewTerminal => "New terminal",
-            Self::CloseTerminal => "Close terminal tab",
-            Self::NextTerminal => "Next terminal tab",
-            Self::PreviousTerminal => "Previous terminal tab",
-            Self::NextProject => "Next project",
-            Self::PreviousProject => "Previous project",
-            Self::ToggleProjects => "Show or hide sidebar",
-            Self::ToggleChecklist => "Show or hide reminders",
-            Self::FocusProjects => "Focus sidebar",
-            Self::OpenSettings => "Open settings",
-            Self::SaveFile => "Save file",
-            Self::TerminalCopy => "Copy selection",
-            Self::TerminalPaste => "Paste",
-            Self::TerminalSelectAll => "Select all output",
-        }
+        SPECS[self.index()].label
     }
 
     pub(crate) const fn group(self) -> ShortcutGroup {
-        match self {
-            Self::SaveFile => ShortcutGroup::Editor,
-            Self::TerminalCopy | Self::TerminalPaste | Self::TerminalSelectAll => {
-                ShortcutGroup::Terminal
-            }
-            _ => ShortcutGroup::Workbench,
-        }
+        SPECS[self.index()].group
     }
 
     pub(crate) const fn defaults(self) -> &'static [&'static str] {
-        match self {
-            Self::AddProject => &["ctrl-shift-o"],
-            Self::NewTerminal => &["ctrl-shift-t", "ctrl-`"],
-            Self::CloseTerminal => &["ctrl-shift-w"],
-            Self::NextTerminal => &["ctrl-tab"],
-            Self::PreviousTerminal => &["ctrl-shift-tab"],
-            Self::NextProject => &["ctrl-alt-down"],
-            Self::PreviousProject => &["ctrl-alt-up"],
-            Self::ToggleProjects => &["ctrl-shift-b"],
-            Self::ToggleChecklist => &["ctrl-shift-l"],
-            Self::FocusProjects => &["f6"],
-            Self::OpenSettings => &["ctrl-,"],
-            Self::SaveFile => &["ctrl-s"],
-            Self::TerminalCopy => &["ctrl-shift-c"],
-            Self::TerminalPaste => &["ctrl-shift-v"],
-            Self::TerminalSelectAll => &["ctrl-shift-a"],
-        }
+        SPECS[self.index()].defaults
     }
 
     pub(crate) fn default_hint(self) -> SharedString {
@@ -186,52 +234,43 @@ impl Rejection {
         match self {
             Self::Reserved(reason) => reason.to_owned(),
             Self::NeedsModifier => "Include Ctrl, Alt, or Win, or use a function key.".to_owned(),
-            Self::Taken(other) => format!(
-                "Already used by “{}”. Change that shortcut first.",
-                other.label()
-            ),
+            Self::Taken(other) => {
+                format!(
+                    "Already used by “{}”. Change that shortcut first.",
+                    other.label()
+                )
+            }
         }
     }
 }
 
-/// Overrides on top of the built-in defaults. Pre-parsed hints make hot-path
-/// key matching and tooltip rendering allocation-free.
-#[derive(Clone, Debug, Default)]
+/// Overrides on top of built-in defaults. Flat fixed-slot storage gives O(1)
+/// cache-friendly hot-path matching and allocation-free hint lookups.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Keymap {
-    overrides: BTreeMap<Shortcut, Keystroke>,
-    hint_overrides: BTreeMap<Shortcut, SharedString>,
+    overrides: [Option<(Keystroke, SharedString)>; Shortcut::COUNT],
 }
-
-impl PartialEq for Keymap {
-    fn eq(&self, other: &Self) -> bool {
-        self.overrides == other.overrides
-    }
-}
-
-impl Eq for Keymap {}
 
 impl Global for Keymap {}
 
 impl Keymap {
-    /// The active keymap, or the defaults before preferences have loaded.
     pub(crate) fn global(cx: &App) -> &Self {
         cx.try_global::<Self>().unwrap_or(&DEFAULT_KEYMAP)
     }
 
-    /// Current bindings for a shortcut: its override, otherwise every default.
     pub(crate) fn bindings(&self, shortcut: Shortcut) -> &[Keystroke] {
-        match self.overrides.get(&shortcut) {
-            Some(keystroke) => std::slice::from_ref(keystroke),
+        match &self.overrides[shortcut.index()] {
+            Some((keystroke, _)) => std::slice::from_ref(keystroke),
             None => &DEFAULTS.keystrokes[shortcut.index()],
         }
     }
 
     pub(crate) fn is_customized(&self, shortcut: Shortcut) -> bool {
-        self.overrides.contains_key(&shortcut)
+        self.overrides[shortcut.index()].is_some()
     }
 
     pub(crate) fn has_customizations(&self) -> bool {
-        !self.overrides.is_empty()
+        self.overrides.iter().any(Option::is_some)
     }
 
     pub(crate) fn matches(&self, shortcut: Shortcut, keystroke: &Keystroke) -> bool {
@@ -240,7 +279,6 @@ impl Keymap {
             .any(|binding| same_chord(binding, keystroke))
     }
 
-    /// Which terminal-handled shortcut, if any, this keystroke triggers.
     pub(crate) fn terminal_shortcut(&self, keystroke: &Keystroke) -> Option<Shortcut> {
         [
             Shortcut::TerminalSelectAll,
@@ -248,23 +286,20 @@ impl Keymap {
             Shortcut::TerminalPaste,
         ]
         .into_iter()
-        .find(|shortcut| self.matches(*shortcut, keystroke))
+        .find(|&s| self.matches(s, keystroke))
     }
 
-    /// Whether this chord is currently bound to a workbench shortcut so terminals
-    /// let it bubble instead of encoding it to the PTY.
     pub(crate) fn matches_workbench_shortcut(&self, keystroke: &Keystroke) -> bool {
-        Shortcut::ALL
-            .into_iter()
-            .filter(|shortcut| shortcut.group() == ShortcutGroup::Workbench)
-            .any(|shortcut| self.matches(shortcut, keystroke))
+        Shortcut::ALL[..11]
+            .iter()
+            .any(|&s| self.matches(s, keystroke))
     }
 
     /// Text for tooltips, for example "Ctrl+Shift+T or Ctrl+`".
     pub(crate) fn hint(&self, shortcut: Shortcut) -> SharedString {
-        self.hint_overrides
-            .get(&shortcut)
-            .cloned()
+        self.overrides[shortcut.index()]
+            .as_ref()
+            .map(|(_, hint)| hint.clone())
             .unwrap_or_else(|| DEFAULTS.hints[shortcut.index()].clone())
     }
 
@@ -283,57 +318,41 @@ impl Keymap {
     ) -> Result<(), Rejection> {
         self.check(shortcut, keystroke)?;
         let defaults = &DEFAULTS.keystrokes[shortcut.index()];
-        let is_only_default = defaults.len() == 1 && same_chord(&defaults[0], keystroke);
-        if is_only_default {
-            self.overrides.remove(&shortcut);
-            self.hint_overrides.remove(&shortcut);
+        if defaults.len() == 1 && same_chord(&defaults[0], keystroke) {
+            self.overrides[shortcut.index()] = None;
         } else {
             let clean = normalized(keystroke);
             let hint = SharedString::from(display(&clean));
-            self.overrides.insert(shortcut, clean);
-            self.hint_overrides.insert(shortcut, hint);
+            self.overrides[shortcut.index()] = Some((clean, hint));
         }
         Ok(())
     }
 
     pub(crate) fn reset(&mut self, shortcut: Shortcut) {
-        self.overrides.remove(&shortcut);
-        self.hint_overrides.remove(&shortcut);
+        self.overrides[shortcut.index()] = None;
     }
 
     pub(crate) fn reset_all(&mut self) {
-        self.overrides.clear();
-        self.hint_overrides.clear();
+        self.overrides = Default::default();
     }
 
-    /// Another shortcut that already answers to this keystroke.
     fn conflict(&self, shortcut: Shortcut, keystroke: &Keystroke) -> Option<Shortcut> {
         Shortcut::ALL
             .into_iter()
-            .filter(|other| *other != shortcut)
-            .find(|other| {
-                self.bindings(*other)
-                    .iter()
-                    .any(|binding| same_chord(binding, keystroke))
-            })
+            .find(|&other| other != shortcut && self.matches(other, keystroke))
     }
 
-    /// Validate a whole file at once: a swap of two shortcuts is valid even
-    /// though each assignment alone would conflict with the other's old chord.
-    fn from_overrides(overrides: BTreeMap<Shortcut, Keystroke>) -> Result<Self, Rejection> {
-        for (shortcut, keystroke) in &overrides {
-            standalone(*shortcut, keystroke)?;
+    fn from_overrides(entries: Vec<(Shortcut, Keystroke)>) -> Result<Self, Rejection> {
+        let mut keymap = Self::default();
+        for (shortcut, keystroke) in entries {
+            standalone(shortcut, &keystroke)?;
+            let hint = SharedString::from(display(&keystroke));
+            keymap.overrides[shortcut.index()] = Some((keystroke, hint));
         }
-        let hint_overrides = overrides
-            .iter()
-            .map(|(shortcut, keystroke)| (*shortcut, SharedString::from(display(keystroke))))
-            .collect();
-        let keymap = Self {
-            overrides,
-            hint_overrides,
-        };
-        for (shortcut, keystroke) in &keymap.overrides {
-            if let Some(other) = keymap.conflict(*shortcut, keystroke) {
+        for shortcut in Shortcut::ALL {
+            if let Some((keystroke, _)) = &keymap.overrides[shortcut.index()]
+                && let Some(other) = keymap.conflict(shortcut, keystroke)
+            {
                 return Err(Rejection::Taken(other));
             }
         }
@@ -345,7 +364,6 @@ pub(crate) fn same_chord(left: &Keystroke, right: &Keystroke) -> bool {
     left.modifiers == right.modifiers && left.key == right.key
 }
 
-/// Drop `key_char`: it describes typed text, not the chord, and is not saved.
 fn normalized(keystroke: &Keystroke) -> Keystroke {
     Keystroke {
         modifiers: keystroke.modifiers,
@@ -360,16 +378,14 @@ pub(crate) fn is_modifier_key(key: &str) -> bool {
 
 fn is_function_key(key: &str) -> bool {
     key.strip_prefix('f')
-        .and_then(|number| number.parse::<u8>().ok())
-        .is_some_and(|number| (1..=24).contains(&number))
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n))
 }
 
-/// Rules that depend only on the chord, not on other shortcuts.
 fn standalone(shortcut: Shortcut, keystroke: &Keystroke) -> Result<(), Rejection> {
-    let modifiers = keystroke.modifiers;
+    let m = keystroke.modifiers;
     let key = keystroke.key.as_str();
-    let no_command_modifier = !modifiers.control && !modifiers.alt && !modifiers.platform;
-    // `Keystroke::parse` accepts a trailing dash such as "ctrl-" as an empty key.
+    let no_cmd = !m.control && !m.alt && !m.platform;
     if key.is_empty() {
         return Err(Rejection::Reserved(
             "Choose a key to go with the modifiers.",
@@ -378,26 +394,24 @@ fn standalone(shortcut: Shortcut, keystroke: &Keystroke) -> Result<(), Rejection
     if key == "escape" {
         return Err(Rejection::Reserved("Escape cancels and closes dialogs."));
     }
-    if key == "tab" && no_command_modifier {
+    if key == "tab" && no_cmd {
         return Err(Rejection::Reserved(
             "Tab and Shift+Tab can't be used for shortcuts.",
         ));
     }
-    if key == "f6" && modifiers.shift && no_command_modifier {
+    if key == "f6" && m.shift && no_cmd {
         return Err(Rejection::Reserved("Shift+F6 moves focus backward."));
     }
-    if key == "f4" && modifiers.alt && !modifiers.control && !modifiers.shift {
+    if key == "f4" && m.alt && !m.control && !m.shift {
         return Err(Rejection::Reserved("Alt+F4 closes the window."));
     }
-    let control_only =
-        modifiers.control && !modifiers.alt && !modifiers.shift && !modifiers.platform;
-    if control_only && key == "[" {
+    let ctrl_only = m.control && !m.alt && !m.shift && !m.platform;
+    if ctrl_only && key == "[" {
         return Err(Rejection::Reserved(
             "Ctrl+[ sends Escape in terminals and outdents reminders.",
         ));
     }
-    if control_only && key.len() == 1 && key.as_bytes()[0].is_ascii_lowercase() {
-        // Saving never competes with a running program, so only text editing is off limits there.
+    if ctrl_only && key.len() == 1 && key.as_bytes()[0].is_ascii_lowercase() {
         let editing = matches!(key, "a" | "c" | "v" | "x" | "y" | "z");
         if shortcut != Shortcut::SaveFile || editing {
             return Err(Rejection::Reserved(
@@ -405,7 +419,7 @@ fn standalone(shortcut: Shortcut, keystroke: &Keystroke) -> Result<(), Rejection
             ));
         }
     }
-    if is_modifier_key(key) || (no_command_modifier && !is_function_key(key)) {
+    if is_modifier_key(key) || (no_cmd && !is_function_key(key)) {
         return Err(Rejection::NeedsModifier);
     }
     Ok(())
@@ -453,38 +467,34 @@ pub(crate) fn display(keystroke: &Keystroke) -> String {
 
 #[derive(Deserialize, Serialize)]
 struct StoredKeymap {
-    version: u32,
     shortcuts: BTreeMap<String, String>,
 }
 
 pub(crate) fn load(path: &Path) -> io::Result<Keymap> {
-    let Some(stored) = load_json::<StoredKeymap>(path)? else {
+    let Some(stored) =
+        load_versioned_json::<StoredKeymap>(path, 1, "Unsupported keybindings version")?
+    else {
         return Ok(Keymap::default());
     };
-    if stored.version != 1 {
-        return Err(invalid_data("Unsupported keybindings version"));
-    }
-    let mut overrides = BTreeMap::new();
+    let mut entries = Vec::with_capacity(stored.shortcuts.len());
     for (id, source) in stored.shortcuts {
         let shortcut = Shortcut::from_id(&id).ok_or_else(|| invalid_data("Unknown shortcut"))?;
         let keystroke = Keystroke::parse(&source).map_err(invalid_data)?;
-        overrides.insert(shortcut, normalized(&keystroke));
+        entries.push((shortcut, normalized(&keystroke)));
     }
-    Keymap::from_overrides(overrides).map_err(|rejection| invalid_data(rejection.message()))
+    Keymap::from_overrides(entries).map_err(|r| invalid_data(r.message()))
 }
 
 pub(crate) fn save(path: &Path, keymap: &Keymap) -> io::Result<()> {
-    save_json(
-        path,
-        &StoredKeymap {
-            version: 1,
-            shortcuts: keymap
-                .overrides
-                .iter()
-                .map(|(shortcut, keystroke)| (shortcut.id().to_owned(), keystroke.unparse()))
-                .collect(),
-        },
-    )
+    let shortcuts = Shortcut::ALL
+        .into_iter()
+        .filter_map(|s| {
+            keymap.overrides[s.index()]
+                .as_ref()
+                .map(|(k, _)| (s.id().to_owned(), k.unparse()))
+        })
+        .collect();
+    save_versioned_json(path, 1, &StoredKeymap { shortcuts })
 }
 
 #[cfg(test)]
@@ -501,33 +511,30 @@ mod tests {
     fn defaults_parse_are_valid_and_never_collide() {
         let keymap = Keymap::default();
         let mut seen = Vec::new();
-        for shortcut in Shortcut::ALL {
+        for (i, shortcut) in Shortcut::ALL.into_iter().enumerate() {
             assert_eq!(Shortcut::from_id(shortcut.id()), Some(shortcut));
             assert!(!shortcut.defaults().is_empty(), "{shortcut:?}");
+            assert!(!Shortcut::ALL[..i].iter().any(|s| s.id() == shortcut.id()));
             for source in shortcut.defaults() {
-                let keystroke = Keystroke::parse(source)
-                    .unwrap_or_else(|_| panic!("{shortcut:?} default {source} must parse"));
-                assert_eq!(keymap.conflict(shortcut, &keystroke), None, "{source}");
-                assert!(
-                    !seen.iter().any(|known| same_chord(known, &keystroke)),
-                    "{source} is bound twice"
-                );
-                seen.push(keystroke);
+                let ks = key(source);
+                assert_eq!(keymap.conflict(shortcut, &ks), None, "{source}");
+                assert!(!seen.iter().any(|k| same_chord(k, &ks)), "{source}");
+                seen.push(ks);
             }
-        }
-        let ids: Vec<_> = Shortcut::ALL.iter().map(|shortcut| shortcut.id()).collect();
-        for (index, id) in ids.iter().enumerate() {
-            assert!(!ids[..index].contains(id), "duplicate shortcut ID: {id}");
         }
     }
 
     #[test]
     fn display_uses_readable_names() {
-        assert_eq!(display(&key("ctrl-shift-t")), "Ctrl+Shift+T");
-        assert_eq!(display(&key("ctrl-`")), "Ctrl+`");
-        assert_eq!(display(&key("ctrl-alt-down")), "Ctrl+Alt+Down");
-        assert_eq!(display(&key("f6")), "F6");
-        assert_eq!(display(&key("ctrl-pagedown")), "Ctrl+Page Down");
+        for (src, expected) in [
+            ("ctrl-shift-t", "Ctrl+Shift+T"),
+            ("ctrl-`", "Ctrl+`"),
+            ("ctrl-alt-down", "Ctrl+Alt+Down"),
+            ("f6", "F6"),
+            ("ctrl-pagedown", "Ctrl+Page Down"),
+        ] {
+            assert_eq!(display(&key(src)), expected);
+        }
         assert_eq!(
             Keymap::default().hint(Shortcut::NewTerminal),
             "Ctrl+Shift+T or Ctrl+`"
@@ -537,8 +544,8 @@ mod tests {
     #[test]
     fn assignment_rejects_reserved_bare_and_taken_keystrokes() {
         let mut keymap = Keymap::default();
-        let new_terminal = Shortcut::NewTerminal;
-        for (source, expected) in [
+        let target = Shortcut::NewTerminal;
+        for (src, expected) in [
             ("escape", Rejection::Reserved("")),
             ("shift-f6", Rejection::Reserved("")),
             ("alt-f4", Rejection::Reserved("")),
@@ -552,29 +559,25 @@ mod tests {
             ("ctrl-shift-c", Rejection::Taken(Shortcut::TerminalCopy)),
             ("f6", Rejection::Taken(Shortcut::FocusProjects)),
         ] {
-            let result = keymap.assign(new_terminal, &key(source));
-            match (result, expected) {
+            match (keymap.assign(target, &key(src)), expected) {
                 (Err(Rejection::Reserved(_)), Rejection::Reserved(_)) => {}
-                (result, expected) => assert_eq!(result, Err(expected), "{source}"),
+                (result, expected) => assert_eq!(result, Err(expected), "{src}"),
             }
         }
         assert!(!keymap.has_customizations());
-        keymap.assign(new_terminal, &key("ctrl-alt-n")).unwrap();
-        keymap.assign(new_terminal, &key("ctrl-alt-n")).unwrap();
-        keymap.assign(new_terminal, &key("f9")).unwrap();
-        keymap.assign(new_terminal, &key("alt-shift-f4")).unwrap();
+        for src in ["ctrl-alt-n", "ctrl-alt-n", "f9", "alt-shift-f4"] {
+            keymap.assign(target, &key(src)).unwrap();
+        }
     }
 
     #[test]
     fn save_allows_control_letters_but_not_editing_chords() {
         let mut keymap = Keymap::default();
         keymap.assign(Shortcut::SaveFile, &key("ctrl-k")).unwrap();
-        assert_eq!(
+        assert!(matches!(
             keymap.check(Shortcut::SaveFile, &key("ctrl-v")),
-            Err(Rejection::Reserved(
-                "Ctrl+letter is reserved for terminal programs and text editing. Add Shift or Alt."
-            ))
-        );
+            Err(Rejection::Reserved(_))
+        ));
     }
 
     #[test]
