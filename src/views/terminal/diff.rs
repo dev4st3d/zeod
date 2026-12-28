@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    App, ClipboardItem, Context, EventEmitter, FocusHandle, FontWeight, HighlightStyle,
-    IntoElement, KeyDownEvent, MouseButton, Render, ScrollHandle, ScrollStrategy, SharedString,
-    StyledText, Task, UniformListScrollHandle, Window, div, point, prelude::*, px, relative,
-    uniform_list,
+    App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, FontWeight, HighlightStyle,
+    IntoElement, KeyDownEvent, MouseButton, Pixels, Render, ScrollHandle, ScrollStrategy,
+    SharedString, StyledText, Subscription, Task, UniformListScrollHandle, Window, div, point,
+    prelude::*, px, relative, uniform_list,
 };
 use gpui_component::Theme;
 
@@ -399,6 +399,7 @@ struct DiffUiState {
     files_expanded: bool,
     body_expanded: bool,
     parent_picker: bool,
+    parent_trigger_bounds: Option<Bounds<Pixels>>,
     copied_hash: bool,
     copy_generation: u64,
     syntax_generation: u64,
@@ -415,6 +416,7 @@ pub(super) struct DiffView {
     hunk_rows: Vec<usize>,
     hunk_display: Vec<usize>,
     pub(super) focus: FocusHandle,
+    _focus_subscription: Subscription,
     scroll: UniformListScrollHandle,
     code_scroll: ScrollHandle,
     files_scroll: UniformListScrollHandle,
@@ -430,8 +432,17 @@ impl DiffView {
         workspace: PathBuf,
         file: ReviewFile,
         content: DiffContent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus = cx.focus_handle().tab_stop(true);
+        let _focus_subscription = cx.on_focus_out(&focus, window, |v, _, _, cx| {
+            let changed =
+                v.selection.take().is_some() | std::mem::replace(&mut v.ui.parent_picker, false);
+            if changed {
+                cx.notify();
+            }
+        });
         let mut view = Self {
             workspace,
             file: file.clone(),
@@ -441,7 +452,8 @@ impl DiffView {
             display: Vec::new(),
             hunk_rows: Vec::new(),
             hunk_display: Vec::new(),
-            focus: cx.focus_handle(),
+            focus,
+            _focus_subscription,
             scroll: UniformListScrollHandle::new(),
             code_scroll: ScrollHandle::new(),
             files_scroll: UniformListScrollHandle::new(),
@@ -697,7 +709,7 @@ impl DiffView {
         }
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         if m.platform {
@@ -718,7 +730,14 @@ impl DiffView {
                 .clamp(-self.code_scroll.max_offset().width, px(0.0));
                 self.code_scroll.set_offset(point(x, px(0.0)));
             }
-            (_, _, _, "escape") => self.selection = None,
+            (_, _, _, "escape") => {
+                if self.ui.parent_picker {
+                    self.ui.parent_picker = false;
+                    window.focus(&self.focus);
+                } else {
+                    self.selection = None;
+                }
+            }
             (false, false, shift, "up" | "down" | "home" | "end" | "left" | "right") => {
                 let rows = &self.sections[self.ui.active].rows;
                 if rows.is_empty() {
@@ -839,6 +858,8 @@ impl DiffView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, ev: &gpui::MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    v.ui.parent_picker = false;
                     w.focus(&v.focus);
                     let anchor = if ev.modifiers.shift {
                         v.selection
@@ -1159,5 +1180,100 @@ mod tests {
             ),
             (0..5, 2)
         );
+    }
+
+    #[gpui::test]
+    async fn diff_view_escape_closes_parent_picker_before_clearing_selection_and_blur_clears_both(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Host {
+            diff: gpui::Entity<DiffView>,
+            other: FocusHandle,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .child(self.diff.clone())
+                    .child(div().id("other-pane").track_focus(&self.other).size_4())
+            }
+        }
+
+        let dir = crate::services::test_support::TestDir::new("diff-view-ux");
+        cx.update(gpui_component::init);
+        let root = dir.0.clone();
+        let file = ReviewFile {
+            path: root.join("demo.rs"),
+            kind: DiffKind::WorkingTree,
+            position: 0,
+            total: 1,
+            marker: "M",
+            commit: None,
+        };
+        let content = DiffContent::Ready("@@ -1 +1 @@\n-old\n+new\n".into());
+        let (host, vcx) = cx.add_window_view(move |w, cx| Host {
+            diff: cx.new(|cx| DiffView::new(root, file, content, w, cx)),
+            other: cx.focus_handle(),
+        });
+        let view = vcx.read_entity(&host, |h, _| h.diff.clone());
+        let other = vcx.read_entity(&host, |h, _| h.other.clone());
+
+        vcx.update(|w, cx| {
+            w.activate_window();
+            cx.activate(true);
+        });
+        vcx.update_window_entity(&view, |v, w, cx| {
+            v.selection = Some((true, 0, 0));
+            v.ui.parent_picker = true;
+            w.focus(&v.focus);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        // Verify DiffView is reachable via Tab focus traversal.
+        vcx.update(|w, _| w.blur());
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.focus_next());
+        vcx.update_window_entity(&view, |v, w, _| {
+            assert!(v.focus.is_focused(w));
+        });
+
+        // Re-set selection + parent picker for Escape check.
+        vcx.update_window_entity(&view, |v, w, cx| {
+            v.selection = Some((true, 0, 0));
+            v.ui.parent_picker = true;
+            w.focus(&v.focus);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read_entity(&view, |v, _| {
+            assert!(!v.ui.parent_picker);
+            assert!(v.selection.is_some());
+        });
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read_entity(&view, |v, _| {
+            assert!(v.selection.is_none());
+        });
+
+        // Re-set both, then move focus to another pane.
+        vcx.update_window_entity(&view, |v, w, cx| {
+            v.selection = Some((true, 0, 0));
+            v.ui.parent_picker = true;
+            w.focus(&v.focus);
+            cx.notify();
+        });
+        vcx.simulate_keystrokes("f9");
+        vcx.update(|w, _| w.focus(&other));
+        vcx.simulate_keystrokes("f9");
+        vcx.read_entity(&view, |v, _| {
+            assert!(v.selection.is_none());
+            assert!(!v.ui.parent_picker);
+        });
     }
 }

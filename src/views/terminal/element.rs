@@ -446,7 +446,11 @@ impl Element for TerminalElement {
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, w, cx| {
             let rt = &s1.read(cx).rt;
             if phase == DispatchPhase::Bubble
-                && (bounds.contains(&ev.position) || rt.selecting || rt.pressed_button.is_some())
+                && (bounds.contains(&ev.position)
+                    || rt.selecting
+                    || rt.pressed_button.is_some()
+                    || rt.hovered_link.is_some()
+                    || rt.link_probe_task.is_some())
             {
                 s1.update(cx, |s, cx| s.on_mouse_move(ev, w, cx));
             }

@@ -135,10 +135,12 @@ impl TerminalSession {
             s.rt.is_focused = false;
             s.rt.ctrl_held = false;
             s.clear_hovered_link();
+            s.engine.clear_selection();
             if s.engine.modes().focus_reporting {
                 s.write_pty(b"\x1b[O".to_vec(), cx);
             }
             s.rt.selecting = false;
+            s.rt.last_select_pos = None;
             s.rt.pressed_button = None;
             s.rt.cursor_task = None;
             s.cursor_visible = true;
@@ -410,6 +412,9 @@ impl TerminalSession {
             MouseButton::Navigate(_) => TerminalMouseButton::None,
         };
         if self.engine.modes().mouse_tracking && !ev.modifiers.shift {
+            if self.engine.clear_selection() {
+                notify = true;
+            }
             self.rt.pressed_button = Some(btn);
             self.rt.last_mouse_cell = Some((row, col));
             self.report_mouse(btn, MouseAction::Press, (row, col), ev.modifiers, 1, cx);
@@ -443,9 +448,18 @@ impl TerminalSession {
             self.rt.ctrl_held = ctrl;
             self.rt.last_hover_cell = None;
         }
+        if self.rt.selecting && ev.pressed_button != Some(MouseButton::Left) {
+            self.rt.selecting = false;
+            self.rt.last_select_pos = None;
+        }
         let Some((row, col, right_half)) = self.mouse_cell(ev.position) else {
             return;
         };
+        if ev.pressed_button.is_none()
+            && let Some(btn) = self.rt.pressed_button.take()
+        {
+            self.report_mouse(btn, MouseAction::Release, (row, col), ev.modifiers, 1, cx);
+        }
         if self.rt.selecting {
             let dir = self.rt.geometry.map_or(0, |g| {
                 i32::from(ev.position.y < g.bounds.top())
@@ -461,7 +475,14 @@ impl TerminalSession {
             }
         } else {
             self.update_link_hover(cx);
-            if !ev.modifiers.shift && self.rt.last_mouse_cell != Some((row, col)) {
+            let inside = self
+                .rt
+                .geometry
+                .is_some_and(|g| g.bounds.contains(&ev.position));
+            if !ev.modifiers.shift
+                && (inside || self.rt.pressed_button.is_some())
+                && self.rt.last_mouse_cell != Some((row, col))
+            {
                 let btn = self.rt.pressed_button.unwrap_or(TerminalMouseButton::None);
                 self.report_mouse(btn, MouseAction::Motion, (row, col), ev.modifiers, 1, cx);
             }

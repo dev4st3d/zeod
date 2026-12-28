@@ -81,11 +81,25 @@ impl NameEdit {
             }
         };
         div()
+            .id("name-edit-form")
             .col(6.0)
             .mx(px(12.0))
             .mb(px(8.0))
             .p(px(8.0))
             .box_border(chrome::CONTROL_RADIUS, theme::edge(), theme::chrome())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|v, _, _, cx| {
+                if v.s.operation.is_none() && v.s.edit.take().is_some() {
+                    v.s.operation_error = None;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|v, _: &gpui_component::input::Escape, w, cx| {
+                if v.s.operation.is_none() {
+                    v.cancel_edit(w, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 detail_text(heading)
                     .truncate()
@@ -126,6 +140,7 @@ impl NameEdit {
 #[derive(Clone, Copy, PartialEq)]
 enum MenuTarget {
     Panel,
+    Root,
     File,
     Folder,
     Many(usize),
@@ -216,7 +231,7 @@ impl FilesPanel {
         file_operations::unique_roots(marked)
     }
 
-    fn destination(&self) -> PathBuf {
+    pub(super) fn destination(&self) -> PathBuf {
         self.s
             .rows
             .get(self.s.selected)
@@ -225,7 +240,12 @@ impl FilesPanel {
             .unwrap_or_else(|| self.root.clone())
     }
 
-    pub(super) fn perform(&mut self, operation: Operation, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn perform(
+        &mut self,
+        operation: Operation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.s.operation.is_some() {
             return;
         }
@@ -262,19 +282,27 @@ impl FilesPanel {
         let work = cx
             .background_executor()
             .spawn(async move { file_operations::run(&root, operation, &cancel) });
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let outcome = work.await;
             let _ = terminal.update(cx, |t, cx| {
                 t.files_moved(&outcome.moved, cx);
                 t.end_file_change(cx);
             });
-            let _ = view.update(cx, |v, cx| v.apply_op_outcome(outcome, cx));
+            let _ = view.update_in(cx, |v, w, cx| v.apply_op_outcome(outcome, w, cx));
         })
         .detach();
         cx.notify();
     }
 
-    fn apply_op_outcome(&mut self, outcome: file_operations::Outcome, cx: &mut Context<Self>) {
+    fn apply_op_outcome(
+        &mut self,
+        outcome: file_operations::Outcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_edit = self.s.edit.is_some();
+        let restore_focus =
+            had_edit && (self.focus.contains_focused(window, cx) || window.focused(cx).is_none());
         self.s.operation = None;
         self.s.operation_error = outcome.error;
         if self.s.operation_error.is_none() {
@@ -287,6 +315,11 @@ impl FilesPanel {
                 self.s.expanded.extend(anc.map(Path::to_path_buf));
                 self.s.pending_select = Some(created.clone());
             }
+            if restore_focus {
+                window.focus(&self.focus);
+            }
+        } else if restore_focus && let Some(edit) = &self.s.edit {
+            edit.input.update(cx, |i, cx| i.focus(window, cx));
         }
         self.s.expanded = self
             .s
@@ -388,6 +421,7 @@ impl FilesPanel {
             }
             Err(err) => {
                 self.s.operation_error = Some(err);
+                edit.input.update(cx, |i, cx| i.focus(window, cx));
                 cx.notify();
             }
         }
@@ -518,19 +552,66 @@ impl FilesPanel {
         }
         if m.control && key == "a" {
             self.s.marked = self.s.rows.iter().map(|r| r.entry.path.clone()).collect();
+            self.s.selection_visible = !self.s.marked.is_empty();
             self.sync_marked_drag();
         } else if key == "escape" {
             if let Some(cancel) = &self.s.operation {
                 cancel.store(true, Ordering::Release);
+            } else if self.s.edit.is_some() {
+                self.cancel_edit(window, cx);
+                cx.stop_propagation();
+                return true;
+            } else {
+                self.s.operation_error = None;
+                self.clear_selection();
             }
-            self.s.edit = None;
-            self.s.operation_error = None;
         } else {
             return false;
         }
         cx.stop_propagation();
         cx.notify();
         true
+    }
+
+    fn mount_context_menu(
+        &mut self,
+        target: MenuTarget,
+        position: Point<Pixels>,
+        show_hidden: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let can_paste = clipboard_transfer(cx).is_ok_and(|(p, _)| !p.is_empty());
+        let (owner, focus) = (cx.entity(), self.focus.clone());
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            Self::menu(
+                menu.action_context(focus),
+                &owner,
+                target,
+                can_paste,
+                show_hidden,
+            )
+        });
+        let sub = cx.subscribe(&menu, |v, _, _: &gpui::DismissEvent, cx| {
+            v.s.context_menu = None;
+            cx.notify();
+        });
+        window.focus(&menu.read(cx).focus_handle(cx));
+        self.s.context_menu = Some((menu, position, sub));
+        cx.notify();
+    }
+
+    pub(super) fn open_root_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.s.operation.is_none() && self.s.edit.take().is_some() {
+            self.s.operation_error = None;
+        }
+        self.clear_selection();
+        self.mount_context_menu(MenuTarget::Root, position, !self.s.hide_hidden, window, cx);
     }
 
     pub(super) fn open_context_menu(
@@ -540,6 +621,9 @@ impl FilesPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.s.operation.is_none() && self.s.edit.take().is_some() {
+            self.s.operation_error = None;
+        }
         let Some(row) = self.s.rows.get(index) else {
             return;
         };
@@ -547,24 +631,19 @@ impl FilesPanel {
         if !self.s.marked.contains(&row.entry.path) {
             self.select(index, false, false, index);
         }
-        self.s.selection_visible = true;
-        let target = match self.s.marked.len() {
+        self.s.selection_visible = !self.s.marked.is_empty();
+        let visible_marked = self
+            .s
+            .rows
+            .iter()
+            .filter(|r| self.s.marked.contains(&r.entry.path))
+            .count();
+        let target = match visible_marked {
             0 | 1 if is_dir => MenuTarget::Folder,
             0 | 1 => MenuTarget::File,
             count => MenuTarget::Many(count),
         };
-        let can_paste = clipboard_transfer(cx).is_ok_and(|(p, _)| !p.is_empty());
-        let (owner, focus) = (cx.entity(), self.focus.clone());
-        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            Self::menu(menu.action_context(focus), &owner, target, can_paste, false)
-        });
-        let sub = cx.subscribe(&menu, |v, _, _: &gpui::DismissEvent, cx| {
-            v.s.context_menu = None;
-            cx.notify();
-        });
-        window.focus(&menu.read(cx).focus_handle(cx));
-        self.s.context_menu = Some((menu, position, sub));
-        cx.notify();
+        self.mount_context_menu(target, position, false, window, cx);
     }
 
     fn menu(
@@ -579,8 +658,22 @@ impl FilesPanel {
                 v.action(action, w, cx)
             })
         };
-        if target == MenuTarget::Panel {
+        if matches!(target, MenuTarget::Panel | MenuTarget::Root) {
             return menu
+                .when(target == MenuTarget::Root, |m| {
+                    m.item(act(
+                        "New file",
+                        Some("Ctrl+N"),
+                        FileAction::New { dir: false },
+                    ))
+                    .item(act(
+                        "New folder",
+                        Some("Ctrl+Shift+N"),
+                        FileAction::New { dir: true },
+                    ))
+                    .item(act("Paste", Some("Ctrl+V"), FileAction::Paste).disabled(!can_paste))
+                    .separator()
+                })
                 .item(act("Show hidden files", None, FileAction::Hidden).checked(show_hidden))
                 .item(act("Refresh", Some("F5"), FileAction::Refresh))
                 .separator()
@@ -673,10 +766,13 @@ impl FilesPanel {
             menu::DropdownMenu,
         };
         let (owner, more_owner) = (cx.entity(), cx.entity());
+        let (focus, more_focus) = (self.focus.clone(), self.focus.clone());
         let (pending, show_hidden) = (self.s.operation.is_some(), !self.s.hide_hidden);
         div()
             .row(2.0)
             .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
                 Button::new("new-file-menu")
                     .child(
@@ -700,7 +796,8 @@ impl FilesPanel {
                             })
                             .disabled(pending)
                         };
-                        menu.item(new_item("New file", false))
+                        menu.action_context(focus.clone())
+                            .item(new_item("New file", false))
                             .item(new_item("New folder", true))
                     }),
             )
@@ -727,12 +824,18 @@ impl FilesPanel {
                             .child(panel_icon("icons/overflow.svg"))
                             .on_click(|_, _, cx| cx.stop_propagation())
                             .dropdown_menu(move |m, _, _| {
-                                Self::menu(m, &more_owner, MenuTarget::Panel, false, show_hidden)
+                                Self::menu(
+                                    m.action_context(more_focus.clone()),
+                                    &more_owner,
+                                    MenuTarget::Panel,
+                                    false,
+                                    show_hidden,
+                                )
                             }),
                     ),
             )
             .children(pending.then(|| {
-                quiet_btn("cancel-file-op", "Cancel", true).on_act(true, cx, |v, _, cx| {
+                quiet_btn("cancel-file-op", "Cancel", true).on_row_act(true, cx, |v, _, cx| {
                     if let Some(cancel) = &v.s.operation {
                         cancel.store(true, Ordering::Release);
                     }

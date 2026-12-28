@@ -26,7 +26,7 @@ use crate::services::terminal_font::TerminalFont;
 use crate::services::terminal_shell::{self, ShellChoice, TerminalShell};
 use crate::theme::{self, terminal_manager as chrome};
 
-actions!(settings, [FocusNextControl]);
+actions!(settings, [FocusNextControl, FocusPrevControl]);
 
 const DIALOG_CONTEXT: &str = "SettingsDialog";
 const CHIP_COLUMN_WIDTH: f32 = 236.0;
@@ -74,14 +74,14 @@ struct ListState {
 }
 
 impl ListState {
-    fn new(cursor: usize, cx: &mut Context<SettingsPanel>) -> Self {
+    fn new(cursor: usize, tab_stop: bool, cx: &mut Context<SettingsPanel>) -> Self {
         let scroll = ScrollHandle::new();
         if cursor > 0 {
             scroll.scroll_to_item(cursor);
         }
         Self {
             cursor,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(tab_stop),
             scroll,
         }
     }
@@ -118,6 +118,7 @@ pub(crate) struct SettingsPanel {
     family: ListState,
     shells: Vec<ShellChoice>,
     shell_menu_open: bool,
+    shell_menu_dismissed: bool,
     shell: ListState,
     shell_bounds: Option<Bounds<Pixels>>,
     appearance: ListState,
@@ -199,20 +200,21 @@ impl SettingsPanel {
             tab,
             families,
             family_hint,
-            family: ListState::new(family_cursor, cx),
+            family: ListState::new(family_cursor, true, cx),
             shells,
             shell_menu_open: false,
-            shell: ListState::new(shell_cursor, cx),
+            shell_menu_dismissed: false,
+            shell: ListState::new(shell_cursor, false, cx),
             shell_bounds: None,
-            appearance: ListState::new(appearance_cursor, cx),
-            shortcut: ListState::new(0, cx),
+            appearance: ListState::new(appearance_cursor, true, cx),
+            shortcut: ListState::new(0, true, cx),
             recording: None,
             rejection: None,
             focus: cx.focus_handle(),
-            first_stop: cx.focus_handle(),
-            last_stop: cx.focus_handle(),
-            shell_trigger_focus: cx.focus_handle(),
-            project_root_choose_focus: cx.focus_handle(),
+            first_stop: cx.focus_handle().tab_stop(true),
+            last_stop: cx.focus_handle().tab_stop(true),
+            shell_trigger_focus: cx.focus_handle().tab_stop(true),
+            project_root_choose_focus: cx.focus_handle().tab_stop(true),
             project_root_picker_pending: false,
             project_root_error: None,
             project_root_exists: None,
@@ -233,13 +235,12 @@ impl SettingsPanel {
         panel
     }
 
-    /// Deeper context outranks Root's Tab binding so focus stays inside the dialog.
+    /// Deeper context outranks Root's Tab bindings so focus stays inside the dialog.
     pub(crate) fn bind_keys(cx: &mut App) {
-        cx.bind_keys([KeyBinding::new(
-            "tab",
-            FocusNextControl,
-            Some(DIALOG_CONTEXT),
-        )]);
+        cx.bind_keys([
+            KeyBinding::new("tab", FocusNextControl, Some(DIALOG_CONTEXT)),
+            KeyBinding::new("shift-tab", FocusPrevControl, Some(DIALOG_CONTEXT)),
+        ]);
     }
 
     pub(crate) fn initial_focus(&self) -> &FocusHandle {
@@ -529,9 +530,7 @@ impl SettingsPanel {
             return;
         };
         self.shortcut.cursor = index;
-        if self.recording == Some(shortcut) {
-            self.stop_recording();
-        }
+        self.stop_recording();
         if Keymap::global(cx).is_customized(shortcut) {
             cx.emit(SettingsEvent::ShortcutReset(shortcut));
         }
@@ -663,7 +662,7 @@ impl SettingsPanel {
                     chrome::CONTROL_HEIGHT,
                     can_close,
                 )
-                .track_focus(&self.first_stop)
+                .track_focus(&self.first_stop.clone().tab_stop(can_close))
                 .tooltip(text_tooltip("Close settings · Esc"))
                 .on_click_if(
                     can_close,
@@ -940,7 +939,7 @@ impl SettingsPanel {
                             })
                             .focus_visible(|s| s.border_color(theme::focus()))
                             .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
-                                if matches!(e.keystroke.key.as_str(), "enter" | "space" | "down") {
+                                if e.keystroke.key == "down" {
                                     cx.stop_propagation();
                                     v.set_shell_menu_open(true, w, cx);
                                 }
@@ -988,8 +987,14 @@ impl SettingsPanel {
             .text_color(theme::bone())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|v, e: &gpui::MouseDownEvent, w, cx| {
-                if !v.shell_bounds.is_some_and(|b| b.contains(&e.position)) {
+                if v.shell_menu_open && !v.shell_bounds.is_some_and(|b| b.contains(&e.position)) {
+                    v.shell_menu_dismissed = true;
+                    let weak = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |v, _| v.shell_menu_dismissed = false);
+                    });
                     v.set_shell_menu_open(false, w, cx);
+                    cx.stop_propagation();
                 }
             }))
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| v.on_shell_menu_key(e, w, cx)))
@@ -1127,6 +1132,9 @@ impl SettingsPanel {
             .when(selected, |r| r.bg(theme::selection()))
             .when(!selected, |r| r.hover(|s| s.bg(theme::panel_hover())))
             .on_click(cx.listener(move |v, _, w, cx| {
+                if v.recording.is_some() {
+                    v.stop_recording();
+                }
                 w.focus(&v.shortcut.focus);
                 v.shortcut.cursor = index;
                 cx.notify();
@@ -1151,7 +1159,9 @@ impl SettingsPanel {
                                 SharedString::from(format!("Change “{}”", shortcut.label()))
                             }
                         }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |v, _, w, cx| {
+                            cx.stop_propagation();
                             w.focus(&v.shortcut.focus);
                             v.toggle_recording(index, cx);
                         })),
@@ -1167,7 +1177,11 @@ impl SettingsPanel {
                                             shortcut.default_hint()
                                         ))
                                     }))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
                                     .on_click(cx.listener(move |v, _, w, cx| {
+                                        cx.stop_propagation();
                                         w.focus(&v.shortcut.focus);
                                         v.reset_shortcut(index, cx);
                                     })),
@@ -1365,7 +1379,9 @@ impl SettingsPanel {
                                             !pending,
                                         )
                                         .debug_selector(|| "settings-project-root-choose".into())
-                                        .track_focus(&self.project_root_choose_focus)
+                                        .track_focus(
+                                            &self.project_root_choose_focus.clone().tab_stop(!pending),
+                                        )
                                         .on_click_if(
                                             !pending,
                                             cx.listener(|v, _, w, cx| v.choose_project_root(w, cx)),
@@ -1488,13 +1504,23 @@ impl SettingsPanel {
             .child(
                 action_button("settings-reset", reset_label, resettable).on_click_if(
                     resettable,
-                    cx.listener(move |v, _, _, cx| match tab {
-                        SettingsTab::Terminal => v.reset_terminal(cx),
-                        SettingsTab::Projects => v.clear_project_root(cx),
-                        SettingsTab::Appearance => v.reset_appearance(cx),
+                    cx.listener(move |v, _, w, cx| match tab {
+                        SettingsTab::Terminal => {
+                            v.reset_terminal(cx);
+                            w.focus(&v.family.focus);
+                        }
+                        SettingsTab::Projects => {
+                            v.clear_project_root(cx);
+                            w.focus(&v.project_root_choose_focus);
+                        }
+                        SettingsTab::Appearance => {
+                            v.reset_appearance(cx);
+                            w.focus(&v.appearance.focus);
+                        }
                         SettingsTab::Keyboard => {
                             v.stop_recording();
                             cx.emit(SettingsEvent::AllShortcutsReset);
+                            w.focus(&v.shortcut.focus);
                             cx.notify();
                         }
                     }),
@@ -1519,7 +1545,7 @@ impl SettingsPanel {
                     can_close,
                 )
                 .font_weight(FontWeight::SEMIBOLD)
-                .track_focus(&self.last_stop)
+                .track_focus(&self.last_stop.clone().tab_stop(can_close))
                 .on_click_if(
                     can_close,
                     cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Closed)),
@@ -1571,11 +1597,20 @@ impl Render for SettingsPanel {
             .on_action(
                 cx.listener(|v, _: &FocusNextControl, w, cx| v.step_dialog_focus(true, w, cx)),
             )
+            .on_action(
+                cx.listener(|v, _: &FocusPrevControl, w, cx| v.step_dialog_focus(false, w, cx)),
+            )
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| v.on_dialog_key(e, w, cx)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|v, _, _, cx| {
+                cx.listener(|v, _, w, cx| {
                     if v.project_root_picker_pending {
+                        return;
+                    }
+                    if v.shell_menu_open || std::mem::take(&mut v.shell_menu_dismissed) {
+                        if v.shell_menu_open {
+                            v.set_shell_menu_open(false, w, cx);
+                        }
                         return;
                     }
                     if v.recording.is_some() {
@@ -1603,7 +1638,16 @@ impl Render for SettingsPanel {
                     .text_size(px(chrome::CONTROL_TEXT_SIZE))
                     .line_height(px(chrome::CONTROL_LINE_HEIGHT))
                     .text_color(theme::bone())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _, _, cx| {
+                            if v.recording.is_some() {
+                                v.stop_recording();
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(self.header(cx))
                     .child(self.tab_strip(cx))
                     .child(body)
@@ -1983,4 +2027,133 @@ fn appearance_preview(active: theme::Appearance) -> impl IntoElement {
                         ),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui::{Entity, TestAppContext, deferred};
+
+    use super::*;
+
+    struct Host {
+        panel: Entity<SettingsPanel>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(deferred(self.panel.clone()).with_priority(2))
+        }
+    }
+
+    fn open_settings(
+        tab: SettingsTab,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<SettingsPanel>,
+        Rc<RefCell<Vec<SettingsEvent>>>,
+        &mut gpui::VisualTestContext,
+    ) {
+        let events: Rc<RefCell<Vec<SettingsEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&events);
+        cx.update(gpui_component::init);
+        cx.update(SettingsPanel::bind_keys);
+        let slot: Rc<RefCell<Option<Entity<SettingsPanel>>>> = Rc::new(RefCell::new(None));
+        let slot_init = Rc::clone(&slot);
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let panel = cx.new(|cx| SettingsPanel::new(tab, cx));
+            cx.subscribe(&panel, move |_, _, ev, _| {
+                recorded.borrow_mut().push(ev.clone());
+            })
+            .detach();
+            window.focus(panel.read(cx).initial_focus());
+            *slot_init.borrow_mut() = Some(panel.clone());
+            let host = cx.new(|_| Host { panel });
+            gpui_component::Root::new(host, window, cx)
+        });
+        let panel = slot.borrow().clone().unwrap();
+        (panel, events, vcx)
+    }
+
+    #[gpui::test]
+    async fn settings_tab_and_shift_tab_reach_lists_and_buttons_and_wrap(cx: &mut TestAppContext) {
+        let (panel, _events, vcx) = open_settings(SettingsTab::Keyboard, cx);
+        vcx.run_until_parked();
+
+        // Tab through the Keyboard tab and verify shortcut list, Close, and Done are reachable.
+        let mut saw_close = false;
+        let mut saw_shortcuts = false;
+        let mut saw_done = false;
+        for _ in 0..16 {
+            vcx.simulate_keystrokes("tab");
+            vcx.run_until_parked();
+            vcx.update_window_entity(&panel, |p, w, _| {
+                saw_close |= p.first_stop.is_focused(w);
+                saw_shortcuts |= p.shortcut.focus.is_focused(w);
+                saw_done |= p.last_stop.is_focused(w);
+            });
+        }
+        assert!(saw_close, "Close button must be reachable via Tab");
+        assert!(saw_shortcuts, "Shortcut list must be reachable via Tab");
+        assert!(saw_done, "Done button must be reachable via Tab");
+
+        // Shift+Tab from first_stop wraps back to last_stop inside the dialog.
+        vcx.update_window_entity(&panel, |p, w, _| w.focus(&p.first_stop));
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("shift-tab");
+        vcx.run_until_parked();
+        vcx.update_window_entity(&panel, |p, w, cx| {
+            assert!(p.focus.contains_focused(w, cx));
+            assert!(p.last_stop.is_focused(w));
+        });
+    }
+
+    #[gpui::test]
+    async fn settings_shortcut_recording_stops_on_reset_and_shell_trigger_opens_cleanly(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, events, vcx) = open_settings(SettingsTab::Keyboard, cx);
+        vcx.run_until_parked();
+
+        vcx.update_entity(&panel, |p, cx| {
+            p.start_recording(Shortcut::AddProject, cx);
+            assert_eq!(p.recording, Some(Shortcut::AddProject));
+            // Resetting another shortcut stops recording on the previous row.
+            p.reset_shortcut(1, cx);
+            assert!(p.recording.is_none());
+            assert!(p._recorder.is_none());
+        });
+
+        // Switch to Terminal tab, render it, focus shell trigger, then send Enter key-down + key-up.
+        vcx.update_entity(&panel, |p, cx| {
+            p.select_tab(SettingsTab::Terminal, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update_window_entity(&panel, |p, w, cx| {
+            w.focus(&p.shell_trigger_focus);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let enter = Keystroke::parse("enter").unwrap();
+        vcx.simulate_event(KeyDownEvent {
+            keystroke: enter.clone(),
+            is_held: false,
+        });
+        vcx.simulate_event(gpui::KeyUpEvent { keystroke: enter });
+        vcx.run_until_parked();
+        vcx.read_entity(&panel, |p, _| {
+            assert!(p.shell_menu_open);
+        });
+        // Escape closes shell menu without closing Settings.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read_entity(&panel, |p, _| {
+            assert!(!p.shell_menu_open);
+        });
+        assert!(events.borrow().is_empty());
+    }
 }

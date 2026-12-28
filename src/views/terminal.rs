@@ -185,7 +185,7 @@ impl TerminalSession {
             size,
             status: TerminalStatus::Dormant,
             generation: 1,
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             cursor_visible: true,
             last_input_at: Instant::now(),
             rt: SessionRuntime::default(),
@@ -608,7 +608,7 @@ impl TerminalView {
             cells: vec![Some(1)],
             grid_resized: false,
             pane_focus: (0..terminal_grid::MAX_CELLS)
-                .map(|_| cx.focus_handle())
+                .map(|_| cx.focus_handle().tab_stop(true))
                 .collect(),
             snap: None,
         }
@@ -961,7 +961,7 @@ impl TerminalView {
         if !activate {
             return;
         }
-        let view = cx.new(|cx| DiffView::new(self.workspace.clone(), file, content, cx));
+        let view = cx.new(|cx| DiffView::new(self.workspace.clone(), file, content, w, cx));
         view.update(cx, |v, cx| v.set_operation_busy(self.files_locked, cx));
         let sub = cx.subscribe_in(&view, w, |pane, diff, ev: &diff::DiffEvent, w, cx| {
             let file = diff.read(cx).file.clone();
@@ -1153,6 +1153,9 @@ impl TerminalView {
     }
 
     fn finish_tab_change(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() <= 1 {
+            self.dropdowns[DropdownKind::TabList as usize].open = false;
+        }
         self.sync_cells();
         self.focus(w, cx);
         cx.emit(TerminalPanelEvent::LayoutChanged);
@@ -1173,6 +1176,7 @@ impl TerminalView {
             self.last_terminal_id = next;
         }
         if self.tabs.is_empty() {
+            self.dropdowns[DropdownKind::TabList as usize].open = false;
             self.active = 0;
             self.cells.fill(None);
             cx.emit(TerminalPanelEvent::CloseRequested);
@@ -1631,6 +1635,7 @@ impl Render for TerminalSession {
         };
         let out = div()
             .id("terminal-output")
+            .key_context("TerminalSession")
             .track_focus(&self.focus_handle)
             .tab_index(0);
         let out = out.flex_1().min_h_0().overflow_hidden().relative();
@@ -1751,7 +1756,10 @@ impl TerminalView {
                     .on_click(cx.listener(move |v, _, w, cx| {
                         cx.stop_propagation();
                         v.close_tab(id, w, cx);
-                        if v.tabs.len() <= 1 {
+                        if v.close_pending {
+                            v.dropdowns[DropdownKind::TabList as usize].open = false;
+                            cx.notify();
+                        } else if v.tabs.len() <= 1 {
                             v.set_dropdown_open(DropdownKind::TabList, false, w, cx);
                         }
                     }))
@@ -2285,5 +2293,119 @@ mod tests {
             terminal_key_bytes(&key("enter", None, alt), false),
             Some(b"\x1b\r".to_vec())
         );
+    }
+
+    #[gpui::test]
+    async fn tab_list_dropdown_closes_when_tabs_drop_to_one(cx: &mut gpui::TestAppContext) {
+        let dir = crate::services::test_support::TestDir::new("terminal-tablist");
+        cx.update(gpui_component::init);
+        let root = dir.0.clone();
+        let (view, vcx) = cx.add_window_view(move |_, cx| TerminalView::new(root, cx));
+
+        vcx.update_window_entity(&view, |v, w, cx| {
+            v.add_tab(w, cx);
+            assert_eq!(v.tabs.len(), 2);
+            v.set_dropdown_open(DropdownKind::TabList, true, w, cx);
+            assert!(v.dropdowns[DropdownKind::TabList as usize].open);
+
+            let second_id = v.tabs[1].id;
+            v.remove_tab(second_id, w, cx);
+            assert_eq!(v.tabs.len(), 1);
+            assert!(!v.dropdowns[DropdownKind::TabList as usize].open);
+
+            v.add_tab(w, cx);
+            assert_eq!(v.tabs.len(), 2);
+            assert!(!v.dropdowns[DropdownKind::TabList as usize].open);
+        });
+        vcx.run_until_parked();
+
+        // Verify TerminalSession is reachable via Tab focus traversal.
+        vcx.update(|w, _| w.blur());
+        vcx.run_until_parked();
+        let mut saw_terminal = false;
+        for _ in 0..12 {
+            vcx.update(|w, _| w.focus_next());
+            vcx.update_window_entity(&view, |v, w, cx| {
+                if let Some(s) = v.tabs[v.active].content.terminal() {
+                    saw_terminal |= s.read(cx).focus_handle.is_focused(w);
+                }
+            });
+        }
+        assert!(saw_terminal, "TerminalSession must be reachable via Tab");
+    }
+
+    #[gpui::test]
+    async fn terminal_session_clears_stuck_drag_and_selection_on_blur(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Host {
+            session: Entity<TerminalSession>,
+            other: FocusHandle,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .child(self.session.clone())
+                    .child(div().id("other-pane").track_focus(&self.other).size_4())
+            }
+        }
+
+        let dir = crate::services::test_support::TestDir::new("terminal-selection");
+        cx.update(gpui_component::init);
+        let root = dir.0.clone();
+        let (host, vcx) = cx.add_window_view(move |_, cx| Host {
+            session: cx.new(|cx| TerminalSession::new(root, TerminalSize::default(), cx)),
+            other: cx.focus_handle(),
+        });
+        let session = vcx.read_entity(&host, |h, _| h.session.clone());
+        let other = vcx.read_entity(&host, |h, _| h.other.clone());
+
+        vcx.update(|w, cx| {
+            w.activate_window();
+            cx.activate(true);
+        });
+        vcx.simulate_keystrokes("f9");
+        vcx.update_window_entity(&session, |s, w, cx| {
+            s.engine.feed(b"hello world\r\n");
+            s.engine.select_all();
+            assert!(s.engine.selected_text().is_some());
+            s.rt.selecting = true;
+            let move_ev = gpui::MouseMoveEvent {
+                position: gpui::point(px(20.0), px(20.0)),
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            };
+            s.on_mouse_move(&move_ev, w, cx);
+            assert!(!s.rt.selecting);
+            w.focus(&s.focus_handle);
+            cx.notify();
+        });
+        vcx.simulate_keystrokes("f9");
+
+        // Moving focus to another pane blurs the terminal and clears its selection.
+        vcx.update(|w, _| w.focus(&other));
+        vcx.simulate_keystrokes("f9");
+        vcx.read_entity(&session, |s, _| {
+            assert!(s.engine.selected_text().is_none());
+        });
+
+        // In mouse-tracking mode, a plain left click clears a prior selection.
+        vcx.update_window_entity(&session, |s, w, cx| {
+            s.engine.feed(b"\x1b[?1000h");
+            assert!(s.engine.modes().mouse_tracking);
+            s.engine.select_all();
+            assert!(s.engine.selected_text().is_some());
+            let down_ev = gpui::MouseDownEvent {
+                button: MouseButton::Left,
+                position: gpui::point(px(20.0), px(20.0)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            };
+            s.on_mouse_down(&down_ev, w, cx);
+            assert!(s.engine.selected_text().is_none());
+        });
     }
 }

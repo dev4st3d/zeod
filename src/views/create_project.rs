@@ -16,7 +16,7 @@ use super::controls::{
 use crate::services::project_root::{self, CreateProjectError};
 use crate::theme::{self, terminal_manager as chrome};
 
-actions!(create_project, [FocusNextControl]);
+actions!(create_project, [FocusNextControl, FocusPrevControl]);
 
 const DIALOG_CONTEXT: &str = "CreateProjectDialog";
 const DIALOG_WIDTH: f32 = 460.0;
@@ -101,21 +101,20 @@ impl CreateProjectDialog {
             creating: false,
             error: None,
             focus: cx.focus_handle(),
-            first_stop: cx.focus_handle(),
-            cancel_stop: cx.focus_handle(),
-            create_stop: cx.focus_handle(),
+            first_stop: cx.focus_handle().tab_stop(true),
+            cancel_stop: cx.focus_handle().tab_stop(true),
+            create_stop: cx.focus_handle().tab_stop(true),
             _input_sub: input_sub,
             _root_check: root_check,
         }
     }
 
-    /// Deeper context outranks Root's Tab binding so focus stays inside the dialog.
+    /// Deeper context outranks Root's Tab bindings so focus stays inside the dialog.
     pub(crate) fn bind_keys(cx: &mut App) {
-        cx.bind_keys([KeyBinding::new(
-            "tab",
-            FocusNextControl,
-            Some(DIALOG_CONTEXT),
-        )]);
+        cx.bind_keys([
+            KeyBinding::new("tab", FocusNextControl, Some(DIALOG_CONTEXT)),
+            KeyBinding::new("shift-tab", FocusPrevControl, Some(DIALOG_CONTEXT)),
+        ]);
     }
 
     pub(crate) fn is_creating(&self) -> bool {
@@ -219,7 +218,7 @@ impl CreateProjectDialog {
                     chrome::CONTROL_HEIGHT,
                     can_close,
                 )
-                .track_focus(&self.first_stop)
+                .track_focus(&self.first_stop.clone().tab_stop(can_close))
                 .tooltip(text_tooltip("Cancel · Esc"))
                 .on_click_if(
                     can_close,
@@ -445,7 +444,7 @@ impl CreateProjectDialog {
             )
             .child(
                 action_button("create-project-cancel", "Cancel", can_cancel)
-                    .track_focus(&self.cancel_stop)
+                    .track_focus(&self.cancel_stop.clone().tab_stop(can_cancel))
                     .on_click_if(
                         can_cancel,
                         cx.listener(|_, _, _, cx| cx.emit(CreateProjectEvent::Closed)),
@@ -462,7 +461,7 @@ impl CreateProjectDialog {
                 )
                 .debug_selector(|| "create-project-submit".into())
                 .font_weight(FontWeight::SEMIBOLD)
-                .track_focus(&self.create_stop)
+                .track_focus(&self.create_stop.clone().tab_stop(can_submit))
                 .on_click_if(can_submit, cx.listener(|v, _, w, cx| v.submit(w, cx))),
             )
     }
@@ -485,6 +484,9 @@ impl Render for CreateProjectDialog {
             .occlude()
             .on_action(
                 cx.listener(|v, _: &FocusNextControl, w, cx| v.step_dialog_focus(true, w, cx)),
+            )
+            .on_action(
+                cx.listener(|v, _: &FocusPrevControl, w, cx| v.step_dialog_focus(false, w, cx)),
             )
             .on_action(cx.listener(|v, _: &gpui_component::input::Escape, _, cx| {
                 if !v.creating {
@@ -615,5 +617,40 @@ mod tests {
         vcx.run_until_parked();
 
         assert_eq!(*events.borrow(), vec![CreateProjectEvent::Closed]);
+    }
+
+    #[gpui::test]
+    async fn tab_and_shift_tab_cycle_dialog_controls_and_wrap(cx: &mut TestAppContext) {
+        let root = TestDir::new("create-project-tab");
+        let (dialog, _events, vcx) = open_dialog(root.0.clone(), cx);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("a p p");
+        vcx.run_until_parked();
+
+        let mut saw_close = false;
+        let mut saw_cancel = false;
+        let mut saw_submit = false;
+        for _ in 0..10 {
+            vcx.simulate_keystrokes("tab");
+            vcx.run_until_parked();
+            vcx.update_window_entity(&dialog, |d, w, cx| {
+                assert!(d.focus.contains_focused(w, cx));
+                saw_close |= d.first_stop.is_focused(w);
+                saw_cancel |= d.cancel_stop.is_focused(w);
+                saw_submit |= d.create_stop.is_focused(w);
+            });
+        }
+        assert!(saw_close, "Close button must be reachable via Tab");
+        assert!(saw_cancel, "Cancel button must be reachable via Tab");
+        assert!(saw_submit, "Submit button must be reachable via Tab");
+
+        vcx.update_window_entity(&dialog, |d, w, _| w.focus(&d.first_stop));
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("shift-tab");
+        vcx.run_until_parked();
+        vcx.update_window_entity(&dialog, |d, w, cx| {
+            assert!(d.focus.contains_focused(w, cx));
+            assert!(d.create_stop.is_focused(w));
+        });
     }
 }

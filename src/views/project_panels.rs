@@ -138,6 +138,7 @@ pub(super) struct FilesPanel {
     terminal: WeakEntity<TerminalView>,
     filter_input: Entity<InputState>,
     _filter_subscription: Subscription,
+    _focus_subscription: Subscription,
     s: FilesState,
 }
 
@@ -148,21 +149,40 @@ impl FilesPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus = cx.focus_handle().tab_stop(true);
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files…"));
         let _filter_subscription = cx.subscribe(&filter_input, |v, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 v.set_filter(input.read(cx).value().to_string(), cx);
             }
         });
+        let _focus_subscription = cx.on_focus_out(&focus, window, |v, _, _, cx| {
+            let mut changed = v.s.selection_visible || !v.s.marked.is_empty();
+            v.clear_selection();
+            if v.s.operation.is_none() && v.s.edit.take().is_some() {
+                v.s.operation_error = None;
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+        });
         Self {
             root,
-            focus: cx.focus_handle(),
+            focus,
             scroll: UniformListScrollHandle::new(),
             terminal,
             filter_input,
             _filter_subscription,
+            _focus_subscription,
             s: FilesState::default(),
         }
+    }
+
+    fn clear_selection(&mut self) {
+        self.s.marked.clear();
+        self.s.selection_visible = false;
+        self.sync_marked_drag();
     }
 
     pub(super) fn activate(&mut self, cx: &mut Context<Self>) {
@@ -174,9 +194,11 @@ impl FilesPanel {
 
     pub(super) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.activate(cx);
-        self.s.selection_visible = true;
-        if self.s.marked.is_empty() {
-            self.select(self.s.selected, false, false, self.s.selected);
+        if !self.s.rows.is_empty() {
+            self.s.selection_visible = true;
+            if self.s.marked.is_empty() {
+                self.select(self.s.selected, false, false, self.s.selected);
+            }
         }
         window.focus(&self.focus);
         cx.notify();
@@ -222,7 +244,14 @@ impl FilesPanel {
                 self.s.expanded = st.expanded;
                 self.scroll = st.scroll;
                 self.rebuild_rows();
-                self.s.marked = st.marked;
+                let visible: HashSet<&Path> =
+                    self.s.rows.iter().map(|r| r.entry.path.as_path()).collect();
+                self.s.marked = st
+                    .marked
+                    .into_iter()
+                    .filter(|p| visible.contains(p.as_path()))
+                    .collect();
+                self.s.selection_visible = !self.s.marked.is_empty();
                 self.sync_marked_drag();
                 self.s.selected = self.restore_selected(st.selected.as_deref(), 0);
             } else {
@@ -441,13 +470,12 @@ impl FilesPanel {
                     })
                 })
                 .collect();
-            self.s.selected = self.restore_selected(sel_path.as_deref(), 0);
-            return;
+        } else {
+            let mut rows = std::mem::take(&mut self.s.rows);
+            rows.clear();
+            self.append_rows(&self.root, 0, false, &mut rows);
+            self.s.rows = rows;
         }
-        let mut rows = std::mem::take(&mut self.s.rows);
-        rows.clear();
-        self.append_rows(&self.root, 0, false, &mut rows);
-        self.s.rows = rows;
         let visible: HashSet<&Path> = self.s.rows.iter().map(|r| r.entry.path.as_path()).collect();
         self.s.marked.retain(|p| visible.contains(p.as_path()));
         if let Some(target) = self.s.pending_select.as_ref()
@@ -460,11 +488,10 @@ impl FilesPanel {
         }
         let fallback = self.s.selected.min(self.s.rows.len().saturating_sub(1));
         self.s.selected = self.restore_selected(sel_path.as_deref(), fallback);
-        if self.s.selection_visible && self.s.marked.is_empty() {
-            self.select(self.s.selected, false, false, self.s.selected);
-        } else {
-            self.sync_marked_drag();
+        if self.s.marked.is_empty() {
+            self.s.selection_visible = false;
         }
+        self.sync_marked_drag();
     }
 
     fn open_row(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -502,6 +529,7 @@ impl FilesPanel {
                 "escape" => {
                     self.s.edit = None;
                     self.s.operation_error = None;
+                    self.clear_selection();
                 }
                 _ => return,
             }
@@ -512,12 +540,22 @@ impl FilesPanel {
             return;
         }
         let prev = self.s.selected;
-        if let Some(next) = step_list(Some(self.s.selected), self.s.rows.len(), key) {
+        let cur = self.s.selection_visible.then_some(self.s.selected);
+        if let Some(next) = step_list(cur, self.s.rows.len(), key) {
             self.s.selected = next;
         } else {
-            match (key, self.s.rows.get(self.s.selected)) {
-                ("f5", _) => self.refresh(cx),
-                ("enter" | "space", _) => self.open_row(self.s.selected, cx),
+            let active_row = self
+                .s
+                .selection_visible
+                .then(|| self.s.rows.get(self.s.selected))
+                .flatten();
+            match (key, active_row) {
+                ("f5", _) => {
+                    self.refresh(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                ("enter" | "space", Some(_)) => self.open_row(self.s.selected, cx),
                 ("right", Some(r))
                     if r.entry.is_dir && !self.s.expanded.contains(&r.entry.path) =>
                 {
@@ -547,7 +585,7 @@ impl FilesPanel {
             event.keystroke.modifiers.shift,
             prev,
         );
-        self.s.selection_visible = true;
+        self.s.selection_visible = !self.s.marked.is_empty();
         self.scroll
             .scroll_to_item(self.s.selected, ScrollStrategy::Center);
         cx.stop_propagation();
@@ -558,17 +596,28 @@ impl FilesPanel {
         &self,
         el: Stateful<Div>,
         dest: PathBuf,
+        border_only: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let (hover, ext) = (dest.clone(), dest.clone());
         el.drag_over::<file_actions::FileDrag>(move |s, d, w, _| {
             if file_actions::accepts_drop(&d.paths, &hover, !w.modifiers().control) {
-                s.bg(theme::selection())
+                if border_only {
+                    s.border_color(theme::focus())
+                } else {
+                    s.bg(theme::selection())
+                }
             } else {
                 s
             }
         })
-        .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::selection()))
+        .drag_over::<ExternalPaths>(move |s, _, _, _| {
+            if border_only {
+                s.border_color(theme::focus())
+            } else {
+                s.bg(theme::selection())
+            }
+        })
         .on_drop(cx.listener(move |v, d: &file_actions::FileDrag, w, cx| {
             cx.stop_propagation();
             let cut = !w.modifiers().control;
@@ -623,8 +672,7 @@ impl FilesPanel {
             .is_some_and(|st| st.loading);
         let expanded = self.s.expanded.contains(&row.entry.path);
         let is_marked = self.s.marked.contains(&row.entry.path);
-        let selected =
-            is_marked || ((self.s.selection_visible || focused) && index == self.s.selected);
+        let selected = is_marked;
         let color = match marker {
             Some(m) => marker_meta(m).0,
             None if ignored && selected => theme::ash(),
@@ -656,6 +704,7 @@ impl FilesPanel {
                 None => p.into_owned().into(),
             }
         }))
+        .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |v, e: &MouseDownEvent, w, cx| {
@@ -666,6 +715,10 @@ impl FilesPanel {
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |v, e: &MouseDownEvent, w, cx| {
+                cx.stop_propagation();
+                if v.s.operation.is_none() && v.s.edit.take().is_some() {
+                    v.s.operation_error = None;
+                }
                 w.focus(&v.focus);
                 let m = e.modifiers;
                 let unmarked =
@@ -675,22 +728,22 @@ impl FilesPanel {
                 if m.control || m.shift || unmarked {
                     v.select(index, m.control, m.shift, v.s.selected);
                 }
-                v.s.selection_visible = true;
+                v.s.selection_visible = !v.s.marked.is_empty();
                 cx.notify();
             }),
         )
         .on_click(cx.listener(move |v, e: &ClickEvent, _, cx| {
             if !e.modifiers().control && !e.modifiers().shift {
                 v.select(index, false, false, index);
+                v.s.selection_visible = !v.s.marked.is_empty();
                 if v.s.rows.get(index).is_some_and(|r| r.entry.is_dir) || e.click_count() == 2 {
                     v.open_row(index, cx);
                 }
             }
             cx.notify();
-        }))
-        .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()));
+        }));
         let inner = self
-            .with_file_drop(inner, entry_dir(&row.entry, &self.root), cx)
+            .with_file_drop(inner, entry_dir(&row.entry, &self.root), false, cx)
             .child(
                 div()
                     .row(0.0)
@@ -766,13 +819,24 @@ impl Render for FilesPanel {
             .font_weight(FontWeight::SEMIBOLD)
             .hover(|s| s.bg(theme::panel_hover()))
             .focus_visible(|s| s.border_color(theme::focus()))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|v, e: &MouseDownEvent, w, cx| {
+                    v.open_root_context_menu(e.position, w, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .on_act(true, cx, |v, w, cx| {
+                if v.s.operation.is_none() && v.s.edit.take().is_some() {
+                    v.s.operation_error = None;
+                }
+                v.clear_selection();
                 v.s.root_collapsed = !v.s.root_collapsed;
                 w.focus(&v.focus);
                 cx.notify();
             });
         let root_header = self
-            .with_file_drop(root_header, self.root.clone(), cx)
+            .with_file_drop(root_header, self.root.clone(), false, cx)
             .child(
                 icon_svg(
                     chevron_icon(!self.s.root_collapsed),
@@ -815,22 +879,34 @@ impl Render for FilesPanel {
             .filter(|_| self.s.edit.is_none());
         let truncated = self.s.directories.values().any(|st| st.truncated);
 
-        panel_shell("files-panel", &self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(
-                div()
-                    .on_key_down(cx.listener(Self::on_filter_key))
-                    .child(filter_field(&self.filter_input, 12.0, 8.0)),
+        let tree_area = div()
+            .id("file-tree-area")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(rgba(0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _, w, cx| {
+                    if v.s.operation.is_none() && v.s.edit.take().is_some() {
+                        v.s.operation_error = None;
+                    }
+                    v.clear_selection();
+                    w.focus(&v.focus);
+                    cx.notify();
+                }),
             )
-            .children(self.s.edit.as_ref().map(|e| {
-                e.render(
-                    &self.root,
-                    self.s.operation.is_some(),
-                    self.s.operation_error.as_deref(),
-                    cx,
-                )
-            }))
-            .child(root_header)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|v, e: &MouseDownEvent, w, cx| {
+                    v.open_root_context_menu(e.position, w, cx);
+                    cx.stop_propagation();
+                }),
+            );
+        let tree_area = self
+            .with_file_drop(tree_area, self.root.clone(), true, cx)
             .child(
                 uniform_list(
                     "file-tree",
@@ -848,7 +924,32 @@ impl Render for FilesPanel {
                 .track_scroll(self.scroll.clone())
                 .flex_1()
                 .min_h_0(),
+            );
+
+        panel_shell("files-panel", &self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .child(
+                div()
+                    .on_action(cx.listener(|v, _: &gpui_component::input::Escape, w, cx| {
+                        if !v.s.filter.query.is_empty() {
+                            v.filter_input.update(cx, |i, cx| i.set_value("", w, cx));
+                        }
+                        w.focus(&v.focus);
+                        cx.stop_propagation();
+                    }))
+                    .on_key_down(cx.listener(Self::on_filter_key))
+                    .child(filter_field(&self.filter_input, 12.0, 8.0)),
             )
+            .children(self.s.edit.as_ref().map(|e| {
+                e.render(
+                    &self.root,
+                    self.s.operation.is_some(),
+                    self.s.operation_error.as_deref(),
+                    cx,
+                )
+            }))
+            .child(root_header)
+            .child(tree_area)
             .children(notices.into_iter().flatten().map(message))
             .children(
                 (has_query && self.s.rows.is_empty() && !self.s.filter.loading).then(|| {
@@ -930,8 +1031,11 @@ struct GitState {
     operation: Option<&'static str>,
     operation_error: Option<String>,
     notice: Option<String>,
+    notice_generation: u64,
+    notice_task: Option<Task<()>>,
     pending_discard: Option<workflow::DiscardPlan>,
     publish_picker: bool,
+    publish_trigger_bounds: Option<Bounds<Pixels>>,
     review_file: Option<ReviewFile>,
     refresh_review: bool,
     rows: Vec<project_git::ChangeRow>,
@@ -960,6 +1064,7 @@ pub(super) struct GitPanel {
     terminal: WeakEntity<TerminalView>,
     branch_input: Entity<InputState>,
     _branch_subscription: Subscription,
+    _focus_subscription: Subscription,
     focus: FocusHandle,
     scroll: gpui::ListState,
     s: GitState,
@@ -995,6 +1100,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus = cx.focus_handle().tab_stop(true);
         let commit_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .multi_line(true)
@@ -1016,6 +1122,12 @@ impl GitPanel {
                         cx.notify();
                     }
                 }
+                InputEvent::Focus => {
+                    if v.s.selection_visible {
+                        v.s.selection_visible = false;
+                    }
+                    cx.notify();
+                }
                 _ => cx.notify(),
             },
         );
@@ -1032,6 +1144,14 @@ impl GitPanel {
                 _ => {}
             },
         );
+        let _focus_subscription = cx.on_focus_out(&focus, window, |v, _, _, cx| {
+            let changed = std::mem::take(&mut v.s.selection_visible)
+                | std::mem::take(&mut v.s.publish_picker)
+                | v.s.pending_discard.take().is_some();
+            if changed {
+                cx.notify();
+            }
+        });
         Self {
             root: Arc::new(root),
             commit_input,
@@ -1040,7 +1160,8 @@ impl GitPanel {
             terminal,
             branch_input,
             _branch_subscription,
-            focus: cx.focus_handle(),
+            _focus_subscription,
+            focus,
             scroll: gpui::ListState::new(0, gpui::ListAlignment::Top, px(200.0)),
             s: GitState::default(),
         }
@@ -1054,7 +1175,7 @@ impl GitPanel {
 
     pub(super) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.activate(cx);
-        self.s.selection_visible = true;
+        self.s.selection_visible = controls::keyboard_in_use() && !self.s.rows.is_empty();
         window.focus(&self.focus);
         cx.notify();
     }
@@ -1468,15 +1589,32 @@ impl GitPanel {
         if self.history.visible {
             return self.history_key(event, window, cx);
         }
-        if let Some(next) = step_list(Some(self.s.selected), self.s.rows.len(), key) {
+        if key == "escape" && self.s.selection_visible {
+            self.s.selection_visible = false;
+            cx.stop_propagation();
+            return cx.notify();
+        }
+        let cur = self.s.selection_visible.then_some(self.s.selected);
+        if let Some(next) = step_list(cur, self.s.rows.len(), key) {
             self.s.selected = next;
         } else {
-            match (key, self.s.rows.get(self.s.selected)) {
-                ("f5", _) => self.refresh(cx),
-                ("b", _) if !self.git_busy() && !self.s.not_repository => {
-                    self.toggle_branch_picker()
+            let active_row = self
+                .s
+                .selection_visible
+                .then(|| self.s.rows.get(self.s.selected))
+                .flatten();
+            match (key, active_row) {
+                ("f5", _) => {
+                    self.refresh(cx);
+                    cx.stop_propagation();
+                    return;
                 }
-                ("enter" | "space", _) => self.open_change(self.s.selected, cx),
+                ("b", _) if !self.git_busy() && !self.s.not_repository => {
+                    self.toggle_branch_picker();
+                    cx.stop_propagation();
+                    return cx.notify();
+                }
+                ("enter" | "space", Some(_)) => self.open_change(self.s.selected, cx),
                 ("left" | "right", Some(row))
                     if row.entry.is_none()
                         && self.s.collapsed.contains(&(row.kind, row.path.clone()))
@@ -1501,7 +1639,7 @@ impl GitPanel {
                 _ => return,
             }
         }
-        self.s.selection_visible = true;
+        self.s.selection_visible = !self.s.rows.is_empty();
         self.scroll.scroll_to_reveal_item(self.s.selected);
         cx.stop_propagation();
         cx.notify();
@@ -1826,4 +1964,159 @@ fn filename(path: &Path) -> Div {
         .to_string_lossy();
     let (stem, ext) = split_filename(&name);
     render_filename(stem, ext)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::services::test_support::TestDir;
+
+    fn make_entry(path: PathBuf, is_dir: bool) -> DirectoryEntry {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        DirectoryEntry {
+            name,
+            path,
+            is_dir,
+            is_symlink: false,
+        }
+    }
+
+    #[gpui::test]
+    async fn files_panel_selection_ctrl_unselect_escape_and_filter_pruning(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = TestDir::new("files-panel-ux");
+        let folder = dir.join("folder");
+        let file_a = dir.join("alpha.txt");
+        let file_b = dir.join("beta.txt");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&file_a, "a").unwrap();
+        std::fs::write(&file_b, "b").unwrap();
+
+        cx.update(gpui_component::init);
+        let root = dir.0.clone();
+        let (panel, vcx) = cx.add_window_view(move |window, cx| {
+            let term = cx.new(|cx| TerminalView::new(root.clone(), cx));
+            FilesPanel::new(root, term.downgrade(), window, cx)
+        });
+
+        let rows_entries = vec![
+            make_entry(folder.clone(), true),
+            make_entry(file_a.clone(), false),
+            make_entry(file_b.clone(), false),
+        ];
+        vcx.update_entity(&panel, |p, cx| {
+            p.s.directories.insert(
+                p.root.clone(),
+                DirectoryState {
+                    entries: rows_entries.clone(),
+                    loading: false,
+                    ..Default::default()
+                },
+            );
+            p.rebuild_rows();
+            p.select(0, false, false, 0);
+            p.s.selection_visible = true;
+            assert_eq!(p.destination(), folder);
+
+            // Ctrl+Click unselecting the last marked item clears selection and restores root destination.
+            p.select(0, true, false, 0);
+            p.s.selection_visible = !p.s.marked.is_empty();
+            assert!(p.s.marked.is_empty());
+            assert!(!p.s.selection_visible);
+            assert_eq!(p.destination(), p.root);
+
+            // Filtering prunes marked items that are hidden by the filter.
+            p.select(0, false, false, 0);
+            p.select(1, true, false, 0);
+            p.s.selection_visible = true;
+            assert_eq!(p.s.marked.len(), 2);
+            p.s.filter.query = "beta".into();
+            p.s.filter.entries = vec![make_entry(file_b.clone(), false)];
+            p.rebuild_rows();
+            assert!(p.s.marked.is_empty());
+            assert!(!p.s.selection_visible);
+
+            // Restore unfiltered rows and select folder, then press Escape.
+            p.s.filter = FilterState::default();
+            p.rebuild_rows();
+            p.select(0, false, false, 0);
+            p.s.selection_visible = true;
+            cx.notify();
+        });
+
+        vcx.update_window_entity(&panel, |p, w, cx| {
+            w.focus(&p.focus);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+
+        vcx.read_entity(&panel, |p, _| {
+            assert!(p.s.marked.is_empty());
+            assert!(!p.s.selection_visible);
+            assert_eq!(p.destination(), p.root);
+        });
+
+        // Verify FilesPanel is reachable via Tab focus traversal.
+        vcx.update(|w, _| w.blur());
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.focus_next());
+        vcx.update_window_entity(&panel, |p, w, _| {
+            assert!(p.focus.is_focused(w));
+        });
+    }
+
+    #[gpui::test]
+    async fn git_panel_clears_selection_on_escape_and_dismisses_notice_and_overlays(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = TestDir::new("git-panel-ux");
+        cx.update(gpui_component::init);
+        let root = dir.0.clone();
+        let (panel, vcx) = cx.add_window_view(move |window, cx| {
+            let term = cx.new(|cx| TerminalView::new(root.clone(), cx));
+            GitPanel::new(root, term.downgrade(), window, cx)
+        });
+
+        vcx.update_window_entity(&panel, |p, w, cx| {
+            p.s.selection_visible = true;
+            p.s.publish_picker = true;
+            p.s.notice = Some("Changes staged.".into());
+            w.focus(&p.focus);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        // First Escape dismisses publish picker and preserves focus on GitPanel.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update_window_entity(&panel, |p, w, _| {
+            assert!(!p.s.publish_picker);
+            assert!(p.s.selection_visible);
+            assert!(p.focus.is_focused(w));
+        });
+
+        // Second Escape clears row selection.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read_entity(&panel, |p, _| {
+            assert!(!p.s.selection_visible);
+        });
+
+        // Verify GitPanel is reachable via Tab focus traversal.
+        vcx.update(|w, _| w.blur());
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.focus_next());
+        vcx.update_window_entity(&panel, |p, w, _| {
+            assert!(p.focus.is_focused(w));
+        });
+    }
 }

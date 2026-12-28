@@ -203,24 +203,40 @@ impl DiffView {
                         )
                         .child(div().flex_1())
                         .child(
-                            bar_btn(
-                                "commit-parent",
-                                parent_label,
-                                "Choose comparison parent",
-                                ButtonVariant::Quiet,
-                                22.0,
-                                multi_parent,
-                            )
-                            .when(multi_parent, |b| {
-                                b.child(icon_svg("icons/chevron-down.svg", 11.0, theme::ash()))
-                            })
-                            .on_click_if(
-                                multi_parent,
-                                cx.listener(|v, _, _, cx| {
-                                    v.ui.parent_picker = !v.ui.parent_picker;
-                                    cx.notify();
-                                }),
-                            ),
+                            div()
+                                .flex_shrink_0()
+                                .on_children_prepainted(cx.processor(
+                                    |v, b: Vec<Bounds<Pixels>>, _, _| {
+                                        v.ui.parent_trigger_bounds = b.first().copied();
+                                    },
+                                ))
+                                .child(
+                                    bar_btn(
+                                        "commit-parent",
+                                        parent_label,
+                                        "Choose comparison parent",
+                                        ButtonVariant::Quiet,
+                                        22.0,
+                                        multi_parent,
+                                    )
+                                    .when(multi_parent, |b| {
+                                        b.child(icon_svg(
+                                            "icons/chevron-down.svg",
+                                            11.0,
+                                            theme::ash(),
+                                        ))
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click_if(
+                                        multi_parent,
+                                        cx.listener(|v, _, _, cx| {
+                                            v.ui.parent_picker = !v.ui.parent_picker;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
                         )
                         .child(
                             bar_btn(
@@ -246,6 +262,17 @@ impl DiffView {
                         .id("commit-parent-options")
                         .max_h(px(140.0))
                         .overflow_y_scroll()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down_out(cx.listener(|v, e: &gpui::MouseDownEvent, _, cx| {
+                            if !v
+                                .ui
+                                .parent_trigger_bounds
+                                .is_some_and(|b| b.contains(&e.position))
+                            {
+                                v.ui.parent_picker = false;
+                                cx.notify();
+                            }
+                        }))
                         .children(summary.parents.iter().enumerate().map(|(idx, parent)| {
                             let short: String = parent.chars().take(7).collect();
                             button(
@@ -263,8 +290,9 @@ impl DiffView {
                                 SharedString::from(format!("Compare with parent {}", idx + 1))
                             }))
                             .on_click(cx.listener(
-                                move |v, _, _, cx| {
+                                move |v, _, w, cx| {
                                     v.ui.parent_picker = false;
+                                    w.focus(&v.focus);
                                     cx.emit(DiffEvent::Review(ReviewAction::SelectParent(idx)));
                                 },
                             ))
@@ -663,6 +691,17 @@ impl DiffView {
             .text_size(px(12.0))
             .line_height(px(20.0))
             .text_color(theme::bone())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _, w, cx| {
+                    let changed = v.selection.take().is_some()
+                        | std::mem::replace(&mut v.ui.parent_picker, false);
+                    w.focus(&v.focus);
+                    if changed {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(Self::on_key))
             .child(if let Some(commit) = &self.file.commit {
                 div()

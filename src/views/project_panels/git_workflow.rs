@@ -6,6 +6,7 @@ const DISCLOSURE_WIDTH: f32 = 12.0;
 const ROW_ACTION_SIZE: f32 = 24.0;
 const ROW_ACTION_GAP: f32 = 2.0;
 const ROW_ACTIONS_WIDTH: f32 = ROW_ACTION_SIZE * 2.0 + ROW_ACTION_GAP;
+const NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SyncOp {
@@ -106,6 +107,24 @@ impl WriteAction {
 }
 
 impl GitPanel {
+    fn set_notice(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
+        self.s.notice_generation = self.s.notice_generation.wrapping_add(1);
+        let gen_id = self.s.notice_generation;
+        self.s.notice = notice;
+        self.s.notice_task = self.s.notice.is_some().then(|| {
+            let timer = cx.background_executor().timer(NOTICE_TIMEOUT);
+            cx.spawn(async move |view, cx| {
+                timer.await;
+                let _ = view.update(cx, |v, cx| {
+                    if v.s.notice_generation == gen_id && v.s.notice.take().is_some() {
+                        v.s.notice_task = None;
+                        cx.notify();
+                    }
+                });
+            })
+        });
+    }
+
     pub(super) fn git_busy(&self) -> bool {
         self.s.operation.is_some() || self.s.pending_discard.is_some()
     }
@@ -179,7 +198,7 @@ impl GitPanel {
         );
         self.s.operation = Some(action.label());
         self.s.operation_error = None;
-        self.s.notice = None;
+        self.set_notice(None, cx);
         self.s.publish_picker = false;
         if is_switch {
             self.s.branch_picker.open = false;
@@ -201,7 +220,7 @@ impl GitPanel {
                 v.s.operation = None;
                 match result {
                     Ok(notice) => {
-                        v.s.notice = notice;
+                        v.set_notice(notice, cx);
                         if is_commit {
                             v.s.commit_has_text = false;
                             v.commit_input.update(cx, |i, cx| i.set_value("", w, cx));
@@ -310,6 +329,9 @@ impl GitPanel {
         }
         if repo.upstream.is_none() && remote.is_none() {
             self.s.publish_picker = !self.s.publish_picker;
+            if self.s.publish_picker {
+                window.focus(&self.focus);
+            }
             return cx.notify();
         }
         self.run_plan(
@@ -356,7 +378,7 @@ impl GitPanel {
         }
         self.s.operation = Some("Preparing discard…");
         self.s.operation_error = None;
-        self.s.notice = None;
+        self.set_notice(None, cx);
         window.focus(&self.focus);
         let root = self.root.clone();
         spawn_bg(
@@ -494,13 +516,23 @@ impl GitPanel {
                 |u| format!("Push to {}", u.label).into(),
             ),
         };
-        icon_btn(id, op.icon(), label, variant, height, on)
+        let btn = icon_btn(id, op.icon(), label, variant, height, on)
             .tooltip(text_tooltip(tip))
             .on_act(on, cx, move |v, w, cx| match op {
                 SyncOp::Pull => v.pull_current(w, cx),
                 SyncOp::Push => v.push_current(None, w, cx),
-            })
-            .into_any_element()
+            });
+        if op == SyncOp::Push {
+            div()
+                .flex_shrink_0()
+                .on_children_prepainted(cx.processor(|v, b: Vec<Bounds<Pixels>>, _, _| {
+                    v.s.publish_trigger_bounds = b.first().copied();
+                }))
+                .child(btn)
+                .into_any_element()
+        } else {
+            btn.into_any_element()
+        }
     }
 
     pub(super) fn render_change_row(
@@ -511,7 +543,7 @@ impl GitPanel {
     ) -> AnyElement {
         let row = &self.s.rows[index];
         let section = row.path.as_os_str().is_empty();
-        let selected = (self.s.selection_visible || focused) && self.s.selected == index;
+        let selected = self.s.selection_visible && self.s.selected == index;
         let pl = chrome::SMALL_GAP + row.depth.saturating_sub(1) as f32 * chrome::TREE_INDENT;
         let content = list_row_surface(
             ("git-row", index),
@@ -523,6 +555,7 @@ impl GitPanel {
         )
         .group("git-change-row")
         .debug_selector(move || format!("git-row-{index}"))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_act(true, cx, move |v, w, cx| {
             w.focus(&v.focus);
             v.s.selection_visible = true;
@@ -995,11 +1028,17 @@ impl GitPanel {
             .children(self.s.pending_discard.as_ref().map(|plan| {
                 let (title, subject, detail, confirm) = discard_copy(plan, &self.root);
                 div()
+                    .id("git-pending-discard")
                     .col(8.0)
                     .p(px(12.0))
                     .border_t_1()
                     .border_color(theme::edge())
                     .bg(theme::chrome())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down_out(cx.listener(|v, _, _, cx| {
+                        v.s.pending_discard = None;
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -1067,10 +1106,32 @@ impl GitPanel {
                     .as_ref()
                     .filter(|_| self.s.operation_error.is_none())
                     .map(|n| {
-                        detail_text(n.clone())
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .text_color(theme::success())
+                        div()
+                            .id("git-notice")
+                            .row(6.0)
+                            .px_lr(12.0, 8.0)
+                            .py(px(4.0))
+                            .child(
+                                detail_text(n.clone())
+                                    .flex_min()
+                                    .whitespace_normal()
+                                    .text_color(theme::success()),
+                            )
+                            .child(
+                                icon_button(
+                                    "dismiss-git-notice",
+                                    "icons/close.svg",
+                                    12.0,
+                                    22.0,
+                                    true,
+                                )
+                                .tooltip(text_tooltip("Dismiss"))
+                                .on_act(true, cx, |v, w, cx| {
+                                    v.set_notice(None, cx);
+                                    w.focus(&v.focus);
+                                    cx.notify();
+                                }),
+                            )
                     }),
             )
             .into_any_element()
@@ -1267,12 +1328,24 @@ impl GitPanel {
         )
     }
 
-    fn render_publish_picker(&self, busy: bool, cx: &mut Context<Self>) -> Div {
+    fn render_publish_picker(&self, busy: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let branch = self.branch().unwrap_or("branch").to_owned();
         div()
+            .id("git-publish-picker")
             .col(6.0)
             .p(px(12.0))
             .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|v, e: &MouseDownEvent, _, cx| {
+                if !v
+                    .s
+                    .publish_trigger_bounds
+                    .is_some_and(|b| b.contains(&e.position))
+                {
+                    v.s.publish_picker = false;
+                    cx.notify();
+                }
+            }))
             .child(div().text_size(px(12.0)).child("Publish branch"))
             .children(
                 self.s
@@ -1305,8 +1378,9 @@ impl GitPanel {
                 controls::action_button("cancel-publish", "Cancel", !busy).on_act(
                     !busy,
                     cx,
-                    |v, _, cx| {
+                    |v, w, cx| {
                         v.s.publish_picker = false;
+                        w.focus(&v.focus);
                         cx.notify();
                     },
                 ),
@@ -1331,7 +1405,16 @@ impl GitPanel {
             self.clean_state(cx)
         } else {
             div()
+                .id("git-changes-area")
                 .pane()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, _, w, cx| {
+                        v.s.selection_visible = false;
+                        w.focus(&v.focus);
+                        cx.notify();
+                    }),
+                )
                 .child(
                     gpui::list(
                         self.scroll.clone(),

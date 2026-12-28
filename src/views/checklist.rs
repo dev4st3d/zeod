@@ -3,13 +3,13 @@
 use std::collections::VecDeque;
 
 use gpui::{
-    AnyElement, Context, Div, Entity, EventEmitter, FocusHandle, KeyDownEvent, Render,
-    ScrollHandle, SharedString, Stateful, Subscription, Window, div, prelude::*, px,
+    AnyElement, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString,
+    Stateful, Subscription, Window, anchored, deferred, div, prelude::*, px,
 };
 use gpui_component::{
-    button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
-    menu::DropdownMenu,
+    menu::PopupMenu,
 };
 
 use super::controls::{
@@ -54,10 +54,14 @@ pub(super) struct ChecklistView {
     progress: Vec<Vec<(usize, usize)>>,
     no_reminders: bool,
     focus: FocusHandle,
+    editor_focus: FocusHandle,
     input: Entity<InputState>,
     _input_subscription: Subscription,
+    _focus_subscriptions: [Subscription; 2],
     editing: Option<Edit>,
     selected: Option<Selection>,
+    row_menu: Option<(Selection, Entity<PopupMenu>, Point<Pixels>, Subscription)>,
+    dismissed_menu_sel: Option<Selection>,
     undo: VecDeque<Checklist>,
     /// Banner copy for the delete that `Undo` can still reverse.
     deleted: Option<&'static str>,
@@ -75,10 +79,25 @@ impl ChecklistView {
     }
 
     pub(super) fn new(data: Checklist, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle().tab_stop(true);
+        let editor_focus = cx.focus_handle();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Add a reminder…"));
         let sub = cx.subscribe_in(&input, window, |view, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 view.submit(window, cx);
+            }
+        });
+        let panel_blur = cx.on_focus_out(&focus, window, |v, _, _, cx| {
+            let changed = v.selected.take().is_some()
+                | v.editing.take().is_some()
+                | v.row_menu.take().is_some();
+            if changed {
+                cx.notify();
+            }
+        });
+        let editor_blur = cx.on_focus_out(&editor_focus, window, |v, _, _, cx| {
+            if v.editing.take().is_some() {
+                cx.notify();
             }
         });
         let mut view = Self {
@@ -86,11 +105,15 @@ impl ChecklistView {
             visible_rows: Vec::new(),
             progress: Vec::new(),
             no_reminders: true,
-            focus: cx.focus_handle(),
+            focus,
+            editor_focus,
             input,
             _input_subscription: sub,
+            _focus_subscriptions: [panel_blur, editor_blur],
             editing: None,
             selected: None,
+            row_menu: None,
+            dismissed_menu_sel: None,
             undo: VecDeque::new(),
             deleted: None,
             scroll: ScrollHandle::new(),
@@ -125,6 +148,25 @@ impl ChecklistView {
                 .extend(section.visible().into_iter().map(|t| Selection(s, Some(t))));
             self.progress.push(section.progress_all());
         }
+        if let Some(sel) = self.selected
+            && !self.visible_rows.contains(&sel)
+        {
+            let fallback = Selection(sel.0, None);
+            self.selected = self.visible_rows.contains(&fallback).then_some(fallback);
+        }
+        if self
+            .row_menu
+            .as_ref()
+            .is_some_and(|(sel, ..)| !self.visible_rows.contains(sel))
+        {
+            self.row_menu = None;
+        }
+    }
+
+    fn scroll_to_editor(&self) {
+        let index = self.visible_rows.len() + usize::from(self.no_reminders);
+        self.scroll.scroll_to_bottom();
+        self.scroll.scroll_to_item(index);
     }
 
     fn checkpoint(&mut self) {
@@ -164,6 +206,7 @@ impl ChecklistView {
         self.data = data;
         self.selected = None;
         self.editing = None;
+        self.row_menu = None;
         self.deleted = None;
         window.focus(&self.focus);
         self.changed(cx);
@@ -185,15 +228,14 @@ impl ChecklistView {
             }
             Edit::Add(..) | Edit::NewSection => String::new(),
         };
+        self.row_menu = None;
         self.editing = Some(edit);
         self.input.update(cx, |input, cx| {
             input.set_placeholder(edit_meta(edit).1, window, cx);
             input.set_value(value, window, cx);
             input.focus(window, cx);
         });
-        if matches!(edit, Edit::Add(..) | Edit::NewSection) {
-            self.scroll.scroll_to_bottom();
-        }
+        self.scroll_to_editor();
         cx.notify();
     }
 
@@ -201,6 +243,7 @@ impl ChecklistView {
         let Some(edit) = self.editing else { return };
         let value = self.input.read(cx).value().trim().to_owned();
         if value.is_empty() {
+            self.input.update(cx, |input, cx| input.focus(window, cx));
             return;
         }
         self.checkpoint();
@@ -221,31 +264,46 @@ impl ChecklistView {
                 self.editing = Some(Edit::Add(s, None));
             }
         }
+        let close = matches!(edit, Edit::Task(..) | Edit::Section(_));
+        if close {
+            self.editing = None;
+        }
         let next = self.editing;
         self.input.update(cx, |input, cx| {
             if let Some(next) = next {
                 input.set_placeholder(edit_meta(next).1, window, cx);
             }
             input.set_value("", window, cx);
+            if !close {
+                input.focus(window, cx);
+            }
         });
-        if matches!(edit, Edit::Task(..) | Edit::Section(_)) {
-            self.editing = None;
+        if close {
             window.focus(&self.focus);
         }
         self.changed(cx);
+        if !close {
+            self.scroll_to_editor();
+        }
     }
 
     fn collapse(&mut self, selection: Selection, cx: &mut Context<Self>) {
         if !self.is_valid_selection(selection) {
             return;
         }
+        let prev_selected = self.selected;
         let section = &mut self.data.sections[selection.0];
         match selection.1 {
             Some(t) if section.subtree_end(t) > t + 1 => section.tasks[t].collapsed ^= true,
             Some(_) => return,
             None => section.collapsed ^= true,
         }
-        self.changed(cx);
+        self.recompute_cache();
+        if prev_selected.is_some_and(|cur| !self.visible_rows.contains(&cur)) {
+            self.selected = self.visible_rows.contains(&selection).then_some(selection);
+        }
+        cx.emit(ChecklistChanged);
+        cx.notify();
     }
 
     fn toggle(&mut self, selection: Selection, cx: &mut Context<Self>) {
@@ -336,9 +394,18 @@ impl ChecklistView {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
-        if key.key == "escape" && self.cancel_edit(window, cx) {
-            cx.stop_propagation();
-            return;
+        if key.key == "escape" {
+            if self.cancel_edit(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            if self.focus.is_focused(window) && self.selected.take().is_some() {
+                self.row_menu = None;
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
         }
         if !self.focus.is_focused(window) {
             return;
@@ -351,6 +418,7 @@ impl ChecklistView {
                 let Some(next) = step_list(cur, self.visible_rows.len(), key.key.as_str()) else {
                     return;
                 };
+                self.row_menu = None;
                 self.selected = Some(self.visible_rows[next]);
                 self.scroll.scroll_to_item(next);
                 cx.notify();
@@ -393,6 +461,70 @@ impl ChecklistView {
         cx.stop_propagation();
     }
 
+    fn open_row_menu(
+        &mut self,
+        sel: Selection,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_valid_selection(sel) {
+            return;
+        }
+        self.editing = None;
+        if self.row_menu.as_ref().is_some_and(|m| m.0 == sel)
+            || self.dismissed_menu_sel == Some(sel)
+        {
+            self.row_menu = None;
+            self.dismissed_menu_sel = None;
+            window.focus(&self.focus);
+            cx.notify();
+            return;
+        }
+        self.selected = Some(sel);
+        let owner = cx.entity();
+        let focus = self.focus.clone();
+        let depth_limit = sel
+            .1
+            .is_some_and(|t| self.data.sections[sel.0].tasks[t].depth >= MAX_DEPTH);
+        let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
+            menu = menu.action_context(focus);
+            for (label, cmd) in [
+                ("Add subtask", Command::Child),
+                ("Rename", Command::Rename),
+                ("Delete", Command::Delete),
+            ] {
+                if matches!(cmd, Command::Child) && (sel.1.is_none() || depth_limit) {
+                    continue;
+                }
+                menu = menu.item(deferred_menu_item(label, None, &owner, move |v, w, cx| {
+                    if v.is_valid_selection(sel) {
+                        v.selected = Some(sel);
+                        w.focus(&v.focus);
+                        v.command(cmd, w, cx);
+                    }
+                }));
+            }
+            menu
+        });
+        let sub = cx.subscribe(&menu, move |v, _, _: &DismissEvent, cx| {
+            v.row_menu = None;
+            v.dismissed_menu_sel = Some(sel);
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |v, _| {
+                    if v.dismissed_menu_sel == Some(sel) {
+                        v.dismissed_menu_sel = None;
+                    }
+                });
+            });
+            cx.notify();
+        });
+        window.focus(&menu.read(cx).focus_handle(cx));
+        self.row_menu = Some((sel, menu, position, sub));
+        cx.notify();
+    }
+
     fn disclosure_button(
         &self,
         flat_idx: usize,
@@ -407,66 +539,60 @@ impl ChecklistView {
         } else {
             "icons/chevron-down.svg"
         };
-        icon_button(
-            ("checklist-fold", flat_idx),
-            chevron,
-            12.0,
-            chrome::CHECKLIST_CONTROL_SIZE,
-            true,
-        )
-        .debug_selector(move || format!("checklist-fold-{s}-{task_index:?}"))
-        .w(px(chrome::CHECKLIST_DISCLOSURE_WIDTH))
-        .rounded(px(3.0))
-        .tooltip(text_tooltip(tooltip))
-        .on_click(cx.listener(move |v, _, _, cx| {
-            v.collapse(sel, cx);
-            cx.stop_propagation();
-        }))
+        div()
+            .id(("checklist-fold", flat_idx))
+            .debug_selector(move || format!("checklist-fold-{s}-{task_index:?}"))
+            .w(px(chrome::CHECKLIST_DISCLOSURE_WIDTH))
+            .h(px(chrome::CHECKLIST_CONTROL_SIZE))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(3.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::panel_hover()))
+            .active(|s| s.bg(theme::selection()))
+            .tooltip(text_tooltip(tooltip))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |v, _, w, cx| {
+                v.editing = None;
+                v.row_menu = None;
+                v.selected = Some(sel);
+                v.collapse(sel, cx);
+                w.focus(&v.focus);
+                cx.stop_propagation();
+            }))
+            .child(icon_svg(chevron, 12.0, theme::ash()))
     }
 
     fn menu(&self, flat_idx: usize, sel: Selection, cx: &mut Context<Self>) -> impl IntoElement {
-        let owner = cx.entity();
-        let depth_limit = sel
-            .1
-            .is_some_and(|t| self.data.sections[sel.0].tasks[t].depth >= MAX_DEPTH);
+        let Selection(s, task_index) = sel;
         div()
-            .id(("checklist-menu-tip", flat_idx))
+            .id(("checklist-menu", flat_idx))
+            .debug_selector(move || format!("checklist-menu-{s}-{task_index:?}"))
+            .size(px(chrome::CHECKLIST_CONTROL_SIZE))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(chrome::CONTROL_RADIUS))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::panel_hover()))
+            .active(|s| s.bg(theme::selection()))
             .tooltip(text_tooltip(if sel.1.is_some() {
                 "Reminder actions"
             } else {
                 "Section actions"
             }))
-            .child(
-                Button::new(("checklist-menu", flat_idx))
-                    .ghost()
-                    .child(icon_svg("icons/overflow.svg", 14.0, theme::ash()))
-                    .size(px(chrome::CHECKLIST_CONTROL_SIZE))
-                    .p_0()
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for (label, cmd) in [
-                            ("Add subtask", Command::Child),
-                            ("Rename", Command::Rename),
-                            ("Delete", Command::Delete),
-                        ] {
-                            if matches!(cmd, Command::Child) && (sel.1.is_none() || depth_limit) {
-                                continue;
-                            }
-                            menu = menu.item(deferred_menu_item(
-                                label,
-                                None,
-                                &owner,
-                                move |v, w, cx| {
-                                    if v.is_valid_selection(sel) {
-                                        v.selected = Some(sel);
-                                        w.focus(&v.focus);
-                                        v.command(cmd, w, cx);
-                                    }
-                                },
-                            ));
-                        }
-                        menu
-                    }),
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, e: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    v.open_row_menu(sel, e.position, w, cx);
+                }),
             )
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(icon_svg("icons/overflow.svg", 14.0, theme::ash()))
     }
 
     fn row(
@@ -484,6 +610,7 @@ impl ChecklistView {
         let label = SharedString::from(task.map_or(&section.label, |t| &t.label).clone());
         let collapsed = task.map_or(section.collapsed, |t| t.collapsed);
         let selected = self.selected == Some(sel);
+        let menu_open = self.row_menu.as_ref().is_some_and(|m| m.0 == sel);
         let done = task.is_some_and(|t| t.done);
         let inset = ROW_INSET + task.map_or(0.0, |t| t.depth as f32 * chrome::CHECKLIST_INDENT);
         let leading = if is_section {
@@ -536,7 +663,10 @@ impl ChecklistView {
             .when(is_section && s > 0, |r| r.mt(px(16.0)))
             .when(selected, |r| r.bg(theme::selection()))
             .when(!selected, |r| r.hover(|r| r.bg(theme::panel_hover())))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |v, _, w, cx| {
+                v.editing = None;
+                v.row_menu = None;
                 v.selected = Some(sel);
                 w.focus(&v.focus);
                 cx.notify();
@@ -548,7 +678,6 @@ impl ChecklistView {
                     div()
                         .id(("checklist-check", flat_idx))
                         .debug_selector(move || format!("checklist-check-{s}-{task_index:?}"))
-                        .tab_index(0)
                         .cursor_pointer()
                         .size(px(14.0))
                         .flex_shrink_0()
@@ -559,14 +688,18 @@ impl ChecklistView {
                         .border_1()
                         .border_color(if done { theme::success() } else { theme::ash() })
                         .when(done, |r| r.bg(theme::success()))
-                        .focus_visible(|r| r.border_color(theme::focus()))
                         .tooltip(text_tooltip(if done {
                             "Mark incomplete · Space"
                         } else {
                             "Complete reminder and subtasks · Space"
                         }))
-                        .on_click(cx.listener(move |v, _, _, cx| {
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.editing = None;
+                            v.row_menu = None;
+                            v.selected = Some(sel);
                             v.toggle(sel, cx);
+                            w.focus(&v.focus);
                             cx.stop_propagation();
                         }))
                         .when(done, |r| {
@@ -623,7 +756,7 @@ impl ChecklistView {
             .child(
                 div()
                     .flex_shrink_0()
-                    .when(!selected, |s| s.invisible())
+                    .when(!selected && !menu_open, |s| s.invisible())
                     .group_hover("checklist-row", |s| s.visible())
                     .child(self.menu(flat_idx, sel, cx)),
             )
@@ -660,8 +793,16 @@ impl ChecklistView {
         let (caption, _, glyph, save_tip) = edit_meta(edit);
         let ctrl = chrome::CHECKLIST_CONTROL_SIZE;
         div()
+            .id("checklist-editor")
+            .track_focus(&self.editor_focus)
             .mt(px(4.0))
             .pr(px(4.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|v, _, _, cx| {
+                if v.editing.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .when_some(caption, |el, cap| {
                 el.child(
                     detail_text(cap)
@@ -735,6 +876,7 @@ impl ChecklistView {
 
     fn footer(&self, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         div()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 footer_action(
                     "checklist-add",
@@ -906,7 +1048,7 @@ fn footer_action(
 
 impl Render for ChecklistView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focused = self.focus.contains_focused(window, cx);
+        let focused = self.focus.is_focused(window);
         let rows: Vec<AnyElement> = self
             .visible_rows
             .iter()
@@ -970,6 +1112,16 @@ impl Render for ChecklistView {
                     .flex_1()
                     .min_h_0()
                     .p(px(12.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _, w, cx| {
+                            v.selected = None;
+                            v.editing = None;
+                            v.row_menu = None;
+                            w.focus(&v.focus);
+                            cx.notify();
+                        }),
+                    )
                     .children(rows)
                     .when(self.no_reminders, |body| body.child(self.empty_hint()))
                     .child(footer),
@@ -977,5 +1129,117 @@ impl Render for ChecklistView {
             .when_some(self.deleted, |panel, label| {
                 panel.child(self.undo_bar(label, cx))
             })
+            .children(self.row_menu.as_ref().map(|(_, menu, pos, _)| {
+                let el = div()
+                    .id("checklist-context-menu")
+                    .debug_selector(|| "checklist-context-menu".into())
+                    .child(menu.clone());
+                deferred(
+                    anchored()
+                        .position(*pos)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(el),
+                )
+                .with_priority(1)
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::services::checklist::{Checklist, Section};
+
+    fn sample_checklist() -> Checklist {
+        let mut s = Section::new("Work".into());
+        let parent = s.add("Parent task".into(), None);
+        s.add("Child task".into(), Some(parent));
+        Checklist { sections: vec![s] }
+    }
+
+    #[gpui::test]
+    async fn checklist_escape_deselects_and_collapse_moves_selection_off_hidden_child(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(ChecklistView::bind_keys);
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<ChecklistView>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_init = std::rc::Rc::clone(&slot);
+        let (_, vcx) = cx.add_window_view(move |w, cx| {
+            let view = cx.new(|cx| ChecklistView::new(sample_checklist(), w, cx));
+            *slot_init.borrow_mut() = Some(view.clone());
+            gpui_component::Root::new(view, w, cx)
+        });
+        let view = slot.borrow().clone().unwrap();
+
+        vcx.update_window_entity(&view, |v, w, cx| {
+            // Select the nested child (section 0, task 1), then collapse its parent (section 0, task 0).
+            v.selected = Some(Selection(0, Some(1)));
+            v.collapse(Selection(0, Some(0)), cx);
+            assert_eq!(v.selected, Some(Selection(0, Some(0))));
+
+            // Focusing and pressing Escape clears row selection.
+            w.focus(&v.focus);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+
+        vcx.read_entity(&view, |v, _| {
+            assert_eq!(v.selected, None);
+        });
+
+        // Verify ChecklistView is reachable via Tab focus traversal.
+        vcx.update(|w, _| w.blur());
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.focus_next());
+        vcx.update_window_entity(&view, |v, w, _| {
+            assert!(v.focus.is_focused(w));
+        });
+    }
+
+    #[gpui::test]
+    async fn checklist_submit_keeps_focus_on_input_and_row_menu_keeps_menu_focus(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(ChecklistView::bind_keys);
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<ChecklistView>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_init = std::rc::Rc::clone(&slot);
+        let (_, vcx) = cx.add_window_view(move |w, cx| {
+            let view = cx.new(|cx| ChecklistView::new(sample_checklist(), w, cx));
+            *slot_init.borrow_mut() = Some(view.clone());
+            gpui_component::Root::new(view, w, cx)
+        });
+        let view = slot.borrow().clone().unwrap();
+
+        vcx.update_window_entity(&view, |v, w, cx| {
+            v.begin(Edit::Add(0, None), w, cx);
+            v.input
+                .update(cx, |i, cx| i.set_value("Another task", w, cx));
+            // Simulate focus moving off input (e.g. clicking Save button) before submit runs.
+            w.focus(&v.focus);
+            v.submit(w, cx);
+            assert!(v.editing.is_some());
+            assert!(v.input.read(cx).focus_handle(cx).is_focused(w));
+        });
+
+        vcx.update_window_entity(&view, |v, w, cx| {
+            v.open_row_menu(
+                Selection(0, Some(0)),
+                gpui::point(px(20.0), px(20.0)),
+                w,
+                cx,
+            );
+            assert!(v.editing.is_none());
+            let (_, menu, _, _) = v.row_menu.as_ref().expect("row menu should be open");
+            assert!(menu.read(cx).focus_handle(cx).is_focused(w));
+            assert!(!v.focus.is_focused(w));
+        });
     }
 }

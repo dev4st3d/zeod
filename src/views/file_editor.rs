@@ -96,6 +96,7 @@ pub(super) struct EditorUiState {
     pub(super) hover_h_scrollbar: bool,
     pub(super) hover_gutter: bool,
     goto_open: bool,
+    goto_error: Option<&'static str>,
     loading: bool,
     saving: bool,
     saves_locked: bool,
@@ -187,7 +188,7 @@ impl FileEditor {
         cx: &mut Context<Self>,
     ) -> Self {
         let language = syntax::language_for_path(&path);
-        let focus_handle = cx.focus_handle();
+        let focus_handle = cx.focus_handle().tab_stop(true);
         let subs = vec![
             cx.observe_global::<TerminalFont>(|_, cx| cx.notify()),
             cx.on_focus_in(&focus_handle, window, |e, w, cx| {
@@ -198,6 +199,8 @@ impl FileEditor {
                 e._blink_task = None;
                 e.ui.cursor_visible = true;
                 e.ui.composition.clear();
+                e.ui.selecting = None;
+                e.ui.scrollbar_drag = None;
                 cx.notify();
             }),
         ];
@@ -409,6 +412,8 @@ impl FileEditor {
                             } else {
                                 cx.emit(FileEditorEvent::CloseReady);
                             }
+                        } else if window.focused(cx).is_none() {
+                            e.focus(window, cx);
                         }
                     }
                     Err(err) => {
@@ -500,9 +505,8 @@ impl FileEditor {
             |e, ans, w, cx| {
                 if ans == Some(1) {
                     e.load(w, cx);
-                } else {
-                    e.focus(w, cx);
                 }
+                e.focus(w, cx);
             },
         );
     }
@@ -725,6 +729,7 @@ impl FileEditor {
 
     fn open_find(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.ui.goto_open = false;
+        self.ui.goto_error = None;
         self.ensure_find_inputs(window, cx);
         (self.search.open, self.search.replace_open) = (true, with_replace);
         let sel_len = self.doc.selection.end() - self.doc.selection.start();
@@ -745,16 +750,19 @@ impl FileEditor {
     }
 
     fn open_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        (self.search.open, self.ui.goto_open) = (false, true);
+        (self.search.open, self.ui.goto_open, self.ui.goto_error) = (false, true, None);
         if self.goto_input.is_none() {
             let goto = cx.new(|cx| InputState::new(window, cx).placeholder("Line or line:col…"));
             self._subscriptions.push(cx.subscribe_in(
                 &goto,
                 window,
-                |e, _, ev: &InputEvent, w, cx| {
-                    if matches!(ev, InputEvent::PressEnter { .. }) {
-                        e.submit_goto(w, cx);
+                |e, _, ev: &InputEvent, w, cx| match ev {
+                    InputEvent::PressEnter { .. } => e.submit_goto(w, cx),
+                    InputEvent::Change if e.ui.goto_error.is_some() => {
+                        e.ui.goto_error = None;
+                        cx.notify();
                     }
+                    _ => {}
                 },
             ));
             self.goto_input = Some(goto);
@@ -770,13 +778,17 @@ impl FileEditor {
     }
 
     fn submit_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(goto) = &self.goto_input else {
+        let Some(goto) = self.goto_input.clone() else {
             return;
         };
         if let Some((line, col)) = parse_goto_target(goto.read(cx).value().trim()) {
             self.ui.goto_open = false;
+            self.ui.goto_error = None;
             self.reveal_position(line, col, window, cx);
             self.focus(window, cx);
+        } else {
+            self.ui.goto_error = Some("Enter a line number, e.g. 42 or 42:10.");
+            goto.update(cx, |i, cx| i.focus(window, cx));
         }
         cx.notify();
     }
@@ -787,7 +799,8 @@ impl FileEditor {
             self.search.open,
             self.search.active_match,
             self.ui.goto_open,
-        ) = (false, None, false);
+            self.ui.goto_error,
+        ) = (false, None, false, None);
         self.search.matches.clear();
         if had {
             self.focus(window, cx);
@@ -1147,12 +1160,19 @@ impl FileEditor {
         if event.button != MouseButton::Left {
             return;
         }
+        let closed_goto = std::mem::take(&mut self.ui.goto_open);
+        if closed_goto {
+            self.ui.goto_error = None;
+        }
         window.focus(&self.focus_handle);
         let Some((v_bar, h_bar)) = self
             .geometry
             .as_ref()
             .map(|g| (g.v_scrollbar, g.h_scrollbar))
         else {
+            if closed_goto {
+                cx.notify();
+            }
             return;
         };
         if v_bar.is_some_and(|b| self.hit_scrollbar(true, b, event.position))
@@ -1227,6 +1247,11 @@ impl FileEditor {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left)
+            && (self.ui.selecting.take().is_some() | self.ui.scrollbar_drag.take().is_some())
+        {
+            cx.notify();
+        }
         if let Some(drag) = self.ui.scrollbar_drag {
             if let Some(bar) = self.geometry.as_ref().and_then(|g| {
                 if drag.vertical {
@@ -1505,7 +1530,10 @@ impl FileEditor {
                             self.ui.soft_wrap,
                             true,
                         )
-                        .on_click(cx.listener(|e, _, _, cx| e.toggle_soft_wrap(cx))),
+                        .on_click(cx.listener(|e, _, w, cx| {
+                            e.toggle_soft_wrap(cx);
+                            e.focus(w, cx);
+                        })),
                     )
                     .child(
                         tool_icon(
@@ -1514,7 +1542,12 @@ impl FileEditor {
                             "Reload from disk",
                             false,
                         )
-                        .on_click(cx.listener(|e, _, w, cx| e.request_reload(w, cx))),
+                        .on_click(cx.listener(|e, _, w, cx| {
+                            e.request_reload(w, cx);
+                            if !e.ui.prompt_pending {
+                                e.focus(w, cx);
+                            }
+                        })),
                     )
                     .child(
                         tool_button(
@@ -1524,7 +1557,13 @@ impl FileEditor {
                             can_save,
                             can_save,
                         )
-                        .on_click_if(can_save, cx.listener(|e, _, w, cx| e.save(w, cx))),
+                        .on_click_if(
+                            can_save,
+                            cx.listener(|e, _, w, cx| {
+                                e.focus(w, cx);
+                                e.save(w, cx);
+                            }),
+                        ),
                     ),
             )
     }
@@ -1676,6 +1715,7 @@ impl FileEditor {
             return None;
         }
         let goto_input = self.goto_input.as_ref()?;
+        let has_error = self.ui.goto_error.is_some();
         Some(
             self.bar_shell("editor-goto-bar", cx)
                 .flex()
@@ -1687,11 +1727,21 @@ impl FileEditor {
                         .text_color(theme::ash())
                         .child("Go to line:"),
                 )
-                .child(bar_input(goto_input, 160.0))
-                .child(detail_text(format!(
-                    "1–{} (or line:col)",
-                    self.doc.buffer.line_count()
-                )))
+                .child(
+                    div().w(px(160.0)).min_w(px(140.0)).flex_shrink().child(
+                        Input::new(goto_input)
+                            .h(px(26.0))
+                            .font_family(chrome::CHROME_FONT)
+                            .text_size(px(12.0))
+                            .when(has_error, |i| i.border_color(theme::error())),
+                    ),
+                )
+                .child(match self.ui.goto_error {
+                    Some(err) => detail_text(err).text_color(theme::error()),
+                    None => {
+                        detail_text(format!("1–{} (or line:col)", self.doc.buffer.line_count()))
+                    }
+                })
                 .child(
                     tool_button("goto-submit-btn", "Jump", "Go to line (Enter)", false, true)
                         .on_click(cx.listener(|e, _, w, cx| e.submit_goto(w, cx))),
@@ -2132,5 +2182,80 @@ impl Render for FileEditor {
                 )
             })
             .when_some(status_bar, |v, b| v.child(b))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Modifiers, MouseDownEvent, MouseMoveEvent, TestAppContext, point};
+
+    use super::*;
+    use crate::services::test_support::TestDir;
+
+    #[gpui::test]
+    async fn editor_clears_stuck_drag_handles_goto_error_and_dismisses_goto_on_surface_click(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = TestDir::new("file-editor-ux");
+        let file = dir.join("sample.rs");
+        std::fs::write(&file, "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+
+        cx.update(FileEditor::initialize);
+        let root = dir.0.clone();
+        let path = file.clone();
+        let (editor, vcx) = cx.add_window_view(move |w, cx| FileEditor::open(root, path, w, cx));
+        vcx.run_until_parked();
+
+        vcx.update_window_entity(&editor, |e, w, cx| {
+            // Mouse-move without Left button clears stuck selection and scrollbar drag.
+            e.ui.selecting = Some(DragMode::Char);
+            e.ui.scrollbar_drag = Some(ScrollbarDrag {
+                vertical: true,
+                pointer_offset: 4.0,
+            });
+            let move_ev = MouseMoveEvent {
+                position: point(px(10.0), px(10.0)),
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            };
+            e.on_mouse_move(&move_ev, w, cx);
+            assert!(e.ui.selecting.is_none());
+            assert!(e.ui.scrollbar_drag.is_none());
+
+            // Invalid Go-To-Line shows error feedback and keeps input focused.
+            e.open_goto(w, cx);
+            e.goto_input
+                .as_ref()
+                .unwrap()
+                .update(cx, |i, cx| i.set_value("not-a-line", w, cx));
+            e.submit_goto(w, cx);
+            assert!(e.ui.goto_open);
+            assert!(e.ui.goto_error.is_some());
+
+            // Clicking back into the surface dismisses Go-To-Line and focuses editor.
+            let down_ev = MouseDownEvent {
+                button: MouseButton::Left,
+                position: point(px(20.0), px(20.0)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            };
+            e.on_mouse_down(&down_ev, w, cx);
+            assert!(!e.ui.goto_open);
+            assert!(e.ui.goto_error.is_none());
+            assert!(e.focus_handle.is_focused(w));
+        });
+
+        // Verify FileEditor surface is reachable via Tab focus traversal.
+        vcx.update(|w, _| w.blur());
+        vcx.run_until_parked();
+        let mut saw_surface = false;
+        for _ in 0..8 {
+            vcx.update(|w, _| w.focus_next());
+            vcx.update_window_entity(&editor, |e, w, _| {
+                saw_surface |= e.focus_handle.is_focused(w);
+            });
+        }
+        assert!(saw_surface, "FileEditor surface must be reachable via Tab");
     }
 }

@@ -54,7 +54,7 @@ impl ImageViewer {
         let mut viewer = Self {
             project,
             path,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             loaded: None,
             fit: true,
             loading: false,

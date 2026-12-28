@@ -422,9 +422,12 @@ impl TerminalEngine {
         self.bump();
     }
 
-    pub(crate) fn clear_selection(&mut self) {
+    pub(crate) fn clear_selection(&mut self) -> bool {
         if self.term.selection.take().is_some() {
             self.bump();
+            true
+        } else {
+            false
         }
     }
 

@@ -225,7 +225,7 @@ impl TerminalManager {
         shortcuts::bind_group(cx, ShortcutGroup::Workbench);
         SettingsPanel::bind_keys(cx);
         CreateProjectDialog::bind_keys(cx);
-        shortcuts::disable_shift_tab(cx);
+        shortcuts::disable_terminal_tab_navigation(cx);
         watch_keyboard(cx);
     }
 
@@ -351,11 +351,11 @@ impl TerminalManager {
             projects: Vec::new(),
             storage_path,
             focus_handle,
-            sidebar_focus: cx.focus_handle(),
+            sidebar_focus: cx.focus_handle().tab_stop(true),
             sidebar_width: chrome::SIDEBAR_WIDTH,
             project_filter,
             selector_focus: cx.focus_handle(),
-            selector_trigger_focus: cx.focus_handle(),
+            selector_trigger_focus: cx.focus_handle().tab_stop(true),
             selector_scroll: ScrollHandle::new(),
             project_tabs_scroll: ScrollHandle::new(),
             project_list_scroll: ScrollHandle::new(),
@@ -971,6 +971,95 @@ impl TerminalManager {
         }
     }
 
+    fn filtered_project_indices(&self) -> Vec<usize> {
+        let Some(ws) = &self.workspace else {
+            return Vec::new();
+        };
+        ws.projects
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                self.projects.get(*i).is_some_and(|live| {
+                    self.s.project_query.is_empty()
+                        || live.path_lower.contains(&self.s.project_query)
+                })
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn clear_project_filter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.s.project_query.is_empty() || !self.project_filter.read(cx).value().is_empty() {
+            self.s.project_query.clear();
+            self.project_filter
+                .update(cx, |i, cx| i.set_value("", w, cx));
+            cx.notify();
+        }
+    }
+
+    fn step_filtered_project(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let visible = self.filtered_project_indices();
+        if visible.is_empty() {
+            return;
+        }
+        let active = self.workspace.as_ref().map(|ws| ws.active);
+        let cur_pos = active.and_then(|a| visible.iter().position(|&i| i == a));
+        let next_pos = match key {
+            "down" => cur_pos.map_or(0, |p| (p + 1) % visible.len()),
+            "up" => cur_pos.map_or(visible.len() - 1, |p| {
+                (p + visible.len() - 1) % visible.len()
+            }),
+            "home" => 0,
+            "end" => visible.len() - 1,
+            _ => return,
+        };
+        let target = visible[next_pos];
+        self.select_project(target, w, cx);
+        if let Some(p) = self.projects.get_mut(target) {
+            p.sidebar_tab = SidebarTab::Projects;
+        }
+        self.project_list_scroll.scroll_to_item(next_pos);
+        self.focus_sidebar(w, cx);
+    }
+
+    fn on_project_filter_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        match e.keystroke.key.as_str() {
+            "escape" => {
+                self.clear_project_filter(w, cx);
+                w.focus(&self.sidebar_focus);
+                cx.stop_propagation();
+            }
+            "down" => {
+                let visible = self.filtered_project_indices();
+                if let Some(&first) = visible.first() {
+                    let active = self.workspace.as_ref().map(|ws| ws.active);
+                    if active.is_none_or(|a| !visible.contains(&a)) {
+                        self.select_project(first, w, cx);
+                        if let Some(p) = self.projects.get_mut(first) {
+                            p.sidebar_tab = SidebarTab::Projects;
+                        }
+                        self.project_list_scroll.scroll_to_item(0);
+                    }
+                    w.focus(&self.sidebar_focus);
+                    cx.stop_propagation();
+                }
+            }
+            "enter" => {
+                let visible = self.filtered_project_indices();
+                if let Some(&first) = visible.first() {
+                    let active = self.workspace.as_ref().map(|ws| ws.active);
+                    if active.is_none_or(|a| !visible.contains(&a)) {
+                        self.select_project(first, w, cx);
+                    } else {
+                        self.focus_active(w, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn toggle_selector(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.s.selector_open = !self.s.selector_open;
         self.s.selector_selected = self.workspace.as_ref().map_or(0, |ws| ws.active);
@@ -1456,6 +1545,9 @@ impl TerminalManager {
     }
 
     fn select_sidebar(&mut self, tab: SidebarTab, w: &mut Window, cx: &mut Context<Self>) {
+        if tab != SidebarTab::Projects {
+            self.clear_project_filter(w, cx);
+        }
         if let Some(ws) = &self.workspace
             && let Some(p) = self.projects.get_mut(ws.active)
         {
@@ -1689,8 +1781,12 @@ impl TerminalManager {
         }
         let m = e.keystroke.modifiers;
         if !m.control && !m.alt && !m.platform {
-            if e.keystroke.key == "tab" && !m.shift {
-                w.focus_next();
+            if e.keystroke.key == "tab" {
+                if m.shift {
+                    w.focus_prev();
+                } else {
+                    w.focus_next();
+                }
                 cx.stop_propagation();
             } else if e.keystroke.key == "f6" && m.shift {
                 w.focus_prev();
@@ -1823,7 +1919,7 @@ impl TerminalManager {
                             available,
                         );
                         btn.debug_selector(|| "project-selector".into())
-                            .track_focus(&self.selector_trigger_focus)
+                            .track_focus(&self.selector_trigger_focus.clone().tab_stop(available))
                             .when(open, |b| {
                                 b.bg(theme::selection()).border_color(theme::edge_hard())
                             })
@@ -2170,8 +2266,13 @@ impl TerminalManager {
                         };
                         v.s.selector_selected = (v.s.selector_selected + d) % total;
                     }
-                    "tab" if !e.keystroke.modifiers.shift => {
-                        v.s.selector_selected = (v.s.selector_selected + 1) % total;
+                    "tab" => {
+                        let d = if e.keystroke.modifiers.shift {
+                            total - 1
+                        } else {
+                            1
+                        };
+                        v.s.selector_selected = (v.s.selector_selected + d) % total;
                     }
                     "enter" | "space" if v.s.selector_selected < count => {
                         v.select_project(v.s.selector_selected, w, cx);
@@ -2351,13 +2452,27 @@ impl TerminalManager {
                     return;
                 }
                 match e.keystroke.key.as_str() {
-                    "down" | "up" => {
-                        v.cycle_project(e.keystroke.key == "up", w, cx);
-                        v.focus_sidebar(w, cx);
+                    "down" | "up" | "home" | "end" => {
+                        v.step_filtered_project(e.keystroke.key.as_str(), w, cx);
                     }
-                    "enter" => v.focus_active(w, cx),
+                    "escape" if !v.s.project_query.is_empty() => {
+                        v.clear_project_filter(w, cx);
+                    }
+                    "enter" => {
+                        let visible = v.filtered_project_indices();
+                        if let Some(a) = v.workspace.as_ref().map(|ws| ws.active)
+                            && visible.contains(&a)
+                        {
+                            v.focus_active(w, cx);
+                        } else if let Some(&first) = visible.first() {
+                            v.select_project(first, w, cx);
+                        }
+                    }
                     "delete" => {
-                        if let Some(a) = v.workspace.as_ref().map(|ws| ws.active) {
+                        let visible = v.filtered_project_indices();
+                        if let Some(a) = v.workspace.as_ref().map(|ws| ws.active)
+                            && visible.contains(&a)
+                        {
                             v.remove_project(a, w, cx);
                         }
                     }
@@ -2365,7 +2480,16 @@ impl TerminalManager {
                 }
                 cx.stop_propagation();
             }))
-            .child(filter_field(&self.project_filter, 12.0, 8.0))
+            .child(
+                div()
+                    .on_action(cx.listener(|v, _: &gpui_component::input::Escape, w, cx| {
+                        v.clear_project_filter(w, cx);
+                        w.focus(&v.sidebar_focus);
+                        cx.stop_propagation();
+                    }))
+                    .on_key_down(cx.listener(Self::on_project_filter_key))
+                    .child(filter_field(&self.project_filter, 12.0, 8.0)),
+            )
             .child(
                 vstack()
                     .id("project-list")
@@ -3009,5 +3133,88 @@ impl Render for TerminalManager {
         .when_some(self.create_project.as_ref(), |root, (dialog, _)| {
             root.child(deferred(dialog.clone()).with_priority(2))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::services::test_support::TestDir;
+
+    #[gpui::test]
+    async fn projects_sidebar_up_down_respects_filter_and_tab_switch_clears_filter(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = TestDir::new("projects-filter-nav");
+        let alpha = dir.join("alpha-app");
+        let beta = dir.join("beta-tool");
+        let gamma = dir.join("alpha-web");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::create_dir_all(&gamma).unwrap();
+
+        cx.update(FileEditor::initialize);
+        cx.update(TerminalManager::bind_keys);
+        let initial = alpha.clone();
+        let storage = dir.join("workspace.json");
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<TerminalManager>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_init = std::rc::Rc::clone(&slot);
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let mgr = cx.new(|cx| TerminalManager::new(initial, None, storage, window, cx));
+            *slot_init.borrow_mut() = Some(mgr.clone());
+            gpui_component::Root::new(mgr, window, cx)
+        });
+        let manager = slot.borrow().clone().unwrap();
+        vcx.run_until_parked();
+
+        vcx.update_window_entity(&manager, |m, w, cx| {
+            m.open_project_path(beta.clone(), w, cx);
+            m.open_project_path(gamma.clone(), w, cx);
+            m.select_project(0, w, cx);
+            m.select_sidebar(SidebarTab::Projects, w, cx);
+            m.project_filter
+                .update(cx, |i, cx| i.set_value("alpha", w, cx));
+            m.s.project_query = "alpha".into();
+            w.focus(&m.sidebar_focus);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        // Down skips hidden "beta-tool" (index 1) and lands directly on "alpha-web" (index 2).
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        vcx.read_entity(&manager, |m, _| {
+            assert_eq!(m.workspace.as_ref().unwrap().active, 2);
+        });
+
+        // Verify #project-sidebar is reachable via Tab focus traversal.
+        vcx.update(|w, _| w.blur());
+        vcx.run_until_parked();
+        let mut saw_sidebar = false;
+        let mut saw_selector = false;
+        for _ in 0..32 {
+            vcx.update(|w, _| w.focus_next());
+            vcx.update_window_entity(&manager, |m, w, _| {
+                saw_sidebar |= m.sidebar_focus.is_focused(w);
+                saw_selector |= m.selector_trigger_focus.is_focused(w);
+            });
+        }
+        assert!(saw_sidebar, "Projects sidebar must be reachable via Tab");
+        assert!(
+            saw_selector,
+            "Project selector button must be reachable via Tab"
+        );
+
+        // Switching sidebar tabs clears the project filter.
+        vcx.update_window_entity(&manager, |m, w, cx| {
+            m.select_sidebar(SidebarTab::Files, w, cx);
+        });
+        vcx.read_entity(&manager, |m, cx| {
+            assert!(m.s.project_query.is_empty());
+            assert!(m.project_filter.read(cx).value().is_empty());
+        });
     }
 }

@@ -66,10 +66,14 @@ pub(crate) fn bind_group(cx: &mut App, group: ShortcutGroup) {
     cx.bind_keys(bindings);
 }
 
-/// Context-free `NoAction` on plain Shift+Tab so GPUI Component does not steal
-/// back-tab focus out of terminals. Call after library/view key bindings.
-pub(crate) fn disable_shift_tab(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("shift-tab", NoAction, None)]);
+/// Scoped `NoAction` on plain Tab / Shift+Tab inside terminals so GPUI Component
+/// does not steal tab or back-tab input from shells while reverse-Tab navigation
+/// keeps working across dialogs, sidebars, and toolbars. Call after library bindings.
+pub(crate) fn disable_terminal_tab_navigation(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", NoAction, Some("TerminalSession")),
+        KeyBinding::new("shift-tab", NoAction, Some("TerminalSession")),
+    ]);
 }
 
 pub(crate) fn rebind(cx: &mut App, previous: &Keymap, current: &Keymap) {
