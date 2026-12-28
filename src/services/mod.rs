@@ -9,6 +9,7 @@ pub(crate) mod keymap;
 pub(crate) mod paths;
 pub(crate) mod project_files;
 pub(crate) mod project_git;
+pub(crate) mod project_root;
 pub mod terminal;
 pub(crate) mod terminal_engine;
 pub(crate) mod terminal_font;

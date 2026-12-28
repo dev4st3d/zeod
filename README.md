@@ -14,7 +14,7 @@ Installed builds check GitHub Releases for updates, and restart only after you c
 
 ## Features
 
-- **Several projects at once.** Each project folder keeps its own files, Git state, and terminals. Launch with `zeod <folder>` to jump straight to one.
+- **Several projects at once.** Create new project folders inside your default projects directory or add existing folders; each keeps its own files, Git state, and terminals. Launch with `zeod <folder>` to jump straight to one.
 - **One tab strip.** Edit text, view images, and review diffs next to your terminals. Middle-click to close, right-click for tab actions, or double-click a terminal tab to rename it.
 - **Git built in.** Stage, commit, pull, push, create and switch branches, and browse history, with unified and split diffs.
 - **Terminals that stay put.** Pick your default shell in Settings, `Ctrl+Click` URLs or project `file:line` paths in output, and get a quiet indicator when a background terminal rings the bell.

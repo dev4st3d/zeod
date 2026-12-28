@@ -1,4 +1,4 @@
-//! Settings dialog for the terminal font, appearance, and keyboard shortcuts.
+//! Settings dialog for the terminal, projects folder, appearance, and keyboard shortcuts.
 //!
 //! Choices apply immediately. The dialog only reports them as events; the
 //! manager owns persistence and rebinding so a failed save never blocks typing.
@@ -8,8 +8,9 @@ use std::sync::LazyLock;
 
 use gpui::{
     App, Bounds, Context, Div, EventEmitter, FocusHandle, FontWeight, IntoElement, KeyBinding,
-    KeyDownEvent, Keystroke, MouseButton, Pixels, Render, Rgba, ScrollHandle, SharedString,
-    Stateful, Subscription, Task, Window, actions, anchored, div, point, prelude::*, px,
+    KeyDownEvent, Keystroke, MouseButton, PathPromptOptions, Pixels, Render, Rgba, ScrollHandle,
+    SharedString, Stateful, Subscription, Task, Window, actions, anchored, div, point, prelude::*,
+    px,
 };
 use gpui_component::scroll::{Scrollbar, ScrollbarShow};
 
@@ -19,6 +20,8 @@ use super::controls::{
 };
 use crate::fonts;
 use crate::services::keymap::{self, Keymap, Shortcut};
+use crate::services::paths;
+use crate::services::project_root::{self, ProjectRoot};
 use crate::services::terminal_font::TerminalFont;
 use crate::services::terminal_shell::{self, ShellChoice, TerminalShell};
 use crate::theme::{self, terminal_manager as chrome};
@@ -49,6 +52,7 @@ pub(crate) enum SettingsEvent {
     AppearanceChanged(theme::Appearance),
     FontChanged(TerminalFont),
     ShellChanged(TerminalShell),
+    ProjectRootChanged(ProjectRoot),
     ShortcutChanged(Shortcut, Keystroke),
     ShortcutReset(Shortcut),
     AllShortcutsReset,
@@ -56,8 +60,9 @@ pub(crate) enum SettingsEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsTab {
+pub(crate) enum SettingsTab {
     Terminal,
+    Projects,
     Appearance,
     Keyboard,
 }
@@ -123,15 +128,20 @@ pub(crate) struct SettingsPanel {
     first_stop: FocusHandle,
     last_stop: FocusHandle,
     shell_trigger_focus: FocusHandle,
+    project_root_choose_focus: FocusHandle,
+    project_root_picker_pending: bool,
+    project_root_error: Option<String>,
+    project_root_exists: Option<bool>,
+    _project_root_check: Option<Task<()>>,
     _recorder: Option<Subscription>,
     _shell_discovery: Task<()>,
-    _observers: [Subscription; 3],
+    _observers: [Subscription; 4],
 }
 
 impl EventEmitter<SettingsEvent> for SettingsPanel {}
 
 impl SettingsPanel {
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(tab: SettingsTab, cx: &mut Context<Self>) -> Self {
         let base = fonts::terminal_families(cx);
         let current = &TerminalFont::global(cx).family;
         let (families, family_cursor) = match base.iter().position(|f| f == current) {
@@ -185,8 +195,8 @@ impl SettingsPanel {
             .iter()
             .position(|a| *a == theme::appearance())
             .unwrap_or(0);
-        Self {
-            tab: SettingsTab::Terminal,
+        let mut panel = Self {
+            tab,
             families,
             family_hint,
             family: ListState::new(family_cursor, cx),
@@ -202,14 +212,25 @@ impl SettingsPanel {
             first_stop: cx.focus_handle(),
             last_stop: cx.focus_handle(),
             shell_trigger_focus: cx.focus_handle(),
+            project_root_choose_focus: cx.focus_handle(),
+            project_root_picker_pending: false,
+            project_root_error: None,
+            project_root_exists: None,
+            _project_root_check: None,
             _recorder: None,
             _shell_discovery: shell_discovery,
             _observers: [
                 cx.observe_global::<Keymap>(|_, cx| cx.notify()),
                 cx.observe_global::<TerminalFont>(|_, cx| cx.notify()),
                 cx.observe_global::<TerminalShell>(|_, cx| cx.notify()),
+                cx.observe_global::<ProjectRoot>(|panel, cx| {
+                    panel.refresh_project_root_status(cx);
+                    cx.notify();
+                }),
             ],
-        }
+        };
+        panel.refresh_project_root_status(cx);
+        panel
     }
 
     /// Deeper context outranks Root's Tab binding so focus stays inside the dialog.
@@ -221,8 +242,106 @@ impl SettingsPanel {
         )]);
     }
 
-    pub(crate) fn focus_handle(&self) -> &FocusHandle {
-        &self.focus
+    pub(crate) fn initial_focus(&self) -> &FocusHandle {
+        if self.tab == SettingsTab::Projects {
+            &self.project_root_choose_focus
+        } else {
+            &self.focus
+        }
+    }
+
+    pub(crate) fn picker_pending(&self) -> bool {
+        self.project_root_picker_pending
+    }
+
+    fn refresh_project_root_status(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = ProjectRoot::global(cx).directory.clone() else {
+            self.project_root_exists = None;
+            self._project_root_check = None;
+            return;
+        };
+        self.project_root_exists = None;
+        let check = cx.background_executor().spawn(async move { dir.is_dir() });
+        self._project_root_check = Some(cx.spawn(async move |panel, cx| {
+            let exists = check.await;
+            let _ = panel.update(cx, |p, cx| {
+                p.project_root_exists = Some(exists);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn choose_project_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project_root_picker_pending {
+            return;
+        }
+        self.project_root_picker_pending = true;
+        self.project_root_error = None;
+        let bg = cx.background_executor().clone();
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose default projects folder".into()),
+        });
+        cx.spawn_in(window, async move |panel, cx| {
+            let result = match picker.await {
+                Ok(Ok(Some(paths))) => {
+                    bg.spawn(async move {
+                        let Some(path) = paths.into_iter().next() else {
+                            return Ok(None);
+                        };
+                        let path = std::fs::canonicalize(path).map_err(|_| ())?;
+                        path.is_dir()
+                            .then(|| paths::without_windows_verbatim_prefix(&path))
+                            .ok_or(())
+                            .map(Some)
+                    })
+                    .await
+                }
+                Ok(Ok(None)) => Ok(None),
+                _ => Err(()),
+            };
+            let _ = cx.update(|w, cx| {
+                let _ = panel.update(cx, |p, cx| {
+                    p.project_root_picker_pending = false;
+                    match result {
+                        Ok(Some(path)) => {
+                            p.project_root_error = None;
+                            let next = ProjectRoot::with_directory(path);
+                            if !ProjectRoot::global(cx).same(&next) {
+                                cx.emit(SettingsEvent::ProjectRootChanged(next));
+                            } else {
+                                p.refresh_project_root_status(cx);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            p.project_root_error = Some(
+                                "The selected folder could not be opened. Choose an accessible folder."
+                                    .into(),
+                            );
+                        }
+                    }
+                    w.focus(&p.project_root_choose_focus);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn clear_project_root(&mut self, cx: &mut Context<Self>) {
+        if self.project_root_picker_pending {
+            return;
+        }
+        self.project_root_error = None;
+        let default = ProjectRoot::default();
+        if !ProjectRoot::global(cx).same(&default) {
+            cx.emit(SettingsEvent::ProjectRootChanged(default));
+        }
+        cx.notify();
     }
 
     fn shell_index(&self, shell: &TerminalShell) -> Option<usize> {
@@ -241,7 +360,7 @@ impl SettingsPanel {
     }
 
     fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
-        if self.tab == tab {
+        if self.tab == tab || self.project_root_picker_pending {
             return;
         }
         self.stop_recording();
@@ -249,6 +368,7 @@ impl SettingsPanel {
         self.tab = tab;
         match tab {
             SettingsTab::Terminal => self.family.scroll_to_cursor(),
+            SettingsTab::Projects => self.refresh_project_root_status(cx),
             SettingsTab::Appearance => self.appearance.scroll_to_cursor(),
             SettingsTab::Keyboard => self
                 .shortcut
@@ -508,7 +628,7 @@ impl SettingsPanel {
     fn on_dialog_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
             "escape" if self.shell_menu_open => self.set_shell_menu_open(false, window, cx),
-            "escape" => cx.emit(SettingsEvent::Closed),
+            "escape" if !self.project_root_picker_pending => cx.emit(SettingsEvent::Closed),
             "f6" if event.keystroke.modifiers.shift => self.step_dialog_focus(false, window, cx),
             _ => return,
         }
@@ -516,6 +636,7 @@ impl SettingsPanel {
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_close = !self.project_root_picker_pending;
         div()
             .h(px(chrome::TOOLBAR_HEIGHT))
             .flex_shrink_0()
@@ -540,17 +661,21 @@ impl SettingsPanel {
                     "icons/close.svg",
                     chrome::ICON_SIZE,
                     chrome::CONTROL_HEIGHT,
-                    true,
+                    can_close,
                 )
                 .track_focus(&self.first_stop)
                 .tooltip(text_tooltip("Close settings · Esc"))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Closed))),
+                .on_click_if(
+                    can_close,
+                    cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Closed)),
+                ),
             )
     }
 
     fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        const TABS: [(&str, &str, SettingsTab); 3] = [
+        const TABS: [(&str, &str, SettingsTab); 4] = [
             ("settings-tab-terminal", "Terminal", SettingsTab::Terminal),
+            ("settings-tab-projects", "Projects", SettingsTab::Projects),
             (
                 "settings-tab-appearance",
                 "Appearance",
@@ -1138,12 +1263,209 @@ impl SettingsPanel {
             )
     }
 
+    fn projects_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let directory = ProjectRoot::global(cx).directory.clone();
+        let missing = directory.is_some() && self.project_root_exists == Some(false);
+        let pending = self.project_root_picker_pending;
+        let choose_label = if pending {
+            "Opening…"
+        } else if directory.is_some() {
+            "Change folder…"
+        } else {
+            "Choose folder…"
+        };
+        let path_display = directory
+            .as_ref()
+            .map(|dir| SharedString::from(dir.to_string_lossy().into_owned()));
+        let error_message = self.project_root_error.clone().or_else(|| {
+            missing.then(|| {
+                "This folder could not be found on disk. Choose an existing folder.".to_owned()
+            })
+        });
+        let reveal_path = directory.clone().filter(|_| !missing);
+        let example_prefix = directory.as_deref().map(project_root::root_prefix_display);
+        div()
+            .id("settings-projects")
+            .flex_1()
+            .min_h_0()
+            .px(px(chrome::CONTENT_INSET))
+            .py(px(chrome::INSET))
+            .flex()
+            .flex_col()
+            .gap(px(chrome::GAP + chrome::SMALL_GAP))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(chrome::SMALL_GAP))
+                    .child(section_label("Default projects folder"))
+                    .child(detail_text(
+                        "Root directory where Create project makes new empty project folders.",
+                    ))
+                    .child(
+                        div()
+                            .mt(px(2.0))
+                            .p(px(chrome::INSET))
+                            .flex()
+                            .flex_col()
+                            .gap(px(chrome::INSET))
+                            .rounded(px(chrome::CONTROL_RADIUS))
+                            .border_1()
+                            .border_color(if error_message.is_some() {
+                                theme::error()
+                            } else {
+                                theme::edge()
+                            })
+                            .bg(theme::canvas())
+                            .child(
+                                div()
+                                    .id("settings-project-root-path")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(chrome::COMPACT_GAP))
+                                    .min_w_0()
+                                    .when_some(path_display.clone(), |row, tip| {
+                                        row.tooltip(text_tooltip(tip))
+                                    })
+                                    .child(icon_svg(
+                                        "icons/folder.svg",
+                                        chrome::ICON_SIZE,
+                                        if missing {
+                                            theme::error()
+                                        } else if directory.is_some() {
+                                            theme::bone()
+                                        } else {
+                                            theme::ash()
+                                        },
+                                    ))
+                                    .child(match path_display {
+                                        Some(path) => div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(theme::mono())
+                                            .text_color(theme::bone())
+                                            .child(path),
+                                        None => div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(theme::ash())
+                                            .child("No default folder selected"),
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(chrome::COMPACT_GAP))
+                                    .child(
+                                        action_button(
+                                            "settings-project-root-choose",
+                                            choose_label,
+                                            !pending,
+                                        )
+                                        .debug_selector(|| "settings-project-root-choose".into())
+                                        .track_focus(&self.project_root_choose_focus)
+                                        .on_click_if(
+                                            !pending,
+                                            cx.listener(|v, _, w, cx| v.choose_project_root(w, cx)),
+                                        ),
+                                    )
+                                    .when_some(reveal_path, |row, dir| {
+                                        row.child(
+                                            button(
+                                                "settings-project-root-reveal",
+                                                "Reveal in File Explorer",
+                                                ButtonVariant::Quiet,
+                                                chrome::CONTROL_HEIGHT,
+                                                chrome::CONTROL_INSET,
+                                                !pending,
+                                            )
+                                            .on_click_if(
+                                                !pending,
+                                                move |_, _, cx| cx.reveal_path(&dir),
+                                            ),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when_some(error_message, |col, msg| {
+                        col.child(
+                            div()
+                                .px(px(chrome::COMPACT_GAP))
+                                .py(px(chrome::SMALL_GAP))
+                                .rounded(px(chrome::CONTROL_RADIUS))
+                                .bg(theme::error_wash())
+                                .text_size(px(chrome::DETAIL_TEXT_SIZE))
+                                .line_height(px(chrome::DETAIL_LINE_HEIGHT))
+                                .text_color(theme::error())
+                                .child(msg),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(chrome::SMALL_GAP))
+                    .child(section_label("New project location"))
+                    .child(match example_prefix {
+                        Some(prefix) => div()
+                            .p(px(chrome::INSET))
+                            .flex()
+                            .flex_col()
+                            .gap(px(chrome::SMALL_GAP))
+                            .rounded(px(chrome::CONTROL_RADIUS))
+                            .border_1()
+                            .border_color(theme::edge())
+                            .bg(theme::canvas())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .font_family(theme::mono())
+                                    .text_size(px(12.0))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(theme::ash())
+                                            .child(prefix),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::bone())
+                                            .child("my-project"),
+                                    ),
+                            )
+                            .child(detail_text(
+                                "Create project makes an empty folder with the name you enter and opens it in Zeod.",
+                            )),
+                        None => div()
+                            .p(px(chrome::INSET))
+                            .rounded(px(chrome::CONTROL_RADIUS))
+                            .border_1()
+                            .border_color(theme::edge())
+                            .bg(theme::canvas())
+                            .child(detail_text(
+                                "Choose a root folder above to enable Create project. You can still open any existing folder with Add project.",
+                            )),
+                    }),
+            )
+    }
+
     fn footer(&self, resettable: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_close = !self.project_root_picker_pending;
         let (reset_label, hint_text) = match self.tab {
             SettingsTab::Terminal => (
                 "Reset terminal",
                 "Font applies immediately · Shell applies to new terminals.",
             ),
+            SettingsTab::Projects => ("Clear folder", "Used when creating a new project."),
             SettingsTab::Appearance => (
                 "Reset theme",
                 "Changes apply to files, diffs, and terminals immediately.",
@@ -1168,6 +1490,7 @@ impl SettingsPanel {
                     resettable,
                     cx.listener(move |v, _, _, cx| match tab {
                         SettingsTab::Terminal => v.reset_terminal(cx),
+                        SettingsTab::Projects => v.clear_project_root(cx),
                         SettingsTab::Appearance => v.reset_appearance(cx),
                         SettingsTab::Keyboard => {
                             v.stop_recording();
@@ -1193,11 +1516,14 @@ impl SettingsPanel {
                     ButtonVariant::Primary,
                     chrome::CONTROL_HEIGHT,
                     chrome::CONTROL_INSET,
-                    true,
+                    can_close,
                 )
                 .font_weight(FontWeight::SEMIBOLD)
                 .track_focus(&self.last_stop)
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Closed))),
+                .on_click_if(
+                    can_close,
+                    cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Closed)),
+                ),
             )
     }
 }
@@ -1214,6 +1540,11 @@ impl Render for SettingsPanel {
                 self.terminal_tab(window, cx).into_any_element(),
                 !TerminalFont::global(cx).is_default() || !TerminalShell::global(cx).is_default(),
                 self.shell_menu_open,
+            ),
+            SettingsTab::Projects => (
+                self.projects_tab(cx).into_any_element(),
+                !ProjectRoot::global(cx).is_default() && !self.project_root_picker_pending,
+                false,
             ),
             SettingsTab::Appearance => (
                 self.appearance_tab(window, cx).into_any_element(),
@@ -1244,6 +1575,9 @@ impl Render for SettingsPanel {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|v, _, _, cx| {
+                    if v.project_root_picker_pending {
+                        return;
+                    }
                     if v.recording.is_some() {
                         v.stop_recording();
                         cx.notify();

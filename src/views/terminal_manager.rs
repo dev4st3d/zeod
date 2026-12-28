@@ -27,9 +27,10 @@ use super::{
         focus_bar, hover_label, icon_button, icon_svg, keyboard_in_use, lazy_tooltip, menu_item,
         pane_placeholder, popup_shell, text_tooltip, watch_keyboard, watch_pointer,
     },
+    create_project::{CreateProjectDialog, CreateProjectEvent},
     file_editor::FileEditor,
     project_panels::{FilesPanel, GitPanel, ProjectPanelEvent, filter_field},
-    settings::{SettingsEvent, SettingsPanel},
+    settings::{SettingsEvent, SettingsPanel, SettingsTab},
     shortcuts,
     terminal::{TerminalPanelEvent, TerminalSummary, TerminalView},
 };
@@ -41,6 +42,7 @@ use crate::{
         keymap::{self, Keymap, Shortcut, ShortcutGroup},
         paths, project_files,
         project_git::{GitLineStats, GitStatus},
+        project_root::{self, ProjectRoot},
         terminal_font::{self, TerminalFont},
         terminal_shell::{self, TerminalShell},
         terminal_workspace::TerminalWorkspace,
@@ -57,8 +59,10 @@ const UPDATE_LAYOUT_ERROR: &str = "Zeod needs to save the latest layout before r
 const SAVE_FAIL_ERROR: &str =
     "Layout and checklist changes could not be saved. Check storage access and choose Retry save.";
 
+const PREF_COUNT: usize = 5;
+
 /// `(filename, log_label, load_error_notice)` indexed by `PrefSlot`.
-const PREF_META: [(&str, &str, &str); 4] = [
+const PREF_META: [(&str, &str, &str); PREF_COUNT] = [
     (
         "appearance.json",
         "Appearance",
@@ -78,6 +82,11 @@ const PREF_META: [(&str, &str, &str); 4] = [
         "keybindings.json",
         "Shortcut",
         "The saved shortcuts could not be read. Change a shortcut to save a new set.",
+    ),
+    (
+        "project-root.json",
+        "Projects folder",
+        "The saved projects folder could not be read. Choose a folder in Settings to save a new preference.",
     ),
 ];
 
@@ -138,6 +147,7 @@ enum PrefSlot {
     Font,
     Shell,
     Keymap,
+    ProjectRoot,
 }
 
 type StatusGit = (
@@ -164,9 +174,11 @@ struct ManagerState {
     selector_open: bool,
     selector_bounds: Option<Bounds<Pixels>>,
     selector_selected: usize,
-    pref_revs: [u64; 4],
-    pref_saved: [u64; 4],
+    pref_revs: [u64; PREF_COUNT],
+    pref_saved: [u64; PREF_COUNT],
     pref_saving: bool,
+    resume_create_after_settings: bool,
+    project_root_updated_in_settings: bool,
     discard_on_close: bool,
     pending_close: Option<PendingClose>,
     update_state: UpdateState,
@@ -202,6 +214,7 @@ pub(crate) struct TerminalManager {
     project_tabs_scroll: ScrollHandle,
     project_list_scroll: ScrollHandle,
     settings: Option<(Entity<SettingsPanel>, Subscription)>,
+    create_project: Option<(Entity<CreateProjectDialog>, Subscription)>,
     s: ManagerState,
     _subscriptions: [Subscription; 2],
 }
@@ -211,6 +224,7 @@ impl TerminalManager {
         ChecklistView::bind_keys(cx);
         shortcuts::bind_group(cx, ShortcutGroup::Workbench);
         SettingsPanel::bind_keys(cx);
+        CreateProjectDialog::bind_keys(cx);
         shortcuts::disable_shift_tab(cx);
         watch_keyboard(cx);
     }
@@ -262,13 +276,14 @@ impl TerminalManager {
                 terminal_font::load(&p(PrefSlot::Font)),
                 terminal_shell::load(&p(PrefSlot::Shell)),
                 keymap::load(&p(PrefSlot::Keymap)),
+                project_root::load(&p(PrefSlot::ProjectRoot)),
             )
         };
         Self::spawn_bg(
             window,
             cx,
             load,
-            move |v, ((mut ws, warn), app, font, sh, km), w, cx| {
+            move |v, ((mut ws, warn), app, font, sh, km, pr), w, cx| {
                 if let Some(a) = v.check_pref(PrefSlot::Appearance, app) {
                     theme::set_appearance(a);
                     FileEditor::apply_appearance(cx);
@@ -296,6 +311,9 @@ impl TerminalManager {
                 }
                 if let Some(k) = v.check_pref(PrefSlot::Keymap, km) {
                     v.apply_keymap(k, cx);
+                }
+                if let Some(root) = v.check_pref(PrefSlot::ProjectRoot, pr) {
+                    cx.set_global(root);
                 }
                 let mutated = requested_project.is_some();
                 if let Some(dir) = requested_project {
@@ -342,6 +360,7 @@ impl TerminalManager {
             project_tabs_scroll: ScrollHandle::new(),
             project_list_scroll: ScrollHandle::new(),
             settings: None,
+            create_project: None,
             s: ManagerState {
                 revision: 1,
                 window_bounds: Self::capture_window_bounds(window, None),
@@ -358,7 +377,7 @@ impl TerminalManager {
     }
 
     fn interaction_locked(&self) -> bool {
-        self.is_scheduling() || self.settings.is_some()
+        self.is_scheduling() || self.settings.is_some() || self.create_project.is_some()
     }
 
     fn layout_blocked(&self) -> bool {
@@ -589,14 +608,16 @@ impl TerminalManager {
         let font_v = dirty(PrefSlot::Font).then(|| TerminalFont::global(cx).clone());
         let shell_v = dirty(PrefSlot::Shell).then(|| TerminalShell::global(cx).clone());
         let km_v = dirty(PrefSlot::Keymap).then(|| Keymap::global(cx).clone());
+        let root_v = dirty(PrefSlot::ProjectRoot).then(|| ProjectRoot::global(cx).clone());
         let base = self.storage_path.clone();
-        let work = move || -> [Option<io::Result<()>>; 4] {
+        let work = move || -> [Option<io::Result<()>>; PREF_COUNT] {
             let f = |s: PrefSlot| base.with_file_name(PREF_META[s as usize].0);
             [
                 app_v.map(|v| appearance::save(&f(PrefSlot::Appearance), v)),
                 font_v.map(|v| terminal_font::save(&f(PrefSlot::Font), &v)),
                 shell_v.map(|v| terminal_shell::save(&f(PrefSlot::Shell), &v)),
                 km_v.map(|v| keymap::save(&f(PrefSlot::Keymap), &v)),
+                root_v.map(|v| project_root::save(&f(PrefSlot::ProjectRoot), &v)),
             ]
         };
         Self::spawn_bg(w, cx, work, move |v, results, w, cx| {
@@ -607,9 +628,9 @@ impl TerminalManager {
                 match res {
                     Some(Ok(())) => {
                         v.s.pref_saved[i] = revs[i];
+                        v.remove_notice(PREF_META[i].2);
                         if is_app {
                             v.remove_notice(APPEARANCE_SAVE_ERROR);
-                            v.remove_notice(PREF_META[0].2);
                         }
                     }
                     Some(Err(e)) => {
@@ -639,13 +660,25 @@ impl TerminalManager {
     }
 
     fn open_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_on(SettingsTab::Terminal, false, w, cx);
+    }
+
+    fn open_settings_on(
+        &mut self,
+        tab: SettingsTab,
+        resume_create: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.is_available() || self.s.picker_pending || self.s.pending_close.is_some() {
             return;
         }
         self.s.selector_open = false;
-        let panel = cx.new(SettingsPanel::new);
+        self.s.resume_create_after_settings = resume_create;
+        self.s.project_root_updated_in_settings = false;
+        let panel = cx.new(|cx| SettingsPanel::new(tab, cx));
         let sub = cx.subscribe_in(&panel, w, |v, _, e, w, cx| v.on_settings_event(e, w, cx));
-        let focus = panel.read(cx).focus_handle().clone();
+        let focus = panel.read(cx).initial_focus().clone();
         self.settings = Some((panel, sub));
         w.focus(&focus);
         cx.notify();
@@ -675,9 +708,23 @@ impl TerminalManager {
                 cx.set_global(shell.clone());
                 self.bump_pref(PrefSlot::Shell, w, cx);
             }
+            SettingsEvent::ProjectRootChanged(root) => {
+                self.s.project_root_updated_in_settings = root.directory.is_some();
+                cx.set_global(root.clone());
+                self.bump_pref(PrefSlot::ProjectRoot, w, cx);
+            }
             SettingsEvent::Closed if self.settings.take().is_some() => {
-                self.focus_active(w, cx);
-                cx.notify();
+                let resume = std::mem::take(&mut self.s.resume_create_after_settings);
+                let updated = std::mem::take(&mut self.s.project_root_updated_in_settings);
+                if resume
+                    && updated
+                    && let Some(root) = ProjectRoot::global(cx).directory.clone()
+                {
+                    self.open_create_project_dialog(root, w, cx);
+                } else {
+                    self.focus_active(w, cx);
+                    cx.notify();
+                }
             }
             SettingsEvent::ShortcutChanged(..)
             | SettingsEvent::ShortcutReset(_)
@@ -937,6 +984,89 @@ impl TerminalManager {
         cx.notify();
     }
 
+    fn open_project_path(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ws) = &mut self.workspace {
+            let before = ws.projects.len();
+            let i = ws.insert_project(path);
+            let path = ws.projects[i].path.clone();
+            if ws.projects.len() > before {
+                self.push_terminal(path, 1, 0, w, cx);
+            }
+            self.project_tabs_scroll.scroll_to_item(i);
+            self.project_list_scroll.scroll_to_item(i);
+            self.resize(w, cx);
+            self.focus_active(w, cx);
+            self.persist(w, cx);
+        }
+    }
+
+    fn start_create_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_available() || self.s.picker_pending || self.s.pending_close.is_some() {
+            return;
+        }
+        self.s.selector_open = false;
+        match ProjectRoot::global(cx).directory.clone() {
+            Some(root) => self.open_create_project_dialog(root, w, cx),
+            None => {
+                self.prompt_choice_with_level(
+                    PromptLevel::Info,
+                    "Choose a default projects folder",
+                    "New projects are created as empty folders inside your default projects folder. Open Settings to select one?",
+                    &["Cancel", "Open Settings"],
+                    w,
+                    cx,
+                    |v, choice, w, cx| {
+                        if choice == 1 {
+                            v.open_settings_on(SettingsTab::Projects, true, w, cx);
+                        } else {
+                            v.focus_active(w, cx);
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    fn open_create_project_dialog(
+        &mut self,
+        root: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.is_none() || self.is_scheduling() || self.s.close_after_save.is_some() {
+            return;
+        }
+        self.s.selector_open = false;
+        let dialog = cx.new(|cx| CreateProjectDialog::new(root, w, cx));
+        let sub = cx.subscribe_in(&dialog, w, |v, _, e, w, cx| {
+            v.on_create_project_event(e, w, cx)
+        });
+        self.create_project = Some((dialog, sub));
+        cx.notify();
+    }
+
+    fn on_create_project_event(
+        &mut self,
+        e: &CreateProjectEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match e {
+            CreateProjectEvent::Created(path) if self.create_project.take().is_some() => {
+                self.open_project_path(path.clone(), w, cx);
+                cx.notify();
+            }
+            CreateProjectEvent::OpenSettings if self.create_project.take().is_some() => {
+                self.open_settings_on(SettingsTab::Projects, true, w, cx);
+            }
+            CreateProjectEvent::Closed if self.create_project.take().is_some() => {
+                self.focus_active(w, cx);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
     fn choose_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.is_available() || self.s.picker_pending {
             return;
@@ -972,19 +1102,7 @@ impl TerminalManager {
         Self::spawn_ui(w, cx, fut, |v, res, w, cx| {
             v.s.picker_pending = false;
             match res {
-                Ok(Some(path)) => {
-                    if let Some(ws) = &mut v.workspace {
-                        let before = ws.projects.len();
-                        let i = ws.insert_project(path);
-                        let path = ws.projects[i].path.clone();
-                        if ws.projects.len() > before {
-                            v.push_terminal(path, 1, 0, w, cx);
-                        }
-                        v.resize(w, cx);
-                        v.focus_active(w, cx);
-                        v.persist(w, cx);
-                    }
-                }
+                Ok(Some(path)) => v.open_project_path(path, w, cx),
                 Ok(None) => v.focus_active(w, cx),
                 Err(()) => {
                     v.s.notice = Some(
@@ -999,6 +1117,26 @@ impl TerminalManager {
         cx.notify();
     }
 
+    fn prompt_choice_with_level(
+        &mut self,
+        level: PromptLevel,
+        title: &str,
+        detail: &str,
+        buttons: &[&str],
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        on_result: impl FnOnce(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.s.prompt_pending = true;
+        let prompt = w.prompt(level, title, Some(detail), buttons, cx);
+        Self::spawn_ui(w, cx, prompt, move |v, ans, w, cx| {
+            v.s.prompt_pending = false;
+            on_result(v, ans.unwrap_or(0), w, cx);
+            cx.notify();
+        })
+        .detach();
+    }
+
     fn prompt_choice(
         &mut self,
         title: &str,
@@ -1008,14 +1146,15 @@ impl TerminalManager {
         cx: &mut Context<Self>,
         on_result: impl FnOnce(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        self.s.prompt_pending = true;
-        let prompt = w.prompt(PromptLevel::Warning, title, Some(detail), buttons, cx);
-        Self::spawn_ui(w, cx, prompt, move |v, ans, w, cx| {
-            v.s.prompt_pending = false;
-            on_result(v, ans.unwrap_or(0), w, cx);
-            cx.notify();
-        })
-        .detach();
+        self.prompt_choice_with_level(
+            PromptLevel::Warning,
+            title,
+            detail,
+            buttons,
+            w,
+            cx,
+            on_result,
+        );
     }
 
     fn prompt_confirm(
@@ -1145,7 +1284,16 @@ impl TerminalManager {
         if self.workspace.is_none() {
             return !self.is_scheduling();
         }
+        let modal_busy = self
+            .settings
+            .as_ref()
+            .is_some_and(|(s, _)| s.read(cx).picker_pending())
+            || self
+                .create_project
+                .as_ref()
+                .is_some_and(|(d, _)| d.read(cx).is_creating());
         if self.is_scheduling()
+            || modal_busy
             || self.s.prompt_pending
             || self.s.picker_pending
             || self.s.close_after_save.is_some()
@@ -1529,8 +1677,9 @@ impl TerminalManager {
     }
 
     fn on_root_key_down(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        // Return without stopping propagation so modal text inputs still receive platform text input.
         if self.interaction_locked() {
-            return cx.stop_propagation();
+            return;
         }
         if e.keystroke.key == "escape" && self.s.selector_open {
             self.s.selector_open = false;
@@ -1679,7 +1828,7 @@ impl TerminalManager {
                                 b.bg(theme::selection()).border_color(theme::edge_hard())
                             })
                             .tooltip(lazy_tooltip(move || {
-                                format!("Switch or add project · {add_hint}").into()
+                                format!("Switch, create, or add project · {add_hint}").into()
                             }))
                             .on_click_if(available, Self::click(cx, Self::toggle_selector))
                     })
@@ -1972,7 +2121,8 @@ impl TerminalManager {
             .workspace
             .as_ref()
             .map_or((&[][..], 0), |w| (w.projects.as_slice(), w.active));
-        let add_sel = self.s.selector_selected == projects.len();
+        let create_sel = self.s.selector_selected == projects.len();
+        let add_sel = self.s.selector_selected == projects.len() + 1;
         let rows = projects.iter().enumerate().map(|(i, proj)| {
             let (name, path_disp, branch, changes, summary) = self.project_info(i, &proj.path, cx);
             let check = div()
@@ -2010,16 +2160,24 @@ impl TerminalManager {
             .border_color(theme::edge_hard())
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
                 let count = v.workspace.as_ref().map_or(0, |ws| ws.projects.len());
+                let total = count + 2;
                 match e.keystroke.key.as_str() {
                     "up" | "down" => {
-                        let d = if e.keystroke.key == "up" { count } else { 1 };
-                        v.s.selector_selected = (v.s.selector_selected + d) % (count + 1);
+                        let d = if e.keystroke.key == "up" {
+                            total - 1
+                        } else {
+                            1
+                        };
+                        v.s.selector_selected = (v.s.selector_selected + d) % total;
                     }
                     "tab" if !e.keystroke.modifiers.shift => {
-                        v.s.selector_selected = (v.s.selector_selected + 1) % (count + 1);
+                        v.s.selector_selected = (v.s.selector_selected + 1) % total;
                     }
                     "enter" | "space" if v.s.selector_selected < count => {
                         v.select_project(v.s.selector_selected, w, cx);
+                    }
+                    "enter" | "space" if v.s.selector_selected == count => {
+                        v.start_create_project(w, cx);
                     }
                     "enter" | "space" => v.choose_project(w, cx),
                     "escape" => {
@@ -2028,7 +2186,8 @@ impl TerminalManager {
                     }
                     _ => return,
                 }
-                v.selector_scroll.scroll_to_item(v.s.selector_selected);
+                v.selector_scroll
+                    .scroll_to_item(v.s.selector_selected.min(count));
                 cx.stop_propagation();
                 cx.notify();
             }))
@@ -2044,18 +2203,32 @@ impl TerminalManager {
             }))
             .children(rows)
             .child(
-                div()
+                vstack()
                     .mt(px(4.0))
                     .pt(px(4.0))
+                    .gap(px(2.0))
                     .border_t_1()
                     .border_color(theme::edge())
+                    .child(
+                        selector_row(
+                            "selector-create-project",
+                            create_sel,
+                            !self.s.picker_pending,
+                        )
+                        .on_click_if(
+                            !self.s.picker_pending,
+                            Self::click(cx, Self::start_create_project),
+                        )
+                        .child(icon_svg("icons/plus.svg", 14.0, theme::ash()))
+                        .child("Create project…"),
+                    )
                     .child(
                         selector_row("selector-add-project", add_sel, !self.s.picker_pending)
                             .on_click_if(
                                 !self.s.picker_pending,
                                 Self::click(cx, Self::choose_project),
                             )
-                            .child(icon_svg("icons/plus.svg", 14.0, theme::ash()))
+                            .child(icon_svg("icons/folder-open.svg", 14.0, theme::ash()))
                             .child("Add project folder…"),
                     ),
             )
@@ -2152,8 +2325,15 @@ impl TerminalManager {
             })
             .collect();
         let add_hint = Keymap::global(cx).hint(Shortcut::AddProject);
-        let add_icon = hover_icon(
+        let create_icon = hover_icon(
             "icons/plus.svg",
+            chrome::ICON_SIZE,
+            "create-project",
+            false,
+            can_add,
+        );
+        let add_icon = hover_icon(
+            "icons/folder-open.svg",
             chrome::ICON_SIZE,
             "add-project",
             false,
@@ -2207,11 +2387,24 @@ impl TerminalManager {
                     .children(rows),
             )
             .child(
-                div()
+                vstack()
                     .p(px(12.0))
+                    .gap(px(chrome::SMALL_GAP))
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(theme::edge())
+                    .child(
+                        action_button("create-project", "Create project…", can_add)
+                            .debug_selector(|| "create-project".into())
+                            .group("create-project")
+                            .w_full()
+                            .bg(theme::panel_hover())
+                            .tooltip(text_tooltip(
+                                "Create an empty project folder in your default projects directory",
+                            ))
+                            .child(create_icon)
+                            .on_click_if(can_add, Self::click(cx, Self::start_create_project)),
+                    )
                     .child(
                         action_button(
                             "add-project",
@@ -2224,9 +2417,8 @@ impl TerminalManager {
                         )
                         .group("add-project")
                         .w_full()
-                        .bg(theme::panel_hover())
                         .tooltip(lazy_tooltip(move || {
-                            format!("Open a folder as a project · {add_hint}").into()
+                            format!("Open an existing folder as a project · {add_hint}").into()
                         }))
                         .child(add_icon)
                         .on_click_if(can_add, Self::click(cx, Self::choose_project)),
@@ -2813,6 +3005,9 @@ impl Render for TerminalManager {
         .child(self.status_bar(sidebar_visible, git, terminal_count, cx))
         .when_some(self.settings.as_ref(), |root, (settings, _)| {
             root.child(deferred(settings.clone()).with_priority(2))
+        })
+        .when_some(self.create_project.as_ref(), |root, (dialog, _)| {
+            root.child(deferred(dialog.clone()).with_priority(2))
         })
     }
 }
