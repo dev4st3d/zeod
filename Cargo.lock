@@ -8414,6 +8414,7 @@ dependencies = [
  "serde",
  "serde_json",
  "trash",
+ "tree-sitter",
  "url",
  "velopack",
  "windows-sys 0.61.2",

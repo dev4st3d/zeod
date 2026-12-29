@@ -56,6 +56,12 @@ The layout button at the right of the tab strip offers the same layouts from the
 
 Settings can replace the main shortcuts. Explorer, diff, and checklist keys stay fixed.
 
+### Editor inspection
+
+- **CUDA C++:** `.cu` and `.cuh` files highlight CUDA qualifiers, built-ins, and kernel launches. No CUDA toolkit is needed for highlighting.
+- **Show whitespace:** select the dots-and-arrow button next to Wrap, or press `Alt+Shift+Z` in the editor. Spaces appear as dots and tabs as bars with an end cap, without changing the file.
+- **Find overview:** `Ctrl+F` shows match locations beside the vertical scrollbar in a scrollable file. The current match is wider; use `F3` and `Shift+F3` to navigate.
+
 ### Copy and paste in terminals
 
 - `Ctrl+C` copies the selection and clears it; with nothing selected, it interrupts as usual.

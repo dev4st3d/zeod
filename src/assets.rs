@@ -67,6 +67,7 @@ icons!(
     "terminal.svg",
     "trash.svg",
     "undo.svg",
+    "whitespace.svg",
     "window-close.svg",
     "window-max.svg",
     "window-min.svg",

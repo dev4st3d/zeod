@@ -8,6 +8,8 @@ use gpui::HighlightStyle;
 use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use gpui_component::input::Rope;
 
+mod cuda;
+
 #[derive(Clone, Copy)]
 pub(crate) enum CommentSyntax {
     Line(&'static str),
@@ -97,6 +99,14 @@ const LANGUAGES: &[LanguageSpec] = &[
         id: "cpp",
         name: "C++",
         exts: &["cpp", "cc", "cxx", "hpp", "hh", "hxx"],
+        use_tabs: false,
+        tab_width: 4,
+        comment: SLASH,
+    },
+    LanguageSpec {
+        id: "cuda",
+        name: "CUDA C++",
+        exts: &["cu", "cuh"],
         use_tabs: false,
         tab_width: 4,
         comment: SLASH,
@@ -305,14 +315,27 @@ pub(crate) fn language_display_name(language: Option<&str>) -> &'static str {
 /// are compiled once per document rather than on every edit debounce.
 pub(crate) struct DocumentHighlights {
     language: &'static str,
-    highlighter: SyntaxHighlighter,
+    highlighter: DocumentHighlighter,
     byte_len: usize,
+}
+
+enum DocumentHighlighter {
+    Component(SyntaxHighlighter),
+    Cuda(cuda::CudaHighlights),
 }
 
 impl DocumentHighlights {
     pub(crate) fn parse_rope(rope: &Rope, language: &'static str) -> Self {
-        let mut highlighter = SyntaxHighlighter::new(language);
-        highlighter.update(None, rope);
+        let highlighter = if language == "cuda"
+            && let Some(cuda) = cuda::CudaHighlights::new(rope)
+        {
+            DocumentHighlighter::Cuda(cuda)
+        } else {
+            let grammar = if language == "cuda" { "cpp" } else { language };
+            let mut component = SyntaxHighlighter::new(grammar);
+            component.update(None, rope);
+            DocumentHighlighter::Component(component)
+        };
         Self {
             language,
             highlighter,
@@ -330,7 +353,10 @@ impl DocumentHighlights {
 
     /// Re-parses `rope` reusing the already-compiled tree-sitter queries.
     pub(crate) fn reparse(&mut self, rope: &Rope) {
-        self.highlighter.update(None, rope);
+        match &mut self.highlighter {
+            DocumentHighlighter::Component(component) => component.update(None, rope),
+            DocumentHighlighter::Cuda(cuda) => cuda.reparse(rope),
+        }
         self.byte_len = rope.len();
     }
 
@@ -349,11 +375,14 @@ impl DocumentHighlights {
         if start >= end {
             return Vec::new();
         }
-        self.highlighter
-            .styles(&(start..end), theme)
-            .into_iter()
-            .filter(|(_, style)| *style != HighlightStyle::default())
-            .collect()
+        match &self.highlighter {
+            DocumentHighlighter::Component(component) => component
+                .styles(&(start..end), theme)
+                .into_iter()
+                .filter(|(_, style)| *style != HighlightStyle::default())
+                .collect(),
+            DocumentHighlighter::Cuda(cuda) => cuda.styles(start..end, theme),
+        }
     }
 }
 
@@ -423,6 +452,10 @@ mod tests {
         assert_eq!(lang("src/main.rs"), Some("rust"));
         assert_eq!(lang("SRC/MAIN.RS"), Some("rust"));
         assert_eq!(lang("web/app.tsx"), Some("tsx"));
+        assert_eq!(lang("kernel.cu"), Some("cuda"));
+        assert_eq!(lang("KERNEL.CUH"), Some("cuda"));
+        assert_eq!(lang("kernel.cpp"), Some("cpp"));
+        assert_eq!(language_display_name(lang("kernel.cuh")), "CUDA C++");
         assert_eq!(lang("config.jsonc"), Some("json"));
         assert_eq!(lang("Makefile"), Some("make"));
         assert_eq!(lang("build/CMakeLists.txt"), Some("cmake"));
@@ -435,8 +468,9 @@ mod tests {
     #[test]
     fn every_detected_language_has_a_registered_grammar() {
         for spec in LANGUAGES {
+            let grammar = if spec.id == "cuda" { "cpp" } else { spec.id };
             assert!(
-                LanguageRegistry::singleton().language(spec.id).is_some(),
+                LanguageRegistry::singleton().language(grammar).is_some(),
                 "{} is not registered",
                 spec.id
             );

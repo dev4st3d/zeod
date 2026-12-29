@@ -1,6 +1,6 @@
 //! Custom virtualized GPUI code editor element with line-number gutter,
 //! optional soft wrap, syntax highlighting, selections, bracket matching,
-//! indent guides, IME composition, and interactive scrollbars.
+//! indent guides, whitespace inspection, IME composition, and interactive scrollbars.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -32,7 +32,7 @@ const SCROLLBAR_SIZE: f32 = 10.0;
 const SCROLLBAR_THUMB_THICKNESS: f32 = 6.0;
 const MIN_THUMB_LEN: f32 = 28.0;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct VisualRow {
     pub(super) line_idx: usize,
     pub(super) byte_start: usize,
@@ -59,8 +59,9 @@ impl LayoutCache {
         self.wrap_version = None;
     }
 
-    /// Incrementally updates `max_line_cols` and `wrapped_rows` on single-line edits.
-    /// Returns `true` if row indices at or after `delta.start_line` may have shifted.
+    /// Reflow only the logical lines replaced by this edit; the suffix may move,
+    /// but its text and wrap breaks are unchanged.
+    /// Returns `true` if cached row indices at or after `delta.start_line` may have shifted.
     pub(super) fn apply_edit(
         &mut self,
         buffer: &TextBuffer,
@@ -69,51 +70,73 @@ impl LayoutCache {
         tab_width: usize,
     ) -> bool {
         let tw = tab_width.max(1);
-        if !delta.is_single_line() {
-            self.clear();
-            return true;
+        let (first, old_end, new_end) = (
+            delta.start_line,
+            delta.old_end_line + 1,
+            delta.new_end_line + 1,
+        );
+        let remeasure_width = self.version == Some(prev_version) && self.tab_width == tw;
+        let rewrap = self.wrap_version == Some(prev_version)
+            && self.wrap_tab_width == tw
+            && old_end <= self.line_first_row.len();
+        let (mut widest, mut new_rows) = ((0, first), Vec::new());
+        if remeasure_width || rewrap {
+            for idx in first..new_end {
+                let line = buffer.line(idx);
+                if remeasure_width {
+                    widest = widest.max((line_visual_cols(&line, tw), idx));
+                }
+                if rewrap {
+                    push_wrapped_line(idx, &line, self.wrap_cols, tw, &mut new_rows);
+                }
+            }
         }
-        let line_idx = delta.start_line;
-        let line = buffer.line(line_idx);
-        if self.version == Some(prev_version) && self.tab_width == tw {
-            let cols = line_visual_cols(&line, tw);
-            if cols >= self.max_line_cols {
+        if remeasure_width {
+            if widest.0 >= self.max_line_cols {
                 (self.max_line_cols, self.max_line_idx, self.version) =
-                    (cols, line_idx, Some(buffer.version()));
-            } else if line_idx != self.max_line_idx {
+                    (widest.0, widest.1, Some(buffer.version()));
+            } else if self.max_line_idx < first || self.max_line_idx >= old_end {
+                if self.max_line_idx >= old_end {
+                    self.max_line_idx = self.max_line_idx - old_end + new_end;
+                }
                 self.version = Some(buffer.version());
             } else {
+                // When the known widest line shrinks, re-measure on next query.
                 self.version = None;
             }
         }
-        if self.wrap_version == Some(prev_version)
-            && self.wrap_tab_width == tw
-            && line_idx < self.line_first_row.len()
-        {
-            let start = self.line_first_row[line_idx];
-            let end = self
+        if rewrap {
+            let row_start = self.line_first_row[first];
+            let old_row_end = self
                 .line_first_row
-                .get(line_idx + 1)
+                .get(old_end)
                 .copied()
                 .unwrap_or(self.wrapped_rows.len());
-            let mut new_rows = Vec::new();
-            push_wrapped_line(line_idx, &line, self.wrap_cols, tw, &mut new_rows);
-            let diff = new_rows.len() as isize - (end - start) as isize;
-            self.wrapped_rows.splice(start..end, new_rows);
-            self.wrap_version = Some(buffer.version());
-            if diff != 0 {
-                for first in &mut self.line_first_row[line_idx + 1..] {
-                    *first = (*first as isize + diff) as usize;
-                }
-                return true;
+            let new_row_end = row_start + new_rows.len();
+            if !delta.is_single_line() {
+                self.line_first_row.splice(
+                    first..old_end,
+                    new_rows
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(offset, row)| row.is_first.then_some(row_start + offset)),
+                );
             }
-            return false;
+            self.wrapped_rows.splice(row_start..old_row_end, new_rows);
+            if old_row_end != new_row_end {
+                for start in &mut self.line_first_row[new_end..] {
+                    *start = *start - old_row_end + new_row_end;
+                }
+            }
+            if old_end != new_end {
+                for row in &mut self.wrapped_rows[new_row_end..] {
+                    row.line_idx = row.line_idx - old_end + new_end;
+                }
+            }
+            self.wrap_version = Some(buffer.version());
+            return old_row_end != new_row_end || old_end != new_end;
         }
-        if self.wrap_version.is_some() {
-            self.wrap_version = None;
-            return true;
-        }
-        false
+        self.wrap_version.take().is_some() || !delta.is_single_line()
     }
 
     pub(super) fn max_line_cols(&mut self, buffer: &TextBuffer, tab_width: usize) -> usize {
@@ -197,14 +220,14 @@ impl LayoutCache {
         let Some(&first) = self.line_first_row.get(line_idx) else {
             return self.wrapped_rows.len().saturating_sub(1);
         };
-        let mut idx = first;
-        while idx + 1 < self.wrapped_rows.len()
-            && self.wrapped_rows[idx + 1].line_idx == line_idx
-            && col_byte >= self.wrapped_rows[idx + 1].byte_start
-        {
-            idx += 1;
-        }
-        idx
+        let end = self
+            .line_first_row
+            .get(line_idx + 1)
+            .copied()
+            .unwrap_or(self.wrapped_rows.len());
+        let offset =
+            self.wrapped_rows[first..end].partition_point(|row| row.byte_start <= col_byte);
+        first + offset.saturating_sub(1)
     }
 }
 
@@ -528,6 +551,163 @@ fn row_x_span(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WhitespaceMark {
+    Space,
+    Tab(usize),
+}
+
+fn whitespace_mark(original: &[u8], map: Option<&[usize]>, at: usize) -> Option<WhitespaceMark> {
+    let i = match map {
+        Some(m) => {
+            let i = m.partition_point(|&start| start < at);
+            // A tab's expanded spaces share one marker at the original byte.
+            if m.get(i).copied() != Some(at) {
+                return None;
+            }
+            i
+        }
+        None => at,
+    };
+    match original.get(i)? {
+        b' ' => Some(WhitespaceMark::Space),
+        b'\t' => map.map(|m| WhitespaceMark::Tab(m[i + 1] - at)),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_whitespace_marks(
+    quads: &mut Vec<PaintQuad>,
+    shaped: &ShapedLine,
+    original: &str,
+    map: Option<&[usize]>,
+    scroll_x: f32,
+    text_bounds: Bounds<Pixels>,
+    y: Pixels,
+    color: Rgba,
+) {
+    let (left, right) = (px(scroll_x), px(scroll_x) + text_bounds.size.width);
+    for (run_idx, run) in shaped.runs.iter().enumerate() {
+        // Skip offscreen prefixes rather than scanning per-space on long lines.
+        let first = run.glyphs.partition_point(|g| g.position.x < left);
+        for (i, g) in run.glyphs.iter().enumerate().skip(first) {
+            if g.position.x >= right {
+                break;
+            }
+            if shaped.text.as_bytes().get(g.index) != Some(&b' ') {
+                continue;
+            }
+            let Some(mark) = whitespace_mark(original.as_bytes(), map, g.index) else {
+                continue;
+            };
+            let next_x = run
+                .glyphs
+                .get(i + 1)
+                .or_else(|| shaped.runs.get(run_idx + 1)?.glyphs.first())
+                .map_or(shaped.width, |next| next.position.x);
+            let advance = next_x - g.position.x;
+            if advance < px(2.0) {
+                continue;
+            }
+            let x = text_bounds.left() + (g.position.x - left);
+            match mark {
+                WhitespaceMark::Space => {
+                    let dx = x + (advance - px(2.0)) / 2.0;
+                    if dx + px(2.0) <= text_bounds.right() {
+                        quads.push(fill(
+                            Bounds::new(point(dx, y), size(px(2.0), px(2.0))),
+                            color,
+                        ));
+                    }
+                }
+                WhitespaceMark::Tab(cells) => {
+                    let w = (advance * cells as f32 - px(3.0))
+                        .clamp(px(2.0), px(18.0))
+                        .min(text_bounds.right() - x - px(1.0));
+                    if w >= px(2.0) {
+                        quads.push(fill(
+                            Bounds::new(point(x + px(1.0), y), size(w, px(1.0))),
+                            color,
+                        ));
+                        quads.push(fill(
+                            Bounds::new(point(x + w, y - px(2.0)), size(px(1.0), px(5.0))),
+                            color,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn row_at_byte(buf: &TextBuffer, layout: &LayoutCache, soft_wrap: bool, byte: usize) -> usize {
+    let (line, col) = buf.byte_to_line_col(byte);
+    layout.row_for_line_col(soft_wrap, line, col)
+}
+
+fn visit_find_overview_rows(
+    buffer: &TextBuffer,
+    layout: &LayoutCache,
+    soft_wrap: bool,
+    mut matches: &[Range<usize>],
+    rows: usize,
+    bands: usize,
+    mut visit: impl FnMut(usize),
+) {
+    // Emit one tick per occupied vertical band; binary search skips dense clusters.
+    while let Some(range) = matches.first() {
+        let row = row_at_byte(buffer, layout, soft_wrap, range.start);
+        visit(row);
+        let next_row = ((row * bands / rows + 1) * rows).div_ceil(bands);
+        if next_row >= rows {
+            break;
+        }
+        let next = layout.row(buffer, soft_wrap, next_row);
+        let byte = buffer.line_start_byte(next.line_idx) + next.byte_start;
+        let rest = &matches[1..];
+        matches = &rest[rest.partition_point(|m| m.start < byte)..];
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_find_overview_ticks(
+    quads: &mut Vec<PaintQuad>,
+    track: Bounds<Pixels>,
+    buffer: &TextBuffer,
+    layout: &LayoutCache,
+    soft_wrap: bool,
+    matches: &[Range<usize>],
+    active_match: Option<usize>,
+    total_rows: usize,
+    line_height: f32,
+    content_h: f32,
+    scroll_content_h: f32,
+) {
+    let mut push_tick = |row: usize, active: bool| {
+        let (w, h) = if active { (4.0, 3.0) } else { (2.0, 2.0) };
+        let h = px(h).min(track.size.height);
+        let y = (track.top() + track.size.height * (row as f32 * line_height / scroll_content_h))
+            .min(track.bottom() - h);
+        let mut color = theme::modified();
+        if !active {
+            color.a *= 0.58;
+        }
+        quads.push(fill(
+            Bounds::new(point(track.right() - px(w), y), size(px(w), h)),
+            color,
+        ));
+    };
+    let doc_px = f32::from(track.size.height) * content_h / scroll_content_h;
+    let bands = ((doc_px / 3.0) as usize).clamp(1, 128).min(total_rows);
+    visit_find_overview_rows(buffer, layout, soft_wrap, matches, total_rows, bands, |r| {
+        push_tick(r, false);
+    });
+    if let Some(active) = active_match.and_then(|i| matches.get(i)) {
+        push_tick(row_at_byte(buffer, layout, soft_wrap, active.start), true);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_scrollbar(
     vertical: bool,
@@ -735,7 +915,9 @@ impl Element for EditorElement {
                     .line_idx,
             );
 
-            // Single syntax query per frame spanning only cache-miss visible lines.
+            // Query only cache-miss visible rows. CUDA can style a slice of a
+            // wrapped line without rewalking the offscreen remainder.
+            let cuda_wrap = soft_wrap && editor.language == Some("cuda");
             let mut miss_range: Option<(usize, usize)> = None;
             let mut vrows = Vec::with_capacity(row_span);
             let (mut prev_li, mut prev_ls) = (usize::MAX, 0usize);
@@ -753,10 +935,13 @@ impl Element for EditorElement {
                     prev_ls
                 };
                 if !cache.code_rows.contains_key(&row_idx) {
-                    let lend = lstart + buffer.line_len(vrow.line_idx);
-                    miss_range = Some(
-                        miss_range.map_or((lstart, lend), |(s, e)| (s.min(lstart), e.max(lend))),
-                    );
+                    let (start, end) = if cuda_wrap {
+                        (lstart + vrow.byte_start, lstart + vrow.byte_end)
+                    } else {
+                        (lstart, lstart + buffer.line_len(vrow.line_idx))
+                    };
+                    miss_range =
+                        Some(miss_range.map_or((start, end), |(s, e)| (s.min(start), e.max(end))));
                 }
                 vrows.push((row_idx, vrow, lstart));
             }
@@ -771,6 +956,11 @@ impl Element for EditorElement {
                 (theme::floor(), theme::selection(), theme::panel_hover());
             let mut guide_c = theme::edge_soft();
             guide_c.a *= 0.45;
+            let whitespace_color = editor.ui.show_whitespace.then(|| {
+                let mut color = theme::ash();
+                color.a *= 0.60;
+                color
+            });
             let mut search_bg = theme::modified();
             search_bg.a *= 0.22;
             let mut active_search_bg = theme::modified();
@@ -788,9 +978,13 @@ impl Element for EditorElement {
             let mut composition: Option<(Point<Pixels>, ShapedLine)> = None;
             let (mut cached_spans_line, mut cached_line_spans) = (usize::MAX, Vec::new());
 
+            let (mut line_idx, mut line_text) = (usize::MAX, Cow::Borrowed(""));
             for (row_idx, vrow, line_doc_start) in vrows {
                 let y = bounds.top() + px(TOP_PAD + row_idx as f32 * lh - scroll_y);
-                let line_full = buffer.line(vrow.line_idx);
+                if line_idx != vrow.line_idx {
+                    (line_idx, line_text) = (vrow.line_idx, buffer.line(vrow.line_idx));
+                }
+                let line_full = line_text.as_ref();
                 let (s_start, s_end) = (
                     vrow.byte_start.min(line_full.len()),
                     vrow.byte_end.min(line_full.len()),
@@ -813,7 +1007,7 @@ impl Element for EditorElement {
                         .take_while(|&b| b == b' ' || b == b'\t')
                         .count();
                     if ws > 0 && ws < line_full.len() {
-                        let leading_cols = visual_column(&line_full, ws, tab_width);
+                        let leading_cols = visual_column(line_full, ws, tab_width);
                         let mut stop = tab_width;
                         while stop <= leading_cols {
                             let gx =
@@ -840,7 +1034,7 @@ impl Element for EditorElement {
                             cached_line_spans = EditorSyntax::slice_line_styles(
                                 &frame_styles,
                                 line_doc_start,
-                                &line_full,
+                                line_full,
                             );
                             cached_spans_line = vrow.line_idx;
                         }
@@ -948,6 +1142,19 @@ impl Element for EditorElement {
                             ));
                         }
                     }
+                }
+
+                if let Some(color) = whitespace_color {
+                    push_whitespace_marks(
+                        &mut text_quads,
+                        &shaped,
+                        line_slice,
+                        map,
+                        scroll_x,
+                        text_bounds,
+                        y + px((lh - 2.0) / 2.0),
+                        color,
+                    );
                 }
 
                 if row_idx == head_row {
@@ -1074,6 +1281,24 @@ impl Element for EditorElement {
                     &mut scrollbar_quads,
                 )
             });
+            if let Some(bar) = v_scrollbar
+                && editor.search.open
+                && !editor.search.matches.is_empty()
+            {
+                push_find_overview_ticks(
+                    &mut scrollbar_quads,
+                    bar.track,
+                    buffer,
+                    &editor.layout,
+                    soft_wrap,
+                    &editor.search.matches,
+                    editor.search.active_match,
+                    total_rows,
+                    lh,
+                    content_h,
+                    content_h + past_end,
+                );
+            }
             let h_scrollbar = needs_h_bar.then(|| {
                 let track = Bounds::new(
                     point(
@@ -1311,4 +1536,179 @@ fn build_text_runs(
         runs.push(plain_run(base_run, expanded.len() - cur));
     }
     runs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_matches_rebuild(incremental: &mut LayoutCache, buffer: &TextBuffer, tabs: usize) {
+        let mut rebuilt = LayoutCache::default();
+        assert_eq!(
+            incremental.max_line_cols(buffer, tabs),
+            rebuilt.max_line_cols(buffer, tabs)
+        );
+        incremental.ensure_wrap(buffer, 13, tabs);
+        rebuilt.ensure_wrap(buffer, 13, tabs);
+        assert_eq!(incremental.line_first_row, rebuilt.line_first_row);
+        assert_eq!(incremental.wrapped_rows, rebuilt.wrapped_rows);
+        for (idx, row) in incremental.wrapped_rows.iter().enumerate() {
+            assert_eq!(
+                incremental.row_for_line_col(true, row.line_idx, row.byte_start),
+                idx
+            );
+            if row.byte_end > row.byte_start {
+                assert_eq!(
+                    incremental.row_for_line_col(true, row.line_idx, row.byte_end - 1),
+                    idx
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn whitespace_distinguishes_real_tabs_spaces_and_unicode() {
+        let original = "\tα \t  ";
+        let (expanded, map) = expand_tabs(original, 4);
+        let marks: Vec<_> = expanded
+            .bytes()
+            .enumerate()
+            .filter(|&(_, b)| b == b' ')
+            .filter_map(|(i, _)| whitespace_mark(original.as_bytes(), map.as_deref(), i))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                WhitespaceMark::Tab(4),
+                WhitespaceMark::Space,
+                WhitespaceMark::Tab(2),
+                WhitespaceMark::Space,
+                WhitespaceMark::Space,
+            ]
+        );
+        assert_eq!(
+            whitespace_mark("α ".as_bytes(), None, 2),
+            Some(WhitespaceMark::Space)
+        );
+        assert_eq!(whitespace_mark("α ".as_bytes(), None, 1), None);
+    }
+
+    #[test]
+    fn find_overview_keeps_sparse_bands_and_caps_dense_match_work() {
+        let buffer = TextBuffer::from_str(&"hit\n".repeat(10_000));
+        let (layout, rows) = (LayoutCache::default(), buffer.line_count());
+        let dense: Vec<_> = (0..10_000).map(|i| i * 4..i * 4 + 3).collect();
+        let mut captured = Vec::new();
+        visit_find_overview_rows(&buffer, &layout, false, &dense, rows, 64, |r| {
+            captured.push(r);
+        });
+        assert_eq!(captured.len(), 64);
+        for (band, row) in captured.into_iter().enumerate() {
+            assert_eq!(row, (band * rows).div_ceil(64));
+        }
+
+        let sparse = [0..3, 4..7, 39_996..39_999];
+        let mut captured = Vec::new();
+        visit_find_overview_rows(&buffer, &layout, false, &sparse, rows, 64, |r| {
+            captured.push(r);
+        });
+        assert_eq!(captured, [0, 9999]);
+    }
+
+    #[test]
+    fn find_overview_resolves_matches_to_wrapped_visual_rows() {
+        let buffer = TextBuffer::from_str("α123456789ABC hit 1234567890 hit\n");
+        let mut layout = LayoutCache::default();
+        layout.ensure_wrap(&buffer, 8, 4);
+        let first = "α123456789ABC ".len();
+        let second = first + "hit 1234567890 ".len();
+        let matches = [first..first + 3, second..second + 3];
+        let rows = layout.total_rows(&buffer, true);
+        let expected: Vec<_> = matches
+            .iter()
+            .map(|m| {
+                (0..rows)
+                    .find(|&i| {
+                        let r = layout.row(&buffer, true, i);
+                        r.line_idx == 0 && (r.byte_start..r.byte_end).contains(&m.start)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let mut captured = Vec::new();
+        visit_find_overview_rows(&buffer, &layout, true, &matches, rows, rows, |r| {
+            captured.push(r);
+        });
+        assert!(expected[0] > 0);
+        assert_eq!(captured, expected);
+    }
+
+    #[test]
+    fn multiline_edits_preserve_geometry_for_utf8_tabs_and_eof() {
+        let mut buffer = TextBuffer::from_str(
+            "short\n\t__global__ void f() {\n\t\tlong_and_wide_cuda_kernel_😀_section;\n}\nlast",
+        );
+        let mut layout = LayoutCache::default();
+        assert_matches_rebuild(&mut layout, &buffer, 4);
+        for (line, from, to, replacement) in [
+            (0, 2, 2, "\n"),
+            (1, 0, 0, "東京\twide_😀_identifier\n\n"),
+            (0, 1, 2, "\tx"),
+            (2, 0, 8, "ᚠ"),
+        ] {
+            let (start, prev) = (buffer.line_start_byte(line), buffer.version());
+            let delta = buffer.replace_range(start + from..start + to, replacement);
+            layout.apply_edit(&buffer, prev, delta, 4);
+            assert_eq!(layout.wrap_version, Some(buffer.version()));
+            assert_matches_rebuild(&mut layout, &buffer, 4);
+        }
+        for (start, end, replacement) in [
+            (buffer.len_bytes(), buffer.len_bytes(), "\r\n\t😀\r\n"),
+            (0, usize::MAX, ""),
+        ] {
+            let prev = buffer.version();
+            let delta = buffer.replace_range(start..end.min(buffer.len_bytes()), replacement);
+            layout.apply_edit(&buffer, prev, delta, 4);
+            assert_matches_rebuild(&mut layout, &buffer, 4);
+        }
+        assert_matches_rebuild(&mut layout, &buffer, 8);
+    }
+
+    #[test]
+    fn shrinking_previous_maximum_rechecks_other_lines() {
+        let mut buffer = TextBuffer::from_str("prefix\nwider surviving line\n\twidest line by far");
+        let mut layout = LayoutCache::default();
+        assert_matches_rebuild(&mut layout, &buffer, 4);
+        let prev = buffer.version();
+        let delta = buffer.replace_range(buffer.line_byte_range(2), "x\ny");
+        layout.apply_edit(&buffer, prev, delta, 4);
+        assert_eq!(layout.version, None);
+        assert_eq!(
+            layout.max_line_cols(&buffer, 4),
+            "wider surviving line".len()
+        );
+        assert_matches_rebuild(&mut layout, &buffer, 4);
+    }
+
+    #[test]
+    fn mixed_line_splices_match_full_rebuild() {
+        let mut buffer =
+            TextBuffer::from_str(&"\tcode_東京 😀\nline 2\twith multiple words\n".repeat(40));
+        let mut layout = LayoutCache::default();
+        assert_matches_rebuild(&mut layout, &buffer, 4);
+        let edits = ["", "\n", "\t", "warp_size", "東😀\n\t\n", "a\rb", "ß\nlast"];
+        let mut rng = 0xbacd_7135u32;
+        for replacement in edits.iter().cycle().take(140) {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let start = rng as usize % (buffer.len_bytes() + 1);
+            let end = (start + ((rng >> 17) as usize % 23)).min(buffer.len_bytes());
+            let prev = buffer.version();
+            let delta = buffer.replace_range(start..end, replacement);
+            if !delta.is_noop() {
+                layout.apply_edit(&buffer, prev, delta, 4);
+                assert_eq!(layout.wrap_version, Some(buffer.version()));
+            }
+            assert_matches_rebuild(&mut layout, &buffer, 4);
+        }
+    }
 }

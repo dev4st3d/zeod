@@ -86,6 +86,7 @@ struct SearchState {
 #[derive(Default)]
 pub(super) struct EditorUiState {
     pub(super) soft_wrap: bool,
+    pub(super) show_whitespace: bool,
     pub(super) scroll_x: f32,
     pub(super) scroll_y: f32,
     pub(super) cursor_visible: bool,
@@ -690,6 +691,11 @@ impl FileEditor {
         cx.notify();
     }
 
+    fn toggle_whitespace(&mut self, cx: &mut Context<Self>) {
+        self.ui.show_whitespace = !self.ui.show_whitespace;
+        cx.notify();
+    }
+
     fn ensure_find_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.find_input.is_none() {
             let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find…"));
@@ -1058,6 +1064,7 @@ impl FileEditor {
                 cx.notify();
             }
             (false, true, false, "z") => self.toggle_soft_wrap(cx),
+            (false, true, true, "z") => self.toggle_whitespace(cx),
             (false, false, _, "escape") if !self.search.open && !self.ui.goto_open => {
                 if !self.doc.selection.is_empty() {
                     self.doc.collapse_selection();
@@ -1535,6 +1542,24 @@ impl FileEditor {
                             e.focus(w, cx);
                         })),
                     )
+                    .when(self.snapshot.is_some(), |toolbar| {
+                        toolbar.child(
+                            tool_icon(
+                                "editor-whitespace-btn",
+                                "icons/whitespace.svg",
+                                if self.ui.show_whitespace {
+                                    "Hide whitespace (Alt+Shift+Z)"
+                                } else {
+                                    "Show whitespace (Alt+Shift+Z)"
+                                },
+                                self.ui.show_whitespace,
+                            )
+                            .on_click(cx.listener(|e, _, w, cx| {
+                                e.toggle_whitespace(cx);
+                                e.focus(w, cx);
+                            })),
+                        )
+                    })
                     .child(
                         tool_icon(
                             "editor-reload-btn",
@@ -2191,6 +2216,33 @@ mod tests {
 
     use super::*;
     use crate::services::test_support::TestDir;
+
+    #[gpui::test]
+    async fn whitespace_shortcut_changes_only_editor_view(cx: &mut TestAppContext) {
+        let dir = TestDir::new("file-editor-whitespace");
+        let file = dir.join("sample.cpp");
+        let original = "void main() {\n\treturn;  \n}\n";
+        std::fs::write(&file, original).unwrap();
+
+        cx.update(FileEditor::initialize);
+        let root = dir.0.clone();
+        let (editor, vcx) = cx.add_window_view(move |w, cx| FileEditor::open(root, file, w, cx));
+        vcx.run_until_parked();
+        vcx.update_window_entity(&editor, |e, w, cx| {
+            assert!(e.snapshot.is_some());
+            assert!(!e.ui.show_whitespace);
+            e.focus(w, cx);
+        });
+
+        for expected in [true, false] {
+            vcx.simulate_keystrokes("alt-shift-z");
+            vcx.update_window_entity(&editor, |e, _, _| {
+                assert_eq!(e.ui.show_whitespace, expected);
+                assert_eq!(e.doc.buffer.to_string_lossy_joined(), original);
+                assert!(!e.is_dirty());
+            });
+        }
+    }
 
     #[gpui::test]
     async fn editor_clears_stuck_drag_handles_goto_error_and_dismisses_goto_on_surface_click(
