@@ -18,6 +18,7 @@ Installed builds check GitHub Releases for updates, and restart only after you c
 - **One tab strip.** Edit text, view images, and review diffs next to your terminals. Middle-click to close, right-click for tab actions, or double-click a terminal tab to rename it.
 - **Git built in.** Stage, commit, pull, push, create and switch branches, and browse history, with unified and split diffs.
 - **Terminals that stay put.** Pick your default shell in Settings, `Ctrl+Click` URLs or project `file:line` paths in output, and get a quiet indicator when a background terminal rings the bell.
+- **Antigravity.** With the AGY CLI installed, open an Antigravity tab to chat about your project. Paste screenshots with `Ctrl+V`, click a thumbnail to inspect it, and press `Esc` to return to your draft. Use `Shift+Enter` for a new line. Expand reasoning and tool calls to scroll through activity separately. Expand completed edits for short before-and-after excerpts from AGY. Open Git for the full workspace diff. Use `/settings` for session controls or `/permissions` to review rules.
 - **Panes.** Show one to four at once and rearrange them by dragging.
 - **Reminders per project** for small to-dos.
 - **Eleven themes**, terminal font and shell preferences, and shortcuts you can change in Settings.

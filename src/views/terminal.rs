@@ -22,6 +22,7 @@ use super::controls::{
     icon_button, icon_svg, lazy_tooltip, menu_item, pane_placeholder, popup_shell, text_tooltip,
 };
 use super::{
+    agy::{AgyPane, AgyPaneEvent},
     file_editor::{FileEditor, FileEditorEvent},
     image_viewer::{ImageViewer, ImageViewerEvent},
     terminal_manager::attention_mark,
@@ -452,6 +453,7 @@ impl FileTab {
 
 enum TabContent {
     Terminal(Entity<TerminalSession>),
+    Agy(Entity<AgyPane>),
     File {
         path: PathBuf,
         path_display: SharedString,
@@ -471,6 +473,13 @@ impl TabContent {
         }
     }
 
+    fn agy(&self) -> Option<&Entity<AgyPane>> {
+        match self {
+            Self::Agy(p) => Some(p),
+            _ => None,
+        }
+    }
+
     fn editor(&self) -> Option<&Entity<FileEditor>> {
         match self {
             Self::File { tab, .. } => tab.editor(),
@@ -481,6 +490,7 @@ impl TabContent {
     fn view(&self) -> gpui::AnyView {
         match self {
             Self::Terminal(s) => s.clone().into(),
+            Self::Agy(p) => p.clone().into(),
             Self::File { tab, .. } => dispatch_file_tab!(tab, v => v.clone().into()),
             Self::Diff { view, .. } => view.clone().into(),
         }
@@ -499,6 +509,7 @@ struct TabRename(u64, Entity<InputState>, #[allow(dead_code)] Subscription);
 pub(super) enum DropdownKind {
     TabList = 0,
     LayoutMenu = 1,
+    NewTabMenu = 2,
 }
 
 pub(super) struct DropdownState {
@@ -509,6 +520,7 @@ pub(super) struct DropdownState {
 
 pub(crate) struct TerminalView {
     workspace: PathBuf,
+    git_branch: Option<SharedString>,
     tabs: Vec<WorkspaceTab>,
     active: usize,
     last_terminal_id: Option<u64>,
@@ -517,8 +529,9 @@ pub(crate) struct TerminalView {
     close_pending: bool,
     files_locked: bool,
     rename: Option<TabRename>,
-    dropdowns: [DropdownState; 2],
+    dropdowns: [DropdownState; 3],
     layout_menu_selected: usize,
+    new_tab_menu_selected: usize,
     grid: TerminalGrid,
     cells: Vec<Option<u64>>,
     grid_resized: bool,
@@ -590,6 +603,7 @@ impl TerminalView {
         };
         Self {
             workspace,
+            git_branch: None,
             tabs: vec![WorkspaceTab {
                 id: 1,
                 content: TabContent::Terminal(session),
@@ -602,8 +616,9 @@ impl TerminalView {
             close_pending: false,
             files_locked: false,
             rename: None,
-            dropdowns: [dd(cx), dd(cx)],
+            dropdowns: [dd(cx), dd(cx), dd(cx)],
             layout_menu_selected: 0,
+            new_tab_menu_selected: 0,
             grid: TerminalGrid::default(),
             cells: vec![Some(1)],
             grid_resized: false,
@@ -611,6 +626,18 @@ impl TerminalView {
                 .map(|_| cx.focus_handle().tab_stop(true))
                 .collect(),
             snap: None,
+        }
+    }
+
+    pub(crate) fn set_git_branch(&mut self, branch: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.git_branch == branch {
+            return;
+        }
+        self.git_branch = branch.clone();
+        for tab in &self.tabs {
+            if let Some(agy) = tab.content.agy() {
+                agy.update(cx, |p, cx| p.set_git_branch(branch.clone(), cx));
+            }
         }
     }
 
@@ -624,6 +651,7 @@ impl TerminalView {
                     s.rt.render_cache.invalidate();
                     cx.notify();
                 }),
+                TabContent::Agy(p) => p.update(cx, |_, cx| cx.notify()),
                 TabContent::File { tab, .. } => {
                     dispatch_file_tab!(tab, v => v.update(cx, |_, cx| cx.notify()))
                 }
@@ -709,6 +737,7 @@ impl TerminalView {
         self.activate(cx);
         match self.tabs.get(self.active).map(|t| &t.content) {
             Some(TabContent::Terminal(s)) => w.focus(&s.read(cx).focus_handle),
+            Some(TabContent::Agy(p)) => p.update(cx, |p, cx| p.focus(w, cx)),
             Some(TabContent::File { tab, .. }) => {
                 dispatch_file_tab!(tab, v => v.update(cx, |v, cx| v.focus(w, cx)))
             }
@@ -720,6 +749,11 @@ impl TerminalView {
     pub(crate) fn has_running_sessions(&self, cx: &gpui::App) -> bool {
         self.terminals()
             .any(|(_, s)| s.read(cx).status.is_running())
+            || self
+                .tabs
+                .iter()
+                .filter_map(|t| t.content.agy())
+                .any(|p| p.read(cx).is_working())
     }
 
     pub(crate) fn terminal_summary(&self, cx: &gpui::App) -> TerminalSummary {
@@ -1061,6 +1095,26 @@ impl TerminalView {
         }
     }
 
+    pub(crate) fn add_agy_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let ws = self.workspace.clone();
+        let branch = self.git_branch.clone();
+        let pane = cx.new(|cx| AgyPane::new(ws, branch, w, cx));
+        let sub = cx.subscribe_in(&pane, w, |v, _, ev: &AgyPaneEvent, w, cx| match ev {
+            AgyPaneEvent::OpenFile(path) => v.open_file(path.clone(), w, cx),
+            AgyPaneEvent::MetadataChanged => {
+                cx.emit(TerminalPanelEvent::ContentChanged);
+                cx.notify();
+            }
+        });
+        let id = self.next_tab_id();
+        self.tabs.push(WorkspaceTab {
+            id,
+            content: TabContent::Agy(pane),
+            _sub: sub,
+        });
+        self.select_tab(id, w, cx);
+    }
+
     fn select_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
             return false;
@@ -1135,6 +1189,19 @@ impl TerminalView {
         };
         if let Some(ed) = tab.content.editor().cloned() {
             ed.update(cx, |e, cx| e.request_close(w, cx));
+            return;
+        }
+        if let Some(agy) = tab.content.agy() {
+            let working = agy.read(cx).is_working();
+            self.confirm_if(
+                working,
+                "Close this Antigravity tab?",
+                "Antigravity is still running a task in this tab and will stop.",
+                "Close tab",
+                w,
+                cx,
+                move |v, w, cx| v.remove_tab(id, w, cx),
+            );
             return;
         }
         let running = tab
@@ -1327,8 +1394,18 @@ impl TerminalView {
                     .iter()
                     .position(|s| *s == self.grid.shape())
                     .unwrap_or(0);
+            } else if kind == DropdownKind::NewTabMenu {
+                self.new_tab_menu_selected = if self.terminal_count() < MAX_TERMINAL_TABS {
+                    0
+                } else {
+                    1
+                };
             }
-            self.dropdowns[1 - idx].open = false;
+            for (i, dd) in self.dropdowns.iter_mut().enumerate() {
+                if i != idx {
+                    dd.open = false;
+                }
+            }
             w.focus(&self.dropdowns[idx].focus);
         } else if self.dropdowns[idx].focus.is_focused(w) {
             self.focus(w, cx);
@@ -1781,6 +1858,7 @@ impl TerminalView {
 #[derive(Clone)]
 enum TabMenuKind {
     Terminal,
+    Agy,
     File(PathBuf),
     Diff,
 }
@@ -1788,6 +1866,7 @@ enum TabMenuKind {
 #[derive(Clone)]
 pub(super) enum TabTooltip {
     Terminal(SharedString, SharedString, bool),
+    Agy(SharedString, bool, bool),
     File(SharedString),
     Diff(SharedString),
 }
@@ -1802,6 +1881,16 @@ impl TabTooltip {
                     ""
                 };
                 format!("{title} · {status}{tail}")
+            }
+            Self::Agy(title, working, attention) => {
+                let status = if *attention {
+                    "Needs approval"
+                } else if *working {
+                    "Working"
+                } else {
+                    "Antigravity"
+                };
+                format!("{title} · {status}")
             }
             Self::File(path) if suffix.is_none() => return path.clone(),
             Self::File(path) => path.to_string(),
@@ -1871,29 +1960,122 @@ impl Render for TerminalView {
             self.snap_host(content, cx)
         });
         let can_add = self.terminal_count() < MAX_TERMINAL_TABS;
-        let new_hint = Keymap::global(cx).hint(Shortcut::NewTerminal);
+        let new_menu_open = self.dropdowns[DropdownKind::NewTabMenu as usize].open;
+        let shell_name = TerminalShell::global(cx).label();
         let strip = div()
             .id("terminal-tabs")
             .flex_initial()
             .min_w_0()
             .h_full()
             .overflow_x_scroll();
-        let new_btn = icon_button(
+        let new_trigger = icon_button(
             "new-terminal",
             "icons/plus.svg",
             14.0,
             chrome::TAB_LIST_BUTTON,
-            can_add,
+            true,
         )
         .debug_selector(|| "new-terminal".into())
-        .tooltip(lazy_tooltip(move || {
-            if can_add {
-                format!("New terminal · {new_hint}").into()
-            } else {
-                "This project has eight terminal tabs".into()
-            }
-        }))
-        .on_click_if(can_add, cx.listener(|v, _, w, cx| v.add_tab(w, cx)));
+        .when(new_menu_open, |b| b.bg(theme::selection()))
+        .tooltip(text_tooltip("New tab"))
+        .on_click(cx.listener(|v, _, w, cx| {
+            let next = !v.dropdowns[DropdownKind::NewTabMenu as usize].open;
+            v.set_dropdown_open(DropdownKind::NewTabMenu, next, w, cx);
+        }));
+        let new_btn = div()
+            .relative()
+            .flex_shrink_0()
+            .on_children_prepainted(cx.processor(|v, b: Vec<Bounds<Pixels>>, _, _| {
+                v.dropdowns[DropdownKind::NewTabMenu as usize].bounds = b.first().copied();
+            }))
+            .child(new_trigger)
+            .when(new_menu_open, |w| {
+                let selected = self.new_tab_menu_selected;
+                let menu = self
+                    .dropdown_menu("new-tab-menu", DropdownKind::NewTabMenu, 204.0, cx)
+                    .on_key_down(cx.listener(move |v, e: &KeyDownEvent, w, cx| {
+                        match e.keystroke.key.as_str() {
+                            "escape" => {
+                                cx.stop_propagation();
+                                v.set_dropdown_open(DropdownKind::NewTabMenu, false, w, cx);
+                            }
+                            "up" => {
+                                cx.stop_propagation();
+                                v.new_tab_menu_selected = 0;
+                                cx.notify();
+                            }
+                            "down" => {
+                                cx.stop_propagation();
+                                v.new_tab_menu_selected = 1;
+                                cx.notify();
+                            }
+                            "enter" => {
+                                cx.stop_propagation();
+                                let pick = v.new_tab_menu_selected;
+                                v.set_dropdown_open(DropdownKind::NewTabMenu, false, w, cx);
+                                if pick == 0 && can_add {
+                                    v.add_tab(w, cx);
+                                } else if pick == 1 {
+                                    v.add_agy_tab(w, cx);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(
+                        option_row("new-tab-shell", selected == 0)
+                            .w_full()
+                            .px(px(8.0))
+                            .when(!can_add, |r| r.opacity(0.45))
+                            .on_click_if(
+                                can_add,
+                                cx.listener(|v, _, w, cx| {
+                                    v.set_dropdown_open(DropdownKind::NewTabMenu, false, w, cx);
+                                    v.add_tab(w, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon_svg("icons/terminal.svg", 14.0, theme::ash()))
+                                    .child(div().flex_1().min_w_0().truncate().child(shell_name)),
+                            ),
+                    )
+                    .child(
+                        option_row("new-tab-agy", selected == 1)
+                            .w_full()
+                            .px(px(8.0))
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.set_dropdown_open(DropdownKind::NewTabMenu, false, w, cx);
+                                v.add_agy_tab(w, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon_svg("icons/antigravity.svg", 14.0, theme::focus()))
+                                    .child(
+                                        div().flex_1().min_w_0().truncate().child("Antigravity"),
+                                    ),
+                            ),
+                    );
+                let popup = anchored()
+                    .anchor(Corner::TopLeft)
+                    .snap_to_window()
+                    .child(menu);
+                let pos = div()
+                    .absolute()
+                    .top(px(chrome::TAB_LIST_BUTTON + chrome::MENU_GAP))
+                    .left_0();
+                w.child(pos.child(deferred(popup).with_priority(1)))
+            });
         let hdr = div()
             .h(px(chrome::HEADER_HEIGHT))
             .pr(px(8.0))
@@ -1966,6 +2148,22 @@ impl TerminalView {
                     badge,
                     s.rt.needs_attention,
                     TabMenuKind::Terminal,
+                )
+            }
+            TabContent::Agy(pane) => {
+                let p = pane.read(cx);
+                let label = p.title();
+                let working = p.is_working();
+                let attention = p.needs_attention();
+                let tip = TabTooltip::Agy(label.clone(), working, attention);
+                let badge = working.then_some((SharedString::new_static("●"), theme::modified()));
+                (
+                    label,
+                    tip,
+                    "icons/antigravity.svg",
+                    badge,
+                    attention,
+                    TabMenuKind::Agy,
                 )
             }
             TabContent::File {
@@ -2183,6 +2381,22 @@ fn tab_context_menu(
                     None,
                     owner,
                     move |v, w, cx| v.request_restart_tab(id, w, cx),
+                ))
+                .separator();
+        }
+        TabMenuKind::Agy => {
+            menu = menu
+                .item(deferred_menu_item(
+                    "New chat",
+                    None,
+                    owner,
+                    move |v, w, cx| {
+                        if let Some(tab) = v.tabs.iter().find(|t| t.id == id)
+                            && let Some(pane) = tab.content.agy().cloned()
+                        {
+                            pane.update(cx, |p, cx| p.start_new_chat(w, cx));
+                        }
+                    },
                 ))
                 .separator();
         }

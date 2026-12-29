@@ -1,3 +1,4 @@
+pub(crate) mod agy;
 mod checklist;
 mod commit_text;
 mod controls;

@@ -832,19 +832,22 @@ impl TerminalManager {
             v.open_panel_item(&gp, e, w, cx);
         });
         let obs_files = files.clone();
+        let obs_term = terminal.clone();
         let (mut last_rev, mut last_sync) = (0u64, None);
         let git_obs = cx.observe(&git, move |_, git, cx| {
-            let (rev, sync, status) = {
+            let (rev, sync, status, branch) = {
                 let g = git.read(cx);
                 let r = g.status_revision();
                 (
                     r,
                     g.sync_counts(),
                     (r != last_rev).then(|| g.status().cloned()),
+                    g.branch().map(|b| SharedString::from(b.to_owned())),
                 )
             };
             if let Some(status) = status {
                 (last_rev, last_sync) = (rev, sync);
+                obs_term.update(cx, |t, cx| t.set_git_branch(branch, cx));
                 obs_files.update(cx, |f, cx| match status {
                     Some(s) => f.set_git_status(&s, cx),
                     None => f.clear_git_status(cx),

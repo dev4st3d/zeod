@@ -1,0 +1,609 @@
+use super::*;
+use crate::services::agy::protocol::{ConfigChoice, ConfigOption};
+use gpui::{TestAppContext, size};
+
+#[derive(Default)]
+struct Layouts {
+    question: std::cell::RefCell<Option<gpui::TextLayout>>,
+    paragraph: std::cell::RefCell<Option<gpui::TextLayout>>,
+}
+
+impl gpui::Global for Layouts {}
+
+pub(super) fn record_layout(
+    cx: &gpui::App,
+    turn: u64,
+    offset: Option<usize>,
+    text: &gpui::StyledText,
+) {
+    if turn == 1
+        && let Some(layouts) = cx.try_global::<Layouts>()
+    {
+        match offset {
+            None => *layouts.question.borrow_mut() = Some(text.layout().clone()),
+            Some(0) => *layouts.paragraph.borrow_mut() = Some(text.layout().clone()),
+            Some(_) => {}
+        }
+    }
+}
+
+fn assert_text_fits(layout: &gpui::TextLayout, container: gpui::Bounds<gpui::Pixels>) {
+    let line = layout.line_layout_for_index(0).unwrap();
+    assert!(!line.wrap_boundaries().is_empty());
+    assert!(line.width() > container.size.width * 0.7);
+    for glyph in line.unwrapped_layout.runs.iter().flat_map(|r| &r.glyphs) {
+        let pos = layout.position_for_index(glyph.index).unwrap();
+        assert!(
+            pos.x >= container.left() - px(1.0) && pos.x <= container.right() + px(1.0),
+            "{pos:?} outside {container:?}"
+        );
+        assert!(
+            pos.y + layout.line_height() <= container.bottom() + px(1.0),
+            "{pos:?} outside {container:?}"
+        );
+    }
+}
+
+fn test_pane(window: &mut Window, cx: &mut Context<AgyPane>) -> AgyPane {
+    let mut pane = AgyPane::with_settings(
+        PathBuf::from("test-project"),
+        None,
+        agy_settings::AgySettings::default(),
+        window,
+        cx,
+    );
+    pane.s.loading_sessions = false;
+    pane.s.connection = ConnectionState::Ready;
+    pane.s.config_options.push(ConfigOption {
+        id: "model".into(),
+        name: "Model".into(),
+        category: "model".into(),
+        current_value: "0".into(),
+        options: (0..16)
+            .map(|i| ConfigChoice {
+                value: i.to_string(),
+                name: format!("Model {i}"),
+                description: None,
+            })
+            .collect(),
+    });
+    pane
+}
+
+#[gpui::test]
+async fn composer_popups_do_not_move_history_or_chat(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(test_pane);
+    vcx.simulate_resize(size(px(900.0), px(670.0)));
+    for (history, selector) in [(true, "agy-history"), (false, "agy-stream")] {
+        vcx.update_window_entity(&view, |v, _, cx| {
+            v.s.viewing_history = history;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let middle = vcx.debug_bounds(selector).unwrap();
+        let composer = vcx.debug_bounds("agy-composer").unwrap();
+        for (trigger, kind) in [
+            ("agy-add-context", ComposerMenu::AddContext),
+            ("agy-mode-btn", ComposerMenu::Mode),
+            ("agy-model-btn", ComposerMenu::Model),
+            ("agy-effort-btn", ComposerMenu::Effort),
+        ] {
+            let button = vcx.debug_bounds(trigger).unwrap();
+            vcx.simulate_click(button.center(), Default::default());
+            vcx.run_until_parked();
+            vcx.update_window_entity(&view, |v, _, _| {
+                assert_eq!(v.s.composer_menu, Some(kind));
+            });
+            let popup = vcx.debug_bounds("agy-menu").unwrap();
+            assert!(
+                popup.bottom() <= button.top(),
+                "{trigger} {popup:?} {button:?}"
+            );
+            assert_eq!(vcx.debug_bounds(selector), Some(middle));
+            assert_eq!(vcx.debug_bounds("agy-composer"), Some(composer));
+            if trigger == "agy-model-btn" {
+                let row = vcx.debug_bounds("agy-choice-0").unwrap();
+                assert!(popup.size.width - row.size.width <= px(12.0));
+                assert!(popup.size.height <= px(324.0));
+            }
+            vcx.simulate_click(button.center(), Default::default());
+            vcx.run_until_parked();
+            // GPUI retains old debug bounds across frames, even after removal.
+            vcx.update_window_entity(&view, |v, _, _| {
+                assert_eq!(v.s.composer_menu, None, "{trigger}");
+            });
+            assert_eq!(vcx.debug_bounds(selector), Some(middle));
+        }
+    }
+}
+
+#[gpui::test]
+async fn long_turns_wrap_and_keep_their_height_on_resize_and_scroll(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    cx.update(|cx| {
+        crate::fonts::initialize(cx);
+        cx.set_global(Layouts::default());
+    });
+    let (view, vcx) = cx.add_window_view(|w, cx| {
+        let mut pane = test_pane(w, cx);
+        pane.s.viewing_history = false;
+        for id in 1..=3 {
+            let question = if id == 2 { "Check the layout on my PC".to_owned() } else { "A long question. ".repeat(30) };
+            let mut turn = ConversationTurn::new(id, question, vec![]);
+            turn.status = TurnStatus::Completed;
+            turn.assistant_text = format!(
+                "A [file](file:///src/main.rs) and **a `mixed` line** {}\n\n- {}\n  - Nested\n\n## Verification\n\n1. Checked\n2. Passed\n\n|Test|Result|\n|---|---|\n|one|ok|",
+                "x".repeat(420),
+                "more text ".repeat(40)
+            );
+            turn.append_thought(&"Checking a file. ".repeat(160));
+            turn.activity_expanded = true;
+            pane.s.turns.push(turn);
+        }
+        pane
+    });
+    for width in [980.0, 460.0] {
+        vcx.simulate_resize(size(px(width), px(630.0)));
+        for scroll in [0.0, -120.0] {
+            vcx.update_window_entity(&view, |v, _, cx| {
+                v.stream_scroll.set_offset(gpui::point(px(0.0), px(scroll)));
+                v.apply_session_update(SessionUpdate::AgentMessageChunk(" more".into()), cx);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            let stream = vcx.debug_bounds("agy-stream").unwrap();
+            let bubble = vcx.debug_bounds("agy-bubble-1").unwrap();
+            let question = vcx.debug_bounds("agy-question-1").unwrap();
+            let answer = vcx.debug_bounds("agy-answer-1").unwrap();
+            let body = vcx.debug_bounds("agy-paragraph-1-0").unwrap();
+            let activity = vcx.debug_bounds("agy-activity-1").unwrap();
+            assert!(bubble.right() <= stream.right() && bubble.left() >= stream.left());
+            assert!(bubble.size.width >= px(320.0) && question.size.width >= px(290.0));
+            assert!(question.size.height < px(500.0));
+            assert!(
+                (bubble.right() - vcx.debug_bounds("agy-composer").unwrap().right()).abs()
+                    <= px(1.0)
+            );
+            assert!(
+                question.bottom() <= bubble.bottom() && question.size.height > px(40.0),
+                "width {width}, scroll {scroll}, question {question:?}, bubble {bubble:?}, body {body:?}"
+            );
+            assert!(bubble.bottom() < answer.top());
+            assert!(
+                body.right() <= stream.right() && body.size.height > px(42.0),
+                "{body:?} in {stream:?}"
+            );
+            assert!(activity.size.height <= px(224.0) && activity.bottom() < body.top());
+            let short = vcx.debug_bounds("agy-bubble-2").unwrap();
+            assert!(answer.bottom() < short.top());
+            assert!(
+                short.size.width > px(100.0) && short.size.height <= px(48.0),
+                "{short:?}"
+            );
+            vcx.update_window_entity(&view, |v, _, cx| {
+                let layouts = cx.global::<Layouts>();
+                assert_text_fits(layouts.question.borrow().as_ref().unwrap(), question);
+                assert_text_fits(layouts.paragraph.borrow().as_ref().unwrap(), body);
+                assert_eq!(v.stream_scroll.offset().y, px(scroll));
+                assert_eq!(v.stream_scroll.max_offset().width, px(0.0));
+            });
+        }
+    }
+}
+
+#[gpui::test]
+async fn wide_window_scrolls_to_bottom_and_keeps_bubble_text_inside_bounds(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    cx.update(|cx| {
+        crate::fonts::initialize(cx);
+        cx.set_global(Layouts::default());
+    });
+    let (view, vcx) = cx.add_window_view(|w, cx| {
+        let mut pane = test_pane(w, cx);
+        pane.s.viewing_history = false;
+        let mut t1 = ConversationTurn::new(
+            1,
+            "cant scroll past it bro...fix the font as well,  its not system, + betterize the md rendering".into(),
+            vec![ContextAttachment::File {
+                path: "src/main.rs".into(),
+                relative: "src/main.rs".into(),
+                display_name: "main.rs".into(),
+            }],
+        );
+        t1.status = TurnStatus::Completed;
+        t1.assistant_text = "\
+**What changed**\n\n\
+- **Cross-frame text shape cache (`markdown.rs`)**:\n\
+  - Added a cross-frame `WrappedLine` cache inside `TalkLayouts` keyed by `(block_id, quantized_width)` so intrinsic probes and wrapped widths never evict each other.\n\
+  - Pre-segmented inline spans (`InlineSeg`) once at `Document::parse` time with `SharedString` AST fields so scroll frames allocate zero `TextRun`s.\n\
+  - Added `window.content_mask().bounds` culling at both block and per-paragraph granularity so off-screen blocks skip painting.\n\n\
+> Quoted callout with `inline_code` and *emphasis*.\n\n\
+```rs\n\
+fn clamp_layout(width: f32) -> f32 {\n\
+    width.min(692.0)\n\
+}\n\
+```\n\n\
+- [x] Fixed scroll height\n\
+- [ ] Extra polish"
+            .into();
+        pane.s.turns.push(t1);
+        for id in 2..=3 {
+            let mut turn = ConversationTurn::new(id, format!("Follow-up {id}"), vec![]);
+            turn.status = TurnStatus::Completed;
+            turn.assistant_text = format!(
+                "### Section {id}\n\n{}\n\n- {}\n- {}\n",
+                "Long wrapped paragraph text with `inline_symbol` tokens. ".repeat(12),
+                "Nested bullet explanation with multiple sentences. ".repeat(8),
+                "Another detailed bullet that wraps across several lines. ".repeat(8),
+            );
+            pane.s.turns.push(turn);
+        }
+        pane
+    });
+
+    vcx.simulate_resize(size(px(1280.0), px(600.0)));
+    vcx.run_until_parked();
+
+    let bubble = vcx.debug_bounds("agy-bubble-1").unwrap();
+    let question = vcx.debug_bounds("agy-question-1").unwrap();
+    assert!(
+        question.bottom() <= bubble.bottom() + px(1.0),
+        "question {question:?} overflowed bubble {bubble:?}"
+    );
+    vcx.update_window_entity(&view, |_, _, cx| {
+        let layouts = cx.global::<Layouts>();
+        let layout = layouts.question.borrow();
+        let layout = layout.as_ref().unwrap();
+        assert_text_fits(layout, question);
+        assert_text_fits(layout, bubble);
+    });
+
+    vcx.update_window_entity(&view, |v, _, cx| {
+        v.scroll_to_bottom();
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    let stream = vcx.debug_bounds("agy-stream").unwrap();
+    let content = vcx.debug_bounds("agy-stream-content").unwrap();
+    let last_answer = vcx.debug_bounds("agy-answer-3").unwrap();
+    assert!(
+        last_answer.bottom() <= stream.bottom() + px(1.0),
+        "last answer {last_answer:?} clipped past stream {stream:?}"
+    );
+    assert!(
+        content.bottom() <= stream.bottom() + px(1.0),
+        "stream content {content:?} clipped past stream {stream:?}"
+    );
+}
+
+#[gpui::test]
+async fn paste_image_once_without_replacing_text_and_keep_text_paste(cx: &mut TestAppContext) {
+    use crate::services::agy::protocol::PromptBlock;
+    cx.update(gpui_component::init);
+    let mut view = None;
+    let (_, vcx) = cx.add_window_view(|w, cx| {
+        let pane = cx.new(|cx| test_pane(w, cx));
+        view = Some(pane.clone());
+        gpui_component::Root::new(pane, w, cx)
+    });
+    let view = view.unwrap();
+    vcx.update_window_entity(&view, |v, window, cx| v.focus(window, cx));
+    vcx.run_until_parked();
+    vcx.simulate_input("draft");
+    vcx.simulate_keystrokes("ctrl-a");
+    // One-pixel PNG, stored entirely in the test platform's clipboard.
+    let image = gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15,
+            0, 1, 5, 1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ],
+    );
+    vcx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_image(&image)));
+    vcx.simulate_keystrokes("ctrl-v");
+    vcx.update_window_entity(&view, |v, _, cx| {
+        assert_eq!(v.s.attachments.len(), 1);
+        assert_eq!(v.composer_input.read(cx).value().as_ref(), "draft");
+        let blocks = context::build_prompt_blocks(&v.workspace, "draft", &v.s.attachments).unwrap();
+        assert!(matches!(&blocks[1], PromptBlock::Image { mime_type, base64_data }
+            if mime_type == "image/png" && base64_data == "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="));
+        cx.write_to_clipboard(ClipboardItem::new_string("replacement".into()));
+    });
+    assert!(vcx.debug_bounds("agy-attachment-0").is_some());
+    let thumb = vcx.debug_bounds("agy-thumbnail-0-0").unwrap();
+    vcx.simulate_click(thumb.center(), Default::default());
+    vcx.run_until_parked();
+    let preview = vcx.debug_bounds("agy-image-preview").unwrap();
+    assert!(preview.size.height > thumb.size.height);
+    vcx.update_window_entity(&view, |v, _, cx| {
+        assert_eq!(v.image_preview.as_ref().unwrap().1.bytes, image.bytes);
+        assert_eq!(v.composer_input.read(cx).value().as_ref(), "draft");
+    });
+    vcx.simulate_keystrokes("escape");
+    vcx.update_window_entity(&view, |v, _, cx| {
+        assert!(v.image_preview.is_none());
+        assert_eq!(v.composer_input.read(cx).value().as_ref(), "draft");
+    });
+    vcx.simulate_keystrokes("ctrl-a");
+    vcx.simulate_keystrokes("ctrl-v shift-enter");
+    vcx.update_window_entity(&view, |v, _, cx| {
+        assert_eq!(v.s.attachments.len(), 1);
+        assert_eq!(v.composer_input.read(cx).value().as_ref(), "replacement\n");
+        v.s.active_turn_id = Some(1);
+    });
+    vcx.simulate_keystrokes("enter");
+    vcx.update_window_entity(&view, |v, _, _| {
+        assert_eq!(v.s.queued.len(), 1);
+        assert_eq!(v.s.queued[0].attachments.len(), 1);
+        assert_eq!(v.s.queued[0].text, "replacement");
+    });
+}
+
+#[gpui::test]
+async fn prompt_grows_then_stops_and_shrinks_again(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(test_pane);
+    vcx.simulate_resize(size(px(720.0), px(640.0)));
+    let mut heights = Vec::new();
+    for lines in [1, 4, 6, 24, 1] {
+        vcx.update_window_entity(&view, |v, w, cx| {
+            v.composer_input.update(cx, |input, cx| {
+                input.set_value(vec!["draft"; lines].join("\n"), w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        heights.push(vcx.debug_bounds("agy-prompt").unwrap().size.height);
+    }
+    assert!(
+        heights[0] < heights[1] && heights[1] < heights[2],
+        "{heights:?}"
+    );
+    assert_eq!(heights[2], heights[3]);
+    assert_eq!(heights[0], heights[4]);
+}
+
+#[gpui::test]
+async fn activity_wheel_stays_inside_a_completed_turn_at_both_limits(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|w, cx| {
+        let mut pane = test_pane(w, cx);
+        pane.s.viewing_history = false;
+        let mut turn = ConversationTurn::new(1, "Review".into(), vec![]);
+        turn.append_thought(&"Inspecting a file.\n".repeat(72));
+        turn.assistant_text = "A long reply.\n\n".repeat(60);
+        turn.status = TurnStatus::Completed;
+        pane.s.turns.push(turn);
+        pane
+    });
+    vcx.simulate_resize(size(px(900.0), px(760.0)));
+    vcx.run_until_parked();
+    let toggle = vcx.debug_bounds("agy-activity-toggle-1").unwrap();
+    vcx.simulate_click(toggle.center(), Default::default());
+    vcx.run_until_parked();
+    let activity = vcx.debug_bounds("agy-activity-1").unwrap();
+    let start = vcx.debug_bounds("agy-thought-1").unwrap();
+    assert!(start.size.height > activity.size.height);
+    for dy in [-64.0, -3000.0, -64.0, 3000.0, 64.0] {
+        vcx.simulate_event(gpui::ScrollWheelEvent {
+            position: activity.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(dy))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        let current = vcx.debug_bounds("agy-thought-1").unwrap();
+        if dy < 0.0 {
+            assert!(current.top() < start.top());
+        } else {
+            assert_eq!(current.top(), start.top());
+        }
+        vcx.update_window_entity(&view, |v, _, _| {
+            assert!(v.stream_scroll.max_offset().height > px(0.0));
+            assert_eq!(v.stream_scroll.offset().y, px(0.0));
+        });
+    }
+}
+
+#[gpui::test]
+async fn settings_fit_short_windows_with_many_rules(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(test_pane);
+    vcx.simulate_resize(size(px(396.0), px(410.0)));
+    for permissions in [false, true] {
+        vcx.update_window_entity(&view, |v, _, cx| {
+            v.s.settings.allow_rules = vec!["command(cargo test)".into(); 40];
+            v.s.settings_permissions = permissions;
+            v.s.popover = Some(RightPopover::Settings);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let panel = vcx.debug_bounds("agy-settings").unwrap();
+        assert!(
+            panel.top() >= px(0.0) && panel.bottom() <= px(410.0),
+            "{panel:?}"
+        );
+        assert!(
+            panel.left() >= px(0.0) && panel.right() <= px(396.0),
+            "{panel:?}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn back_and_new_chat_navigate_distinctly(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let mut view = None;
+    let (_, vcx) = cx.add_window_view(|w, cx| {
+        let pane = cx.new(|cx| {
+            let mut pane = test_pane(w, cx);
+            pane.s.viewing_history = false;
+            let mut turn = ConversationTurn::new(1, "Explain tables".into(), vec![]);
+            turn.status = TurnStatus::Completed;
+            turn.assistant_text = "Here is a table.".into();
+            pane.s.turns.push(turn);
+            pane
+        });
+        view = Some(pane.clone());
+        gpui_component::Root::new(pane, w, cx)
+    });
+    let view = view.unwrap();
+    vcx.simulate_resize(size(px(900.0), px(670.0)));
+    vcx.run_until_parked();
+
+    let back = vcx.debug_bounds("agy-hdr-back").unwrap();
+    vcx.simulate_click(back.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update_window_entity(&view, |v, _, cx| {
+        assert!(v.s.viewing_history);
+        assert_eq!(v.s.turns.len(), 1);
+        v.s.viewing_history = false;
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    let new_chat = vcx.debug_bounds("agy-hdr-new").unwrap();
+    vcx.simulate_click(new_chat.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update_window_entity(&view, |v, _, _| {
+        assert!(!v.s.viewing_history);
+        assert!(v.s.turns.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn pasted_image_renders_compact_thumbnail_with_overlay_close(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let mut view = None;
+    let (_, vcx) = cx.add_window_view(|w, cx| {
+        let pane = cx.new(|cx| test_pane(w, cx));
+        view = Some(pane.clone());
+        gpui_component::Root::new(pane, w, cx)
+    });
+    let view = view.unwrap();
+    vcx.simulate_resize(size(px(800.0), px(640.0)));
+    let image = gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15,
+            0, 1, 5, 1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ],
+    );
+    vcx.update_window_entity(&view, |v, _, cx| {
+        v.s.attachments.push(ContextAttachment::Image {
+            name: "pasted-image-1.png".into(),
+            path: None,
+            image: Arc::new(image),
+            width: Some(1920),
+            height: Some(1080),
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    let att = vcx.debug_bounds("agy-attachment-0").unwrap();
+    let thumb = vcx.debug_bounds("agy-thumbnail-0-0").unwrap();
+    let close = vcx.debug_bounds("agy-remove-0").unwrap();
+    assert!(
+        att.size.width <= px(70.0),
+        "expected compact thumbnail without filename box, got {att:?}"
+    );
+    assert!(close.top() <= thumb.top() + px(2.0));
+    vcx.simulate_click(close.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update_window_entity(&view, |v, _, _| {
+        assert!(v.s.attachments.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn settings_hides_sign_in_when_already_connected(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|w, cx| {
+        let mut pane = test_pane(w, cx);
+        pane.s.connection = ConnectionState::Ready;
+        pane.s.popover = Some(RightPopover::Settings);
+        pane
+    });
+    vcx.simulate_resize(size(px(800.0), px(640.0)));
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("agy-set-login").is_none());
+
+    vcx.update_window_entity(&view, |v, _, cx| {
+        v.s.connection = ConnectionState::AuthRequired("Please sign in".into());
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("agy-set-login").is_some());
+}
+
+#[gpui::test]
+async fn markdown_table_sorts_on_header_click_and_sizes_proportionally(cx: &mut TestAppContext) {
+    use super::state::{TableSort, TableSortDir};
+
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|w, cx| {
+        let mut pane = test_pane(w, cx);
+        pane.s.viewing_history = false;
+        let mut turn = ConversationTurn::new(1, "Tabulate changes".into(), vec![]);
+        turn.status = TurnStatus::Completed;
+        turn.assistant_text = "\
+| # | Item | Description | Status |
+|---|------|-------------|--------|
+| 1 | Footer | Removed the redundant edits, Open Git, and tests-passed footer row | Done |
+| 2 | Composer | Redesigned into a modern elevated prompt box with circular send | Done |
+| 3 | Tables | Proportional column widths, click-to-sort, badges, and MD/CSV export | Pass |"
+            .into();
+        pane.s.turns.push(turn);
+        pane
+    });
+    vcx.simulate_resize(size(px(960.0), px(680.0)));
+    vcx.run_until_parked();
+
+    let hdr0 = vcx.debug_bounds("agy-table-hdr-1-0-0").unwrap();
+    let hdr1 = vcx.debug_bounds("agy-table-hdr-1-0-1").unwrap();
+    let hdr2 = vcx.debug_bounds("agy-table-hdr-1-0-2").unwrap();
+    let hdr3 = vcx.debug_bounds("agy-table-hdr-1-0-3").unwrap();
+    assert!(
+        hdr2.size.width > hdr0.size.width * 2.0,
+        "expected description column wider than index column: {hdr0:?} vs {hdr2:?}"
+    );
+    assert!(
+        hdr1.size.height <= px(40.0) && hdr3.size.height <= px(40.0),
+        "single-word headers should stay on one line instead of wrapping per character: {hdr1:?} {hdr3:?}"
+    );
+
+    vcx.simulate_click(hdr0.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update_window_entity(&view, |v, _, _| {
+        assert_eq!(
+            v.s.table_sorts.get(&(1, 0)),
+            Some(&TableSort {
+                col: 0,
+                dir: TableSortDir::Asc
+            })
+        );
+    });
+
+    vcx.simulate_click(hdr0.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update_window_entity(&view, |v, _, _| {
+        assert_eq!(
+            v.s.table_sorts.get(&(1, 0)),
+            Some(&TableSort {
+                col: 0,
+                dir: TableSortDir::Desc
+            })
+        );
+    });
+
+    vcx.simulate_click(hdr0.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update_window_entity(&view, |v, _, _| {
+        assert!(v.s.table_sorts.get(&(1, 0)).is_none());
+    });
+}

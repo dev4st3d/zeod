@@ -8408,11 +8408,13 @@ dependencies = [
  "embed-resource",
  "gpui",
  "gpui-component",
+ "markdown",
  "notify 8.2.0",
  "portable-pty",
  "serde",
  "serde_json",
  "trash",
+ "url",
  "velopack",
  "windows-sys 0.61.2",
 ]
