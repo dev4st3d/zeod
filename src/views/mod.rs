@@ -1,5 +1,4 @@
 pub(crate) mod agy;
-mod checklist;
 mod commit_text;
 mod controls;
 mod create_project;

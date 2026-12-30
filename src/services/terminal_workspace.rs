@@ -19,8 +19,6 @@ pub(crate) struct TerminalProject {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tab_titles: Vec<Option<String>>,
     #[serde(default)]
-    pub(crate) checklist: super::checklist::Checklist,
-    #[serde(default)]
     pub(crate) grid: super::terminal_grid::TerminalGrid,
 }
 
@@ -31,7 +29,6 @@ impl TerminalProject {
             tab_count: 1,
             active_tab: 0,
             tab_titles: Vec::new(),
-            checklist: super::checklist::Checklist::default(),
             grid: super::terminal_grid::TerminalGrid::default(),
         }
     }
@@ -81,8 +78,6 @@ pub(crate) struct TerminalWorkspace {
     pub(crate) active: usize,
     pub(crate) sidebar_visible: bool,
     #[serde(default)]
-    pub(crate) inspector_visible: bool,
-    #[serde(default)]
     pub(crate) sidebar_width: Option<u16>,
 }
 
@@ -99,7 +94,6 @@ impl TerminalWorkspace {
             projects: vec![TerminalProject::new(initial_dir)],
             active: 0,
             sidebar_visible: true,
-            inspector_visible: false,
             sidebar_width: None,
         }
     }
@@ -183,9 +177,6 @@ impl TerminalWorkspace {
             }
             project.update_layout(project.tab_count, project.active_tab);
             project.grid.normalize();
-            for s in &mut project.checklist.sections {
-                s.normalize();
-            }
             unique.push(project);
         }
         if unique.is_empty() {
@@ -201,7 +192,6 @@ impl TerminalWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::checklist;
     use crate::services::terminal_grid::{Axis, TerminalGrid};
     use crate::services::test_support::TestDir;
 
@@ -215,20 +205,24 @@ mod tests {
             tab_count: 3,
             active_tab: 2,
             tab_titles: vec![Some("server".into()), None, Some("tests".into())],
-            checklist: checklist::Checklist::default(),
             grid: TerminalGrid::new(2, 2),
         });
         assert!(ws.projects[1].grid.move_divider(Axis::Column, 0, 0.35, 0.1));
-        (
-            ws.active,
-            ws.sidebar_visible,
-            ws.sidebar_width,
-            ws.inspector_visible,
-        ) = (1, false, Some(376), true);
-        ws.projects[0].checklist.sections[0].add("Task".into(), None);
+        (ws.active, ws.sidebar_visible, ws.sidebar_width) = (1, false, Some(376));
 
         ws.clone().save_owned(&path).unwrap();
         assert_eq!(TerminalWorkspace::load(&path, &root.0), (ws, None));
+
+        // Legacy layout files with removed checklist/inspector fields still load cleanly.
+        let legacy = format!(
+            r#"{{"version":1,"projects":[{{"path":{},"tab_count":1,"active_tab":0,"checklist":{{"sections":[]}}}}],"active":0,"sidebar_visible":true,"inspector_visible":true}}"#,
+            serde_json::to_string(&root.0).unwrap()
+        );
+        fs::write(&path, legacy).unwrap();
+        assert_eq!(
+            TerminalWorkspace::load(&path, &root.0),
+            (TerminalWorkspace::new(root.0.clone()), None)
+        );
 
         fs::write(&path, b"invalid json").unwrap();
         let (fallback, warning) = TerminalWorkspace::load(&path, &root.0);

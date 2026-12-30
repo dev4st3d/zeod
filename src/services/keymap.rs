@@ -42,7 +42,6 @@ pub(crate) enum Shortcut {
     NextProject,
     PreviousProject,
     ToggleProjects,
-    ToggleChecklist,
     FocusProjects,
     OpenSettings,
     SaveFile,
@@ -127,12 +126,6 @@ const SPECS: [ShortcutSpec; Shortcut::COUNT] = {
             defaults: &["ctrl-shift-b"],
         },
         ShortcutSpec {
-            id: "toggle-checklist",
-            label: "Show or hide reminders",
-            group: Workbench,
-            defaults: &["ctrl-shift-l"],
-        },
-        ShortcutSpec {
             id: "focus-projects",
             label: "Focus sidebar",
             group: Workbench,
@@ -172,7 +165,7 @@ const SPECS: [ShortcutSpec; Shortcut::COUNT] = {
 };
 
 impl Shortcut {
-    const COUNT: usize = 15;
+    const COUNT: usize = 14;
 
     pub(crate) const ALL: [Self; Self::COUNT] = [
         Self::AddProject,
@@ -183,7 +176,6 @@ impl Shortcut {
         Self::NextProject,
         Self::PreviousProject,
         Self::ToggleProjects,
-        Self::ToggleChecklist,
         Self::FocusProjects,
         Self::OpenSettings,
         Self::SaveFile,
@@ -290,9 +282,9 @@ impl Keymap {
     }
 
     pub(crate) fn matches_workbench_shortcut(&self, keystroke: &Keystroke) -> bool {
-        Shortcut::ALL[..11]
+        Shortcut::ALL
             .iter()
-            .any(|&s| self.matches(s, keystroke))
+            .any(|&s| s.group() == ShortcutGroup::Workbench && self.matches(s, keystroke))
     }
 
     /// Text for tooltips, for example "Ctrl+Shift+T or Ctrl+`".
@@ -407,9 +399,7 @@ fn standalone(shortcut: Shortcut, keystroke: &Keystroke) -> Result<(), Rejection
     }
     let ctrl_only = m.control && !m.alt && !m.shift && !m.platform;
     if ctrl_only && key == "[" {
-        return Err(Rejection::Reserved(
-            "Ctrl+[ sends Escape in terminals and outdents reminders.",
-        ));
+        return Err(Rejection::Reserved("Ctrl+[ sends Escape in terminals."));
     }
     if ctrl_only && key.len() == 1 && key.as_bytes()[0].is_ascii_lowercase() {
         let editing = matches!(key, "a" | "c" | "v" | "x" | "y" | "z");
@@ -478,6 +468,10 @@ pub(crate) fn load(path: &Path) -> io::Result<Keymap> {
     };
     let mut entries = Vec::with_capacity(stored.shortcuts.len());
     for (id, source) in stored.shortcuts {
+        // Ignore removed shortcut IDs from older configs so existing bindings still load.
+        if id == "toggle-checklist" {
+            continue;
+        }
         let shortcut = Shortcut::from_id(&id).ok_or_else(|| invalid_data("Unknown shortcut"))?;
         let keystroke = Keystroke::parse(&source).map_err(invalid_data)?;
         entries.push((shortcut, normalized(&keystroke)));
@@ -654,6 +648,19 @@ mod tests {
         assert!(text.contains(r#""add-project": "ctrl-shift-w""#), "{text}");
         assert!(text.ends_with("}\n"));
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn removed_toggle_checklist_override_is_ignored_on_load() {
+        let root = TestDir::new("keymap-legacy");
+        let path = root.join("keybindings.json");
+        fs::write(
+            &path,
+            br#"{"version":1,"shortcuts":{"toggle-checklist":"ctrl-alt-l","add-project":"ctrl-alt-o"}}"#,
+        )
+        .unwrap();
+        let loaded = load(&path).unwrap();
+        assert!(loaded.matches(Shortcut::AddProject, &key("ctrl-alt-o")));
     }
 
     #[test]

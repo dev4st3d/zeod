@@ -8,7 +8,7 @@ use gpui::{App, KeyBinding, Keystroke, NoAction};
 use super::file_editor::SaveFile;
 use super::terminal_manager::{
     AddProject, CloseTerminal, FocusProjects, NewTerminal, NextProject, NextTerminal, OpenSettings,
-    PreviousProject, PreviousTerminal, ToggleChecklist, ToggleProjects,
+    PreviousProject, PreviousTerminal, ToggleProjects,
 };
 use crate::services::keymap::{Keymap, Shortcut, ShortcutGroup, same_chord};
 
@@ -36,7 +36,6 @@ fn binding(shortcut: Shortcut, chord: &str) -> Option<KeyBinding> {
         Shortcut::NextProject => kb!(NextProject),
         Shortcut::PreviousProject => kb!(PreviousProject),
         Shortcut::ToggleProjects => kb!(ToggleProjects),
-        Shortcut::ToggleChecklist => kb!(ToggleChecklist),
         Shortcut::FocusProjects => kb!(FocusProjects),
         Shortcut::OpenSettings => kb!(OpenSettings),
         Shortcut::SaveFile => kb!(SaveFile),

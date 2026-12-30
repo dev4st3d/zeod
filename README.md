@@ -20,7 +20,6 @@ Installed builds check GitHub Releases for updates, and restart only after you c
 - **Terminals that stay put.** Pick your default shell in Settings, `Ctrl+Click` URLs or project `file:line` paths in output, and get a quiet indicator when a background terminal rings the bell.
 - **Antigravity.** With the AGY CLI installed, open an Antigravity tab to chat about your project. Paste screenshots with `Ctrl+V`, click a thumbnail to inspect it, and press `Esc` to return to your draft. Use `Shift+Enter` for a new line. Expand reasoning and tool calls to scroll through activity separately. Expand completed edits for short before-and-after excerpts from AGY. Open Git for the full workspace diff. Use `/settings` for session controls or `/permissions` to review rules.
 - **Panes.** Show one to four at once and rearrange them by dragging.
-- **Reminders per project** for small to-dos.
 - **Eleven themes**, terminal font and shell preferences, and shortcuts you can change in Settings.
 
 Your theme, font, shell, shortcuts, window position, and layout stay on your machine. Zeod has no telemetry or analytics.
@@ -50,11 +49,10 @@ The layout button at the right of the tab strip offers the same layouts from the
 | Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | Save the active file | `Ctrl+S` |
 | Show or hide the sidebar | `Ctrl+Shift+B` |
-| Show or hide the checklist | `Ctrl+Shift+L` |
 | Settings | `Ctrl+,` |
 | Copy / paste in the terminal | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 
-Settings can replace the main shortcuts. Explorer, diff, and checklist keys stay fixed.
+Settings can replace the main shortcuts. Explorer and diff keys stay fixed.
 
 ### Editor inspection
 

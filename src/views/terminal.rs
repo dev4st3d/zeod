@@ -2450,7 +2450,7 @@ mod tests {
             shift: true,
             ..Default::default()
         };
-        for name in ["t", "w", "o", "b", "l", "tab"] {
+        for name in ["t", "w", "o", "b", "tab"] {
             assert_eq!(
                 terminal_key_bytes(&key(name, None, ctrl_shift), false),
                 None

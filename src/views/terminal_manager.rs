@@ -21,7 +21,6 @@ use gpui_component::{
 };
 
 use super::{
-    checklist::ChecklistView,
     controls::{
         FocusVisible, OnClickIf, action_button, check_mark, deferred_menu_item, detail_text,
         focus_bar, hover_label, icon_button, icon_svg, keyboard_in_use, lazy_tooltip, menu_item,
@@ -57,7 +56,7 @@ const PREFERENCES_SAVE_ERROR: &str =
     "A setting changed, but it could not be saved. Change a setting again to retry.";
 const UPDATE_LAYOUT_ERROR: &str = "Zeod needs to save the latest layout before restarting. Resolve the layout warning and try again.";
 const SAVE_FAIL_ERROR: &str =
-    "Layout and checklist changes could not be saved. Check storage access and choose Retry save.";
+    "Layout changes could not be saved. Check storage access and choose Retry save.";
 
 const PREF_COUNT: usize = 5;
 
@@ -101,7 +100,6 @@ actions!(
         NextProject,
         PreviousProject,
         ToggleProjects,
-        ToggleChecklist,
         FocusProjects,
         OpenSettings
     ]
@@ -193,11 +191,10 @@ struct ProjectTerminals {
     path_lower: String,
     terminal: Entity<TerminalView>,
     files: Entity<FilesPanel>,
-    checklist: Entity<ChecklistView>,
     git: Entity<GitPanel>,
     sidebar_tab: SidebarTab,
     project_kind: Option<&'static str>,
-    _subscriptions: [Subscription; 5],
+    _subscriptions: [Subscription; 4],
 }
 
 pub(crate) struct TerminalManager {
@@ -221,7 +218,6 @@ pub(crate) struct TerminalManager {
 
 impl TerminalManager {
     pub(crate) fn bind_keys(cx: &mut App) {
-        ChecklistView::bind_keys(cx);
         shortcuts::bind_group(cx, ShortcutGroup::Workbench);
         SettingsPanel::bind_keys(cx);
         CreateProjectDialog::bind_keys(cx);
@@ -693,7 +689,6 @@ impl TerminalManager {
                     p.terminal.update(cx, |pane, cx| pane.apply_appearance(cx));
                     p.files.update(cx, |_, cx| cx.notify());
                     p.git.update(cx, |_, cx| cx.notify());
-                    p.checklist.update(cx, |_, cx| cx.notify());
                 }
                 self.bump_pref(PrefSlot::Appearance, w, cx);
                 if self.settings.is_none() {
@@ -759,11 +754,11 @@ impl TerminalManager {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (grid, tab_titles, reminders) = self
+        let (grid, tab_titles) = self
             .workspace
             .as_ref()
             .and_then(|ws| ws.projects.iter().find(|p| p.path == path))
-            .map(|p| (p.grid.clone(), p.tab_titles.clone(), p.checklist.clone()))
+            .map(|p| (p.grid.clone(), p.tab_titles.clone()))
             .unwrap_or_default();
         let terminal = cx.new(|cx| {
             let mut t = TerminalView::new(path.clone(), cx);
@@ -809,18 +804,6 @@ impl TerminalManager {
                 v.persist(w, cx);
                 cx.notify();
             }
-        });
-        let checklist = cx.new(|cx| ChecklistView::new(reminders, w, cx));
-        let cl_path = proj_path.clone();
-        let cl_sub = cx.subscribe_in(&checklist, w, move |v, list, _, w, cx| {
-            if let Some(ws) = &mut v.workspace
-                && let Some(p) = ws.projects.iter_mut().find(|p| p.path == cl_path)
-            {
-                p.checklist = list.read(cx).snapshot();
-            }
-            v.on_content_changed(w, cx);
-            v.persist(w, cx);
-            cx.notify();
         });
         let files = cx.new(|cx| FilesPanel::new(proj_path.clone(), terminal.downgrade(), w, cx));
         let git = cx.new(|cx| GitPanel::new(proj_path.clone(), terminal.downgrade(), w, cx));
@@ -882,11 +865,10 @@ impl TerminalManager {
             path_lower,
             terminal,
             files,
-            checklist,
             git,
             sidebar_tab: SidebarTab::Files,
             project_kind: None,
-            _subscriptions: [term_sub, file_sub, git_sub, git_obs, cl_sub],
+            _subscriptions: [term_sub, file_sub, git_sub, git_obs],
         });
     }
 
@@ -1293,7 +1275,7 @@ impl TerminalManager {
         }
         let title = format!("Remove {}?", self.projects[index].name);
         let detail = format!(
-            "Its {} will close and its saved reminders will be removed. Files on disk stay in place.",
+            "Its {} will close. Files on disk stay in place.",
             count_label(t.terminal_count(), "terminal")
         );
         self.prompt_confirm(
@@ -1435,27 +1417,6 @@ impl TerminalManager {
                 v.persist(w, cx);
             },
         );
-    }
-
-    fn toggle_checklist(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.interaction_locked() {
-            return;
-        }
-        let Some(ws) = &mut self.workspace else {
-            return;
-        };
-        ws.inspector_visible = !ws.inspector_visible;
-        if ws.inspector_visible {
-            if f32::from(w.viewport_size().width) < 720.0 {
-                self.s.notice = Some("Widen the window to show reminders.".into());
-            } else if let Some(p) = self.active_project() {
-                p.checklist.update(cx, |list, cx| list.focus(w, cx));
-            }
-        } else {
-            self.focus_active(w, cx);
-        }
-        self.persist(w, cx);
-        cx.notify();
     }
 
     fn toggle_sidebar(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -1608,7 +1569,7 @@ impl TerminalManager {
             return;
         }
         let detail = if matches!(intent, PendingClose::Project(_)) {
-            "Removing this project also removes its saved reminders and stops its terminals. Save changed files, discard their edits, or cancel."
+            "Removing this project also stops its terminals. Save changed files, discard their edits, or cancel."
         } else {
             "Closing also stops the affected terminals. Save all changed files, discard their edits, or cancel."
         };
@@ -1798,39 +1759,6 @@ impl TerminalManager {
         }
     }
 
-    fn checklist_toggle(&self, enabled: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let sel = self.workspace.as_ref().is_some_and(|w| w.inspector_visible);
-        let open = self
-            .active_project()
-            .map_or(0, |p| p.checklist.read(cx).open_count());
-        let hint = Keymap::global(cx).hint(Shortcut::ToggleChecklist);
-        let icon = hover_icon(
-            "icons/checklist.svg",
-            chrome::ICON_SIZE,
-            "toggle-checklist",
-            sel,
-            enabled,
-        );
-        let badge_c = if sel { theme::focus() } else { theme::ash() };
-        underline_tab("toggle-checklist", "toggle-checklist", sel, enabled)
-            .debug_selector(|| "toggle-checklist".into())
-            .min_w(px(chrome::WINDOW_CONTROL_WIDTH))
-            .px(px(chrome::INSET))
-            .gap(px(5.0))
-            .justify_center()
-            .tooltip(lazy_tooltip(move || {
-                let verb = if sel { "Hide" } else { "Show" };
-                if open > 0 {
-                    format!("{verb} reminders ({open} open) · {hint}").into()
-                } else {
-                    format!("{verb} reminders · {hint}").into()
-                }
-            }))
-            .on_click_if(enabled, Self::click(cx, Self::toggle_checklist))
-            .child(icon)
-            .when(open > 0, |b| b.child(mono_count(open, badge_c)))
-    }
-
     fn project_strip(&self, available: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let (projects, active_i) = self
             .workspace
@@ -1996,9 +1924,7 @@ impl TerminalManager {
                 )
             })
             .when(!scheduling, |bar| {
-                bar.child(sep)
-                    .child(self.project_strip(available, cx))
-                    .child(self.checklist_toggle(available, cx))
+                bar.child(sep).child(self.project_strip(available, cx))
             })
             .when(scheduling, |bar| {
                 bar.child(
@@ -3008,12 +2934,7 @@ impl Render for TerminalManager {
             .map_or(def_w, f32::from)
             .clamp(chrome::SIDEBAR_MIN, max_w);
         let scheduling = self.is_scheduling();
-        let inspector_visible = self.workspace.as_ref().is_some_and(|w| w.inspector_visible)
-            && vp >= 720.0
-            && !scheduling;
-        let inspector_w = chrome::CHECKLIST_WIDTH.min((vp - 480.0).max(240.0));
-        let sidebar_visible = self.workspace.as_ref().is_some_and(|w| w.sidebar_visible)
-            && (!inspector_visible || vp >= self.sidebar_width + inspector_w + 480.0);
+        let sidebar_visible = self.workspace.as_ref().is_some_and(|w| w.sidebar_visible);
         let terminal = self.active_project().map(|p| p.terminal.clone());
         let available = self.is_available();
 
@@ -3068,7 +2989,6 @@ impl Render for TerminalManager {
             NextProject => |v, w, cx| v.cycle_project(false, w, cx),
             PreviousProject => |v, w, cx| v.cycle_project(true, w, cx),
             ToggleProjects => |v, w, cx| v.toggle_sidebar(w, cx),
-            ToggleChecklist => |v, w, cx| v.toggle_checklist(w, cx),
             OpenSettings => |v, w, cx| v.open_settings(w, cx),
             FocusProjects => |v, w, cx| v.show_sidebar(None, w, cx),
         )
@@ -3115,16 +3035,7 @@ impl Render for TerminalManager {
                                 ))
                                 .child("Opening projects…")
                         }),
-                )
-                .when(inspector_visible, |body| {
-                    body.when_some(
-                        self.active_project().map(|p| p.checklist.clone()),
-                        |b, cl| {
-                            let pane = div().w(px(inspector_w)).flex_shrink_0().h_full().min_h_0();
-                            b.child(pane.child(cl))
-                        },
-                    )
-                }),
+                ),
         )
         .when_some(warning, |root, w| {
             root.child(self.warning_banner(w, available, cx))

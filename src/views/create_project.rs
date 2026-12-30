@@ -206,7 +206,7 @@ impl CreateProjectDialog {
                 div()
                     .font_family(chrome::HEADING_FONT)
                     .font_weight(FontWeight::NORMAL)
-                    .text_size(px(chrome::CHECKLIST_HEADING_SIZE))
+                    .text_size(px(chrome::DIALOG_HEADING_SIZE))
                     .text_color(theme::bone())
                     .child("Create project"),
             )
