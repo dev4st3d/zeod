@@ -199,6 +199,71 @@ pub(crate) struct TestSummary {
     pub(crate) failed_name: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubagentStatus {
+    Active,
+    Failed,
+    Completed,
+    Stopped,
+}
+
+impl SubagentStatus {
+    /// Display priority: active subagents first, then failures, then completed, then stopped.
+    pub(crate) const fn precedence(self) -> u8 {
+        match self {
+            Self::Active => 0,
+            Self::Failed => 1,
+            Self::Completed => 2,
+            Self::Stopped => 3,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Active => "Active",
+            Self::Failed => "Failed",
+            Self::Completed => "Done",
+            Self::Stopped => "Stopped",
+        }
+    }
+
+    pub(crate) const fn section_title(self) -> &'static str {
+        match self {
+            Self::Active => "ACTIVE",
+            Self::Failed => "FAILED",
+            Self::Completed => "COMPLETED",
+            Self::Stopped => "STOPPED",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubagentSpawn {
+    pub(crate) id: String,
+    pub(crate) conversation_id: Option<String>,
+    pub(crate) role: String,
+    pub(crate) agent_type: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) detail: String,
+    pub(crate) failed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubagentSync {
+    pub(crate) updates: Vec<(String, SubagentStatus)>,
+    pub(crate) none_active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SubagentEvent {
+    Spawn(Vec<SubagentSpawn>),
+    StopIds(Vec<String>),
+    StopAll,
+    SyncStates(SubagentSync),
+    MessageSent { recipient: String },
+    ModelChanged { name: String, model: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ToolCallUpdate {
     pub(crate) tool_call_id: String,
@@ -208,9 +273,9 @@ pub(crate) struct ToolCallUpdate {
     pub(crate) status: ToolCallStatus,
     pub(crate) locations: Vec<String>,
     pub(crate) output_preview: Option<String>,
-    pub(crate) is_subagent: bool,
-    pub(crate) subagent_role: Option<String>,
-    pub(crate) subagent_detail: Option<String>,
+    pub(crate) subagent_event: Option<SubagentEvent>,
+    pub(crate) subagent_conversation_id: Option<String>,
+    pub(crate) subagent_sync: Option<SubagentSync>,
     pub(crate) plan_steps: Option<Vec<PlanEntry>>,
     pub(crate) edit_stat: Option<EditStat>,
     pub(crate) test_summary: Option<TestSummary>,
@@ -813,29 +878,30 @@ fn parse_tool_call(update: &Value, workspace: &Path) -> Option<ToolCallUpdate> {
     let locations = extract_locations(update, args, workspace);
     let title = format_tool_title(&name, kind, &raw_title, &locations, args, workspace);
     let output_preview = extract_output_preview(update);
-    let is_subagent = name == "invoke_subagent" || name == "swarm";
-    let (subagent_role, subagent_detail) = if is_subagent {
-        let role = args
-            .and_then(|a| {
-                a.get("Role")
-                    .or_else(|| a.get("role"))
-                    .or_else(|| a.get("name"))
-                    .or_else(|| a.get("TypeName"))
-            })
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| "Subagent".to_owned());
-        let prompt = args
-            .and_then(|a| {
-                a.get("Prompt")
-                    .or_else(|| a.get("prompt"))
-                    .or_else(|| a.get("brief"))
-            })
-            .and_then(Value::as_str)
-            .map(|p| truncate_line(p, 84));
-        (Some(role), prompt)
+    let subagent_conversation_id = if name.is_empty() || name == "invoke_subagent" {
+        extract_subagent_conversation_id(update, output_preview.as_deref())
     } else {
-        (None, None)
+        None
+    };
+    let subagent_event = match name.as_str() {
+        "invoke_subagent" => parse_invoke_subagent(
+            &tool_call_id,
+            status,
+            args,
+            subagent_conversation_id.as_deref(),
+            workspace,
+        ),
+        "manage_subagents" => {
+            parse_manage_subagents(status, args, update, output_preview.as_deref())
+        }
+        "swarm" => parse_swarm_event(status, args, update, output_preview.as_deref(), workspace),
+        "send_message" => parse_send_message(args),
+        _ => None,
+    };
+    let subagent_sync = if name.is_empty() && status == ToolCallStatus::Completed {
+        parse_structured_subagent_list(update.get("rawOutput"))
+    } else {
+        None
     };
     let plan_steps = if name == "update_steps" {
         args.and_then(|a| a.get("steps"))
@@ -877,13 +943,596 @@ fn parse_tool_call(update: &Value, workspace: &Path) -> Option<ToolCallUpdate> {
         status,
         locations,
         output_preview,
-        is_subagent,
-        subagent_role,
-        subagent_detail,
+        subagent_event,
+        subagent_conversation_id,
+        subagent_sync,
         plan_steps,
         edit_stat,
         test_summary,
     })
+}
+
+const MAX_SWARM_SPAWNS: usize = 64;
+
+fn parse_send_message(args: Option<&Value>) -> Option<SubagentEvent> {
+    let recipient = args
+        .and_then(|a| a.get("Recipient").or_else(|| a.get("recipient")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(SubagentEvent::MessageSent {
+        recipient: recipient.to_owned(),
+    })
+}
+
+fn parse_invoke_subagent(
+    tool_call_id: &str,
+    status: ToolCallStatus,
+    args: Option<&Value>,
+    conversation_id: Option<&str>,
+    workspace: &Path,
+) -> Option<SubagentEvent> {
+    let role = args
+        .and_then(|a| {
+            a.get("Role")
+                .or_else(|| a.get("role"))
+                .or_else(|| a.get("name"))
+                .or_else(|| a.get("TypeName"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Subagent".to_owned());
+    let agent_type = args
+        .and_then(|a| a.get("TypeName").or_else(|| a.get("typeName")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&role))
+        .map(str::to_owned);
+    let model = args
+        .and_then(|a| a.get("Model").or_else(|| a.get("model")))
+        .and_then(Value::as_str)
+        .and_then(format_subagent_model);
+    let detail = args
+        .and_then(|a| {
+            a.get("Prompt")
+                .or_else(|| a.get("prompt"))
+                .or_else(|| a.get("brief"))
+        })
+        .and_then(Value::as_str)
+        .map(|p| clean_subagent_detail(p, workspace))
+        .unwrap_or_default();
+    Some(SubagentEvent::Spawn(vec![SubagentSpawn {
+        id: tool_call_id.to_owned(),
+        conversation_id: conversation_id.map(str::to_owned),
+        role,
+        agent_type,
+        model,
+        detail,
+        failed: status == ToolCallStatus::Failed,
+    }]))
+}
+
+fn parse_manage_subagents(
+    status: ToolCallStatus,
+    args: Option<&Value>,
+    update: &Value,
+    output_preview: Option<&str>,
+) -> Option<SubagentEvent> {
+    let action = args
+        .and_then(|a| a.get("Action").or_else(|| a.get("action")))
+        .and_then(Value::as_str)
+        .map(str::trim)?;
+    if action.eq_ignore_ascii_case("kill_all") {
+        return Some(SubagentEvent::StopAll);
+    }
+    if action.eq_ignore_ascii_case("kill") {
+        let ids = args
+            .and_then(|a| {
+                a.get("ConversationIds")
+                    .or_else(|| a.get("conversationIds"))
+            })
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        return (!ids.is_empty()).then_some(SubagentEvent::StopIds(ids));
+    }
+    if action.eq_ignore_ascii_case("list") {
+        let sync = if status == ToolCallStatus::Completed {
+            parse_subagent_list_output(update.get("rawOutput"), output_preview)
+        } else {
+            SubagentSync {
+                updates: Vec::new(),
+                none_active: false,
+            }
+        };
+        return Some(SubagentEvent::SyncStates(sync));
+    }
+    None
+}
+
+fn parse_swarm_event(
+    status: ToolCallStatus,
+    args: Option<&Value>,
+    update: &Value,
+    output_preview: Option<&str>,
+    workspace: &Path,
+) -> Option<SubagentEvent> {
+    let action = args
+        .and_then(|a| a.get("action").or_else(|| a.get("Action")))
+        .and_then(Value::as_str)
+        .map(str::trim)?;
+    if action.eq_ignore_ascii_case("add") {
+        let base = args
+            .and_then(|a| a.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("worker");
+        let model = args
+            .and_then(|a| a.get("model"))
+            .and_then(Value::as_str)
+            .and_then(format_subagent_model);
+        let brief = args
+            .and_then(|a| a.get("brief"))
+            .and_then(Value::as_str)
+            .map(|p| clean_subagent_detail(p, workspace))
+            .unwrap_or_default();
+        let failed = status == ToolCallStatus::Failed;
+        let tasks: Vec<String> = args
+            .and_then(|a| a.get("tasks"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(MAX_SWARM_SPAWNS)
+                    .filter_map(Value::as_str)
+                    .map(|t| clean_subagent_detail(t, workspace))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let count = args
+            .and_then(|a| a.get("n"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, MAX_SWARM_SPAWNS as u64) as usize;
+        let spawns = if !tasks.is_empty() {
+            let mut out = Vec::with_capacity(tasks.len());
+            for (i, task) in tasks.into_iter().enumerate() {
+                let worker_name = format!("{base}-{}", i + 1);
+                let detail = if task.is_empty() { brief.clone() } else { task };
+                out.push(SubagentSpawn {
+                    id: format!("swarm:{worker_name}"),
+                    conversation_id: None,
+                    role: worker_name,
+                    agent_type: Some("swarm".into()),
+                    model: model.clone(),
+                    detail,
+                    failed,
+                });
+            }
+            out
+        } else if count > 1 {
+            let mut out = Vec::with_capacity(count);
+            for i in 1..=count {
+                let worker_name = format!("{base}-{i}");
+                out.push(SubagentSpawn {
+                    id: format!("swarm:{worker_name}"),
+                    conversation_id: None,
+                    role: worker_name,
+                    agent_type: Some("swarm".into()),
+                    model: model.clone(),
+                    detail: brief.clone(),
+                    failed,
+                });
+            }
+            out
+        } else {
+            vec![SubagentSpawn {
+                id: format!("swarm:{base}"),
+                conversation_id: None,
+                role: base.to_owned(),
+                agent_type: Some("swarm".into()),
+                model,
+                detail: brief,
+                failed,
+            }]
+        };
+        return Some(SubagentEvent::Spawn(spawns));
+    }
+    if action.eq_ignore_ascii_case("kill") {
+        let target = args
+            .and_then(|a| a.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        return Some(SubagentEvent::StopIds(vec![target.to_owned()]));
+    }
+    if action.eq_ignore_ascii_case("status") {
+        let sync = if status == ToolCallStatus::Completed {
+            parse_subagent_list_output(update.get("rawOutput"), output_preview)
+        } else {
+            SubagentSync {
+                updates: Vec::new(),
+                none_active: false,
+            }
+        };
+        return Some(SubagentEvent::SyncStates(sync));
+    }
+    if action.eq_ignore_ascii_case("model") {
+        let target = args
+            .and_then(|a| a.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let model = args
+            .and_then(|a| a.get("model"))
+            .and_then(Value::as_str)
+            .and_then(format_subagent_model)?;
+        return Some(SubagentEvent::ModelChanged {
+            name: target.to_owned(),
+            model,
+        });
+    }
+    None
+}
+
+pub(crate) fn format_subagent_model(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("inherit") {
+        return None;
+    }
+    let formatted = match trimmed {
+        "flash_lite" => "Flash Lite".to_owned(),
+        "flash" => "Flash".to_owned(),
+        "pro" => "Pro".to_owned(),
+        other => other
+            .strip_prefix("Gemini ")
+            .unwrap_or(other)
+            .trim()
+            .to_owned(),
+    };
+    (!formatted.is_empty()).then_some(formatted)
+}
+
+fn clean_subagent_detail(raw: &str, workspace: &Path) -> String {
+    const MAX_CHARS: usize = 140;
+    let ws_raw = workspace.to_string_lossy();
+    let ws_clean = ws_raw.trim_end_matches(['\\', '/']);
+    let strip_ws = !ws_clean.is_empty() && ws_clean != ".";
+
+    let mut out = String::with_capacity(MAX_CHARS.min(raw.len()));
+    let mut out_chars = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    let mut i = 0usize;
+
+    while i < raw.len() {
+        let rest = &raw[i..];
+        if rest.starts_with('`') {
+            i += 1;
+            continue;
+        }
+        if strip_ws && let Some(consumed) = match_workspace_prefix(rest, ws_clean) {
+            i += consumed;
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+        if ch.is_whitespace() {
+            if out_chars > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if out_chars >= MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            out_chars += 1;
+            pending_space = false;
+        }
+        if out_chars >= MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        out_chars += 1;
+    }
+
+    if truncated {
+        if let Some((last_idx, _)) = out.char_indices().next_back() {
+            out.truncate(last_idx);
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
+fn match_workspace_prefix(rest: &str, ws_clean: &str) -> Option<usize> {
+    let rb = rest.as_bytes();
+    let wb = ws_clean.as_bytes();
+    if rb.len() < wb.len() || !rest.is_char_boundary(wb.len()) {
+        return None;
+    }
+    for (&a, &b) in rb.iter().zip(wb.iter()) {
+        let slash_match = matches!(a, b'/' | b'\\') && matches!(b, b'/' | b'\\');
+        if !slash_match && !a.eq_ignore_ascii_case(&b) {
+            return None;
+        }
+    }
+    let mut consumed = wb.len();
+    if let Some(&next) = rb.get(consumed) {
+        if matches!(next, b'/' | b'\\') {
+            consumed += 1;
+        } else if next.is_ascii_alphanumeric() || matches!(next, b'_' | b'-') {
+            return None;
+        }
+    }
+    Some(consumed)
+}
+
+pub(crate) fn extract_subagent_conversation_id(
+    update: &Value,
+    output_preview: Option<&str>,
+) -> Option<String> {
+    if let Some(raw) = update.get("rawOutput")
+        && let Some(id) = find_conversation_id_in_json(raw, 0)
+    {
+        return Some(id);
+    }
+    if let Some(meta) = update.get("_meta")
+        && let Some(id) = find_conversation_id_in_json(meta, 0)
+    {
+        return Some(id);
+    }
+    output_preview.and_then(find_conversation_id_in_text)
+}
+
+fn find_conversation_id_in_json(value: &Value, depth: u8) -> Option<String> {
+    const MAX_DEPTH: u8 = 8;
+    if depth >= MAX_DEPTH {
+        return None;
+    }
+    match value {
+        Value::Object(map) => {
+            for key in ["conversationId", "conversation_id", "subagentId"] {
+                if let Some(s) = map.get(key).and_then(Value::as_str) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+            }
+            for nested in ["result", "data", "output", "antigravity"] {
+                if let Some(v) = map.get(nested)
+                    && let Some(id) = find_conversation_id_in_json(v, depth + 1)
+                {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        Value::String(s) => find_conversation_id_in_text(s),
+        _ => None,
+    }
+}
+
+fn find_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    find_ascii_ignore_case(haystack.as_bytes(), needle.as_bytes()).is_some()
+}
+
+pub(crate) fn find_conversation_id_in_text(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    for marker in [b"conversationid".as_slice(), b"conversation_id".as_slice()] {
+        let mut search_from = 0;
+        while let Some(rel) = find_ascii_ignore_case(&bytes[search_from..], marker) {
+            let start = search_from + rel + marker.len();
+            if !text.is_char_boundary(start) {
+                search_from = start;
+                continue;
+            }
+            let trimmed = text[start..].trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\'' | '`')
+            });
+            let token_len = trimmed
+                .as_bytes()
+                .iter()
+                .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                .count();
+            if token_len >= 6 {
+                return Some(trimmed[..token_len].to_owned());
+            }
+            search_from = start;
+        }
+    }
+    // Fallback: locate a canonical UUID (8-4-4-4-12 hex).
+    for word in text.split(|c: char| !(c.is_ascii_hexdigit() || c == '-')) {
+        if looks_like_uuid(word) {
+            return Some(word.to_owned());
+        }
+    }
+    None
+}
+
+fn looks_like_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, byte)| matches!(i, 8 | 13 | 18 | 23) || byte.is_ascii_hexdigit())
+}
+
+fn parse_structured_subagent_list(raw: Option<&Value>) -> Option<SubagentSync> {
+    let raw = raw?;
+    let arr = raw
+        .as_array()
+        .or_else(|| raw.get("subagents").and_then(Value::as_array))
+        .or_else(|| raw.get("members").and_then(Value::as_array))
+        .or_else(|| raw.get("workers").and_then(Value::as_array))?;
+    if arr.is_empty() {
+        return Some(SubagentSync {
+            updates: Vec::new(),
+            none_active: true,
+        });
+    }
+    let mut updates = Vec::with_capacity(arr.len());
+    for item in arr {
+        let id = item
+            .get("conversationId")
+            .or_else(|| item.get("conversation_id"))
+            .or_else(|| item.get("name"))
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str);
+        let state = item
+            .get("state")
+            .or_else(|| item.get("status"))
+            .and_then(Value::as_str)
+            .and_then(parse_subagent_status_word);
+        if let (Some(id), Some(st)) = (id, state) {
+            updates.push((id.to_owned(), st));
+        }
+    }
+    (!updates.is_empty()).then_some(SubagentSync {
+        updates,
+        none_active: false,
+    })
+}
+
+fn line_indicates_none_active(text: &str) -> bool {
+    contains_ascii_ignore_case(text, "no active")
+        || contains_ascii_ignore_case(text, "no running")
+        || contains_ascii_ignore_case(text, "no direct subagents")
+        || contains_ascii_ignore_case(text, "no subagents")
+        || contains_ascii_ignore_case(text, "0 active")
+        || text.trim() == "[]"
+}
+
+fn is_ignored_list_token(token: &str) -> bool {
+    parse_subagent_status_word(token).is_some()
+        || [
+            "no",
+            "none",
+            "status",
+            "state",
+            "total",
+            "subagent",
+            "subagents",
+            "worker",
+            "workers",
+            "member",
+            "members",
+        ]
+        .iter()
+        .any(|kw| token.eq_ignore_ascii_case(kw))
+}
+
+pub(crate) fn parse_subagent_list_output(
+    raw_output: Option<&Value>,
+    output_preview: Option<&str>,
+) -> SubagentSync {
+    if let Some(sync) = parse_structured_subagent_list(raw_output) {
+        return sync;
+    }
+    if raw_output.is_none()
+        && let Some(text) = output_preview
+    {
+        let t = text.trim();
+        if (t.starts_with('{') || t.starts_with('['))
+            && let Ok(val) = serde_json::from_str::<Value>(t)
+            && let Some(sync) = parse_structured_subagent_list(Some(&val))
+        {
+            return sync;
+        }
+    }
+    let mut updates = Vec::new();
+    let mut none_active = false;
+    if let Some(text) = output_preview {
+        if line_indicates_none_active(text) {
+            none_active = true;
+        }
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || line_indicates_none_active(trimmed) {
+                continue;
+            }
+            if let Some(st) = find_status_in_line(trimmed) {
+                if let Some(id) = find_conversation_id_in_text(trimmed) {
+                    updates.push((id, st));
+                } else if let Some(first) = trimmed
+                    .trim_start_matches(['-', '*', '•', ' '])
+                    .split(|c: char| c.is_whitespace() || matches!(c, ':' | '|' | '('))
+                    .next()
+                    .filter(|s| s.len() >= 2 && !is_ignored_list_token(s))
+                {
+                    updates.push((first.to_owned(), st));
+                }
+            }
+        }
+    }
+    SubagentSync {
+        updates,
+        none_active,
+    }
+}
+
+fn find_status_in_line(line: &str) -> Option<SubagentStatus> {
+    for token in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+        if let Some(st) = parse_subagent_status_word(token) {
+            return Some(st);
+        }
+    }
+    None
+}
+
+fn parse_subagent_status_word(word: &str) -> Option<SubagentStatus> {
+    let w = word.trim();
+    if w.len() < 4 || w.len() > 11 || !w.is_ascii() {
+        return None;
+    }
+    let mut buf = [0u8; 11];
+    for (dst, &src) in buf.iter_mut().zip(w.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    match &buf[..w.len()] {
+        b"active" | b"running" | b"working" | b"in_progress" | b"in-progress" | b"pending"
+        | b"starting" => Some(SubagentStatus::Active),
+        b"completed" | b"done" | b"finished" | b"idle" | b"waiting" | b"succeeded" => {
+            Some(SubagentStatus::Completed)
+        }
+        b"stopped" | b"killed" | b"terminated" | b"cancelled" | b"canceled" | b"aborted" => {
+            Some(SubagentStatus::Stopped)
+        }
+        b"failed" | b"error" | b"errored" | b"crashed" => Some(SubagentStatus::Failed),
+        _ => None,
+    }
 }
 
 fn infer_tool_kind(name: &str) -> ToolCallKind {
@@ -965,6 +1614,37 @@ fn format_tool_title(
         && let Some(role) = args.and_then(|a| a.get("Role")).and_then(Value::as_str)
     {
         return role.to_owned();
+    }
+    if name == "manage_subagents"
+        && let Some(action) = args
+            .and_then(|a| a.get("Action").or_else(|| a.get("action")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        if action.eq_ignore_ascii_case("kill_all") {
+            return "kill all subagents".into();
+        }
+        if action.eq_ignore_ascii_case("kill") {
+            let n = args
+                .and_then(|a| {
+                    a.get("ConversationIds")
+                        .or_else(|| a.get("conversationIds"))
+                })
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            return if n == 1 {
+                "kill 1 subagent".into()
+            } else if n > 1 {
+                format!("kill {n} subagents")
+            } else {
+                "kill subagents".into()
+            };
+        }
+        if action.eq_ignore_ascii_case("list") {
+            return "list subagents".into();
+        }
+        return format!("{action} subagents");
     }
     if let Some(loc) = locations.first() {
         return loc.clone();
@@ -1290,14 +1970,151 @@ mod tests {
                 "toolCallId": "tc3",
                 "name": "invoke_subagent",
                 "status": "in_progress",
-                "args": { "Role": "Test runner", "Prompt": "Running workspace tests" }
+                "args": {
+                    "Role": "Test runner",
+                    "TypeName": "research",
+                    "Model": "Gemini Helium (High)",
+                    "Prompt": "Running workspace tests for `C:\\repo\\src\\main.rs`"
+                },
+                "rawOutput": { "conversationId": "12345678-1234-1234-1234-123456789abc" }
             }
         });
         let (_, SessionUpdate::ToolCall(tc3)) = parse_session_update(&sub_notif, ws).unwrap()
         else {
             panic!("expected subagent tool call");
         };
-        assert!(tc3.is_subagent);
-        assert_eq!(tc3.subagent_role.as_deref(), Some("Test runner"));
+        assert_eq!(
+            tc3.subagent_conversation_id.as_deref(),
+            Some("12345678-1234-1234-1234-123456789abc")
+        );
+        let Some(SubagentEvent::Spawn(spawns)) = tc3.subagent_event else {
+            panic!("expected spawn event");
+        };
+        assert_eq!(spawns.len(), 1);
+        assert_eq!(spawns[0].role, "Test runner");
+        assert_eq!(spawns[0].agent_type.as_deref(), Some("research"));
+        assert_eq!(spawns[0].model.as_deref(), Some("Helium (High)"));
+        assert_eq!(spawns[0].detail, "Running workspace tests for src\\main.rs");
+
+        let kill_notif = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc4",
+                "name": "manage_subagents",
+                "status": "completed",
+                "args": { "Action": "kill_all" }
+            }
+        });
+        let (_, SessionUpdate::ToolCall(tc4)) = parse_session_update(&kill_notif, ws).unwrap()
+        else {
+            panic!("expected manage_subagents call");
+        };
+        assert_eq!(tc4.title, "kill all subagents");
+        assert_eq!(tc4.subagent_event, Some(SubagentEvent::StopAll));
+
+        let swarm_models = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc5",
+                "name": "swarm",
+                "status": "completed",
+                "args": { "action": "models" }
+            }
+        });
+        let (_, SessionUpdate::ToolCall(tc5)) = parse_session_update(&swarm_models, ws).unwrap()
+        else {
+            panic!("expected swarm call");
+        };
+        assert!(tc5.subagent_event.is_none());
+    }
+
+    #[test]
+    fn subagent_parsing_handles_edge_cases_without_corrupting_unrelated_tools() {
+        // "." workspace must not strip periods, and sibling dirs must not be mangled.
+        assert_eq!(
+            clean_subagent_detail("Check a.rs and b.rs.", Path::new(".")),
+            "Check a.rs and b.rs."
+        );
+        assert_eq!(
+            clean_subagent_detail(
+                "Compare `c:/repo/src/lib.rs` with `C:\\repo-other\\src\\lib.rs`",
+                Path::new(r"C:\repo"),
+            ),
+            "Compare src/lib.rs with C:\\repo-other\\src\\lib.rs"
+        );
+
+        // Swarm `n` is clamped so malformed counts cannot blow up memory.
+        let huge_swarm = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-huge",
+                "name": "swarm",
+                "status": "in_progress",
+                "args": { "action": "add", "name": "worker", "n": 1_000_000 }
+            }
+        });
+        let (_, SessionUpdate::ToolCall(tc_huge)) =
+            parse_session_update(&huge_swarm, Path::new(r"C:\repo")).unwrap()
+        else {
+            panic!("expected swarm call");
+        };
+        let Some(SubagentEvent::Spawn(spawns)) = tc_huge.subagent_event else {
+            panic!("expected spawn");
+        };
+        assert_eq!(spawns.len(), MAX_SWARM_SPAWNS);
+        assert!(spawns.iter().all(|s| s.conversation_id.is_none()));
+
+        // "No active subagents" must not create a bogus ("No", Active) update.
+        let empty_list = parse_subagent_list_output(None, Some("No active subagents"));
+        assert!(empty_list.none_active);
+        assert!(empty_list.updates.is_empty());
+
+        // Unrelated edit_file rawOutput object must not leak raw JSON into output_preview
+        // or extract a bogus conversationId.
+        let edit = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-edit",
+                "name": "edit_file",
+                "status": "completed",
+                "args": { "Path": r"C:\repo\a.rs", "Target": "old", "Replacement": "new" },
+                "rawOutput": { "applied": true, "uuid": "12345678-1234-1234-1234-123456789abc" }
+            }
+        });
+        let (_, SessionUpdate::ToolCallDelta(tc_edit)) =
+            parse_session_update(&edit, Path::new(r"C:\repo")).unwrap()
+        else {
+            panic!("expected edit delta");
+        };
+        assert!(tc_edit.output_preview.is_none());
+        assert!(tc_edit.subagent_conversation_id.is_none());
+
+        // Nameless completed delta with structured rawOutput populates subagent_sync directly.
+        let list_delta = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-list",
+                "status": "completed",
+                "rawOutput": { "subagents": [{ "conversationId": "conv-123456", "state": "done" }] }
+            }
+        });
+        let (_, SessionUpdate::ToolCallDelta(tc_list)) =
+            parse_session_update(&list_delta, Path::new(r"C:\repo")).unwrap()
+        else {
+            panic!("expected list delta");
+        };
+        assert!(tc_list.output_preview.is_none());
+        assert_eq!(
+            tc_list.subagent_sync,
+            Some(SubagentSync {
+                updates: vec![("conv-123456".into(), SubagentStatus::Completed)],
+                none_active: false,
+            })
+        );
     }
 }

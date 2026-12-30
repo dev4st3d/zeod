@@ -196,6 +196,7 @@ impl AgyPane {
             worker.close_session(&old_id);
         }
         self.s.reset_conversation();
+        self.tick_task = None;
         self.s.viewing_history = false;
         self.s.loading_conversation = false;
         self.update_composer_placeholder(window, cx);
@@ -229,6 +230,7 @@ impl AgyPane {
 
     pub(super) fn restart_worker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.s.reset_conversation();
+        self.tick_task = None;
         self.s.session_id = None;
         self.s.viewing_history = true;
         self.s.popover = None;
@@ -326,6 +328,7 @@ impl AgyPane {
                             turn.status = TurnStatus::Completed;
                         }
                     }
+                    self.s.settle_replayed_subagents();
                     self.update_composer_placeholder(window, cx);
                     self.scroll_to_bottom();
                 } else if !self.s.settings.default_mode.is_empty()
@@ -389,8 +392,9 @@ impl AgyPane {
                 }
                 if self.s.active_turn_id == Some(turn_id) {
                     self.s.active_turn_id = None;
-                    self.tick_task = None;
                 }
+                self.s.pending_subagent_ops.clear();
+                self.sync_tick_timer(cx);
                 if let Some(worker) = &self.worker {
                     worker.list_sessions(Some(self.workspace.as_path()));
                 }
@@ -404,12 +408,16 @@ impl AgyPane {
             }
             AgyEvent::RequestError { context, message } => {
                 self.s.loading_sessions = false;
-                self.s.loading_conversation = false;
+                if self.s.loading_conversation {
+                    self.s.loading_conversation = false;
+                    self.s.settle_replayed_subagents();
+                }
                 self.s.banner_notice = Some(format!("{context}: {message}"));
             }
             AgyEvent::Exited { message } => {
                 self.s.active_turn_id = None;
                 self.tick_task = None;
+                self.s.stop_active_subagents_on_exit();
                 self.s.loading_sessions = false;
                 self.s.loading_conversation = false;
                 self.s.connection = ConnectionState::Disconnected(message);
@@ -437,6 +445,11 @@ impl AgyPane {
                     )));
         match update {
             SessionUpdate::UserMessageChunk(text) => {
+                self.s
+                    .reconcile_subagent_message(&text, self.s.loading_conversation);
+                if !self.s.loading_conversation {
+                    self.sync_tick_timer(cx);
+                }
                 if self.s.loading_conversation {
                     let id = self.s.next_turn_id;
                     self.s.next_turn_id += 1;
@@ -464,8 +477,10 @@ impl AgyPane {
                 if let Some(steps) = &tc.plan_steps {
                     self.s.plan = steps.clone();
                 }
-                if tc.is_subagent {
-                    self.s.upsert_subagent(&tc);
+                self.s
+                    .apply_tool_call_subagent(&tc, self.s.loading_conversation);
+                if !self.s.loading_conversation {
+                    self.sync_tick_timer(cx);
                 }
                 if tc.name != "update_steps"
                     && let Some(turn) = self.current_or_last_turn_mut()
@@ -535,7 +550,18 @@ impl AgyPane {
         });
     }
 
-    fn ensure_tick_timer(&mut self, cx: &mut Context<Self>) {
+    fn needs_tick_timer(&self) -> bool {
+        self.s.is_working()
+            || (!self.s.loading_conversation
+                && self.s.popover == Some(RightPopover::Subagents)
+                && self.s.active_subagent_count() > 0)
+    }
+
+    fn sync_tick_timer(&mut self, cx: &mut Context<Self>) {
+        if !self.needs_tick_timer() {
+            self.tick_task = None;
+            return;
+        }
         if self.tick_task.is_some() {
             return;
         }
@@ -544,9 +570,11 @@ impl AgyPane {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep = view
                     .update(cx, |v, cx| {
-                        let running = v.s.is_working() || v.s.running_subagent_count() > 0;
+                        let running = v.needs_tick_timer();
                         if running {
                             cx.notify();
+                        } else {
+                            v.tick_task = None;
                         }
                         running
                     })
@@ -558,8 +586,28 @@ impl AgyPane {
         }));
     }
 
+    pub(super) fn toggle_popover(&mut self, kind: RightPopover, cx: &mut Context<Self>) {
+        self.s.composer_menu = None;
+        self.s.autocomplete = None;
+        self.s.popover = if self.s.popover == Some(kind) {
+            None
+        } else {
+            Some(kind)
+        };
+        self.sync_tick_timer(cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_popover(&mut self, cx: &mut Context<Self>) {
+        if self.s.popover.take().is_some() {
+            self.sync_tick_timer(cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn toggle_composer_menu(&mut self, menu: ComposerMenu, cx: &mut Context<Self>) {
         self.s.popover = None;
+        self.sync_tick_timer(cx);
         self.s.composer_menu = if self.s.composer_menu == Some(menu) {
             None
         } else {
@@ -1115,7 +1163,7 @@ impl AgyPane {
             .push(ConversationTurn::new(turn_id, text, attachments));
         worker.send_prompt(&sid, turn_id, blocks);
         self.update_composer_placeholder(window, cx);
-        self.ensure_tick_timer(cx);
+        self.sync_tick_timer(cx);
         self.scroll_to_bottom();
         cx.emit(AgyPaneEvent::MetadataChanged);
         cx.notify();
@@ -1163,6 +1211,7 @@ impl AgyPane {
     fn open_history(&mut self, cx: &mut Context<Self>) {
         self.s.viewing_history = true;
         self.s.popover = None;
+        self.sync_tick_timer(cx);
         if let Some(worker) = &self.worker {
             let cwd = (!self.s.show_all_conversations).then_some(self.workspace.as_path());
             worker.list_sessions(cwd);
@@ -1178,6 +1227,7 @@ impl AgyPane {
             worker.close_session(&old_id);
         }
         self.s.reset_conversation();
+        self.tick_task = None;
         self.s.session_id = Some(session_id.clone());
         self.s.session_title = Some(title);
         self.s.loading_conversation = true;
@@ -1219,6 +1269,7 @@ impl AgyPane {
             self.s.search_open = true;
             self.s.composer_menu = None;
             self.s.popover = None;
+            self.sync_tick_timer(cx);
             self.history_search
                 .update(cx, |inp, cx| inp.focus(window, cx));
             cx.stop_propagation();
@@ -1228,6 +1279,7 @@ impl AgyPane {
         {
             self.s.popover = None;
             self.s.composer_menu = None;
+            self.sync_tick_timer(cx);
             cx.stop_propagation();
             cx.notify();
         }
@@ -1321,14 +1373,7 @@ impl AgyPane {
                                         )
                                         .tooltip(text_tooltip("Antigravity settings & permissions"))
                                         .on_click(cx.listener(|v, _, _, cx| {
-                                            v.s.popover = if v.s.popover
-                                                == Some(RightPopover::Settings)
-                                            {
-                                                None
-                                            } else {
-                                                Some(RightPopover::Settings)
-                                            };
-                                            cx.notify();
+                                            v.toggle_popover(RightPopover::Settings, cx);
                                         })),
                                     ),
                             ),
@@ -1656,8 +1701,7 @@ impl AgyPane {
             "New chat".to_owned()
         };
         let (done, total, _) = self.s.plan_counts();
-        let sub_count = self.s.subagents.len();
-        let running_subs = self.s.running_subagent_count();
+        let sub_counts = self.s.subagent_counts();
         let tasks_open = self.s.popover == Some(RightPopover::Tasks);
         let subs_open = self.s.popover == Some(RightPopover::Subagents);
         let settings_open = self.s.popover == Some(RightPopover::Settings);
@@ -1746,44 +1790,56 @@ impl AgyPane {
                             format!("Tasks {done}/{total}"),
                             tasks_open,
                             done < total,
-                            cx.listener(|v, _, _, cx| {
-                                v.s.popover = if v.s.popover == Some(RightPopover::Tasks) {
-                                    None
-                                } else {
-                                    Some(RightPopover::Tasks)
-                                };
-                                cx.notify();
-                            }),
+                            None,
+                            cx.listener(|v, _, _, cx| v.toggle_popover(RightPopover::Tasks, cx)),
                         ))
                     })
-                    .when(sub_count > 0, |row| {
-                        row.child(rail_pill(
-                            "agy-pill-subagents",
-                            "icons/agent-nodes.svg",
-                            format!("Subagents {sub_count}"),
-                            subs_open,
-                            running_subs > 0,
-                            cx.listener(|v, _, _, cx| {
-                                v.s.popover = if v.s.popover == Some(RightPopover::Subagents) {
-                                    None
-                                } else {
-                                    Some(RightPopover::Subagents)
-                                };
-                                cx.notify();
-                            }),
-                        ))
+                    .when(sub_counts.total > 0, |row| {
+                        let sub_label =
+                            if sub_counts.active > 0 && sub_counts.active == sub_counts.total {
+                                format!("Subagents · {} active", sub_counts.active)
+                            } else if sub_counts.active > 0 {
+                                format!(
+                                    "Subagents {}/{} active",
+                                    sub_counts.active, sub_counts.total
+                                )
+                            } else if sub_counts.failed > 0 {
+                                format!(
+                                    "Subagents {} · {} failed",
+                                    sub_counts.total, sub_counts.failed
+                                )
+                            } else {
+                                format!("Subagents {}", sub_counts.total)
+                            };
+                        let status_dot = if sub_counts.active > 0 {
+                            Some(theme::focus())
+                        } else if sub_counts.failed > 0 {
+                            Some(theme::error())
+                        } else {
+                            None
+                        };
+                        row.child(
+                            rail_pill(
+                                "agy-pill-subagents",
+                                "icons/agent-nodes.svg",
+                                sub_label,
+                                subs_open,
+                                sub_counts.active > 0,
+                                status_dot,
+                                cx.listener(|v, _, _, cx| {
+                                    v.toggle_popover(RightPopover::Subagents, cx);
+                                }),
+                            )
+                            .debug_selector(|| "agy-pill-subagents".into())
+                            .tooltip(text_tooltip(sub_counts.summary_text())),
+                        )
                     })
                     .child(
                         icon_button("agy-hdr-settings", "icons/cog.svg", 14.0, 26.0, true)
                             .when(settings_open, |b| b.bg(theme::selection()))
                             .tooltip(text_tooltip("Antigravity settings & permissions"))
                             .on_click(cx.listener(|v, _, _, cx| {
-                                v.s.popover = if v.s.popover == Some(RightPopover::Settings) {
-                                    None
-                                } else {
-                                    Some(RightPopover::Settings)
-                                };
-                                cx.notify();
+                                v.toggle_popover(RightPopover::Settings, cx);
                             })),
                     ),
             )
@@ -2733,6 +2789,7 @@ fn rail_pill(
     label: String,
     open: bool,
     accent: bool,
+    status_dot: Option<gpui::Rgba>,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     div()
@@ -2746,10 +2803,16 @@ fn rail_pill(
             theme::floor()
         })
         .border_1()
-        .border_color(if open { theme::focus() } else { theme::edge() })
+        .border_color(if open {
+            theme::focus()
+        } else if accent {
+            theme::tint(theme::focus(), 0.55)
+        } else {
+            theme::edge()
+        })
         .flex()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(5.5))
         .cursor_pointer()
         .tab_index(0)
         .text_size(px(12.0))
@@ -2771,6 +2834,15 @@ fn rail_pill(
                 theme::ash()
             },
         ))
+        .when_some(status_dot, |el, dot_color| {
+            el.child(
+                div()
+                    .size(px(6.0))
+                    .rounded_full()
+                    .bg(dot_color)
+                    .flex_shrink_0(),
+            )
+        })
         .child(label)
         .child(icon_svg(
             if open {

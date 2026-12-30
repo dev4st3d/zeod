@@ -607,3 +607,156 @@ async fn markdown_table_sorts_on_header_click_and_sizes_proportionally(cx: &mut 
         assert!(v.s.table_sorts.get(&(1, 0)).is_none());
     });
 }
+
+#[gpui::test]
+async fn subagents_popover_orders_active_first_stays_above_composer_and_dismisses_on_backdrop(
+    cx: &mut TestAppContext,
+) {
+    use crate::services::agy::protocol::{SubagentEvent, SubagentSpawn, ToolCallKind};
+
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|w, cx| {
+        let mut pane = test_pane(w, cx);
+        pane.s.viewing_history = false;
+        let mut turn = ConversationTurn::new(1, "Audit the workspace".into(), vec![]);
+        turn.status = TurnStatus::Completed;
+        turn.assistant_text = "Launched parallel subagents.".into();
+        pane.s.turns.push(turn);
+
+        // Insert stopped/completed/failed first and active last to verify precedence sorting.
+        for (id, role, cid, failed) in [
+            ("tc-stop-1", "Services Core Auditor", "conv-stop-01", false),
+            ("tc-stop-2", "Terminal View Auditor", "conv-stop-02", false),
+            ("tc-stop-3", "File Editor Auditor", "conv-stop-03", false),
+            ("tc-done-1", "Agy View Auditor", "conv-done-01", false),
+            ("tc-fail-1", "Project Panels Auditor", "conv-fail-01", true),
+            (
+                "tc-act-1",
+                "Manager & Settings Auditor",
+                "conv-act-01",
+                false,
+            ),
+            ("tc-act-2", "Syntax Auditor", "conv-act-02", false),
+        ] {
+            pane.s.apply_tool_call_subagent(
+                &crate::services::agy::protocol::ToolCallUpdate {
+                    tool_call_id: id.into(),
+                    name: "invoke_subagent".into(),
+                    kind: ToolCallKind::Other,
+                    title: role.into(),
+                    status: if failed {
+                        ToolCallStatus::Failed
+                    } else {
+                        ToolCallStatus::Completed
+                    },
+                    locations: vec![],
+                    output_preview: None,
+                    subagent_event: Some(SubagentEvent::Spawn(vec![SubagentSpawn {
+                        id: id.into(),
+                        conversation_id: Some(cid.into()),
+                        role: role.into(),
+                        agent_type: Some("research".into()),
+                        model: Some("Helium (High)".into()),
+                        detail: format!("Read-only cleanup audit for {role}"),
+                        failed,
+                    }])),
+                    subagent_conversation_id: Some(cid.into()),
+                    subagent_sync: None,
+                    plan_steps: None,
+                    edit_stat: None,
+                    test_summary: None,
+                },
+                false,
+            );
+        }
+        pane.s
+            .reconcile_subagent_message("Report from conv-done-01", false);
+        pane.s.apply_tool_call_subagent(
+            &crate::services::agy::protocol::ToolCallUpdate {
+                tool_call_id: "tc-kill".into(),
+                name: "manage_subagents".into(),
+                kind: ToolCallKind::Other,
+                title: "kill 3 subagents".into(),
+                status: ToolCallStatus::Completed,
+                locations: vec![],
+                output_preview: None,
+                subagent_event: Some(SubagentEvent::StopIds(vec![
+                    "conv-stop-01".into(),
+                    "conv-stop-02".into(),
+                    "conv-stop-03".into(),
+                ])),
+                subagent_conversation_id: None,
+                subagent_sync: None,
+                plan_steps: None,
+                edit_stat: None,
+                test_summary: None,
+            },
+            false,
+        );
+        pane
+    });
+
+    vcx.simulate_resize(size(px(960.0), px(620.0)));
+    vcx.run_until_parked();
+
+    // Open subagents popover via the header pill.
+    vcx.update_window_entity(&view, |v, _, _| {
+        // Closed popover with idle turn should not hold an active background tick task.
+        assert!(v.tick_task.is_none());
+    });
+    let pill = vcx.debug_bounds("agy-pill-subagents").unwrap();
+    vcx.simulate_click(pill.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update_window_entity(&view, |v, _, _| {
+        assert_eq!(v.s.popover, Some(RightPopover::Subagents));
+        assert!(v.tick_task.is_some());
+    });
+
+    let card = vcx.debug_bounds("agy-subagents-card").unwrap();
+    let composer = vcx.debug_bounds("agy-composer").unwrap();
+    assert!(
+        card.bottom() < composer.top(),
+        "subagents card {card:?} should not overlap composer {composer:?}"
+    );
+    assert!(card.left() >= px(0.0) && card.right() <= px(960.0));
+
+    // Active rows must appear above failed, completed, and stopped rows.
+    let active_row = vcx.debug_bounds("agy-subagent-tc-act-2").unwrap();
+    let failed_row = vcx.debug_bounds("agy-subagent-tc-fail-1").unwrap();
+    let done_row = vcx.debug_bounds("agy-subagent-tc-done-1").unwrap();
+    assert!(
+        active_row.top() < failed_row.top() && failed_row.top() < done_row.top(),
+        "expected Active < Failed < Done order: active={active_row:?}, failed={failed_row:?}, done={done_row:?}"
+    );
+
+    // Clicking inside the card keeps it open; clicking outside on the backdrop closes it.
+    vcx.simulate_click(card.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update_window_entity(&view, |v, _, _| {
+        assert_eq!(v.s.popover, Some(RightPopover::Subagents));
+    });
+
+    vcx.simulate_click(gpui::point(px(80.0), px(200.0)), Default::default());
+    vcx.run_until_parked();
+    vcx.update_window_entity(&view, |v, _, _| {
+        assert_eq!(v.s.popover, None);
+        assert!(v.tick_task.is_none());
+    });
+
+    // Short window containment check.
+    vcx.update_window_entity(&view, |v, _, cx| {
+        v.s.popover = Some(RightPopover::Subagents);
+        cx.notify();
+    });
+    vcx.simulate_resize(size(px(420.0), px(400.0)));
+    vcx.run_until_parked();
+    let short_card = vcx.debug_bounds("agy-subagents-card").unwrap();
+    assert!(
+        short_card.top() >= px(44.0) && short_card.bottom() <= px(400.0),
+        "{short_card:?}"
+    );
+    assert!(
+        short_card.left() >= px(0.0) && short_card.right() <= px(420.0),
+        "{short_card:?}"
+    );
+}

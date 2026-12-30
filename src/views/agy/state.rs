@@ -1,14 +1,16 @@
 //! Pure UI state and presentation helpers for the Antigravity pane.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::services::agy::{
     context::{ContextAttachment, FileCandidate},
     protocol::{
         AgentInfo, ConfigOption, EditStat, PermissionRequest, PlanEntry, PlanStatus,
-        SessionSummary, SlashCommandInfo, TestSummary, ToolCallKind, ToolCallStatus,
-        ToolCallUpdate, UsageInfo,
+        SessionSummary, SlashCommandInfo, SubagentEvent, SubagentSpawn, SubagentStatus,
+        SubagentSync, TestSummary, ToolCallKind, ToolCallStatus, ToolCallUpdate, UsageInfo,
+        parse_subagent_list_output,
     },
     settings::AgySettings,
 };
@@ -104,7 +106,9 @@ impl ToolCallEntry {
             ToolCallKind::Think => "Thought",
             ToolCallKind::Other => {
                 if self.name == "invoke_subagent" {
-                    "Subagent"
+                    if running { "Launching" } else { "Launched" }
+                } else if self.name == "manage_subagents" {
+                    if running { "Managing" } else { "Managed" }
                 } else if running {
                     "Running"
                 } else {
@@ -120,28 +124,130 @@ impl ToolCallEntry {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubagentCounts {
+    pub(crate) active: usize,
+    pub(crate) failed: usize,
+    pub(crate) completed: usize,
+    pub(crate) stopped: usize,
+    pub(crate) total: usize,
+}
+
+impl SubagentCounts {
+    pub(crate) fn summary_text(self) -> String {
+        if self.total == 0 {
+            return "No subagents launched".into();
+        }
+        let mut out = String::with_capacity(48);
+        let _ = write!(out, "{} active", self.active);
+        self.write_inactive_parts(&mut out, true);
+        out
+    }
+
+    pub(crate) fn inactive_summary(self) -> Option<String> {
+        if self.failed == 0 && self.completed == 0 && self.stopped == 0 {
+            return None;
+        }
+        let mut out = String::with_capacity(36);
+        self.write_inactive_parts(&mut out, false);
+        Some(out)
+    }
+
+    fn write_inactive_parts(self, out: &mut String, mut has_prev: bool) {
+        for (count, label) in [
+            (self.failed, "failed"),
+            (self.completed, "done"),
+            (self.stopped, "stopped"),
+        ] {
+            if count > 0 {
+                if has_prev {
+                    out.push_str(" · ");
+                }
+                let _ = write!(out, "{count} {label}");
+                has_prev = true;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct SubagentEntry {
     pub(crate) id: String,
+    pub(super) launch_tool_call_id: String,
+    pub(crate) conversation_id: Option<String>,
     pub(crate) role: String,
+    pub(crate) agent_type: Option<String>,
+    pub(crate) model: Option<String>,
     pub(crate) detail: String,
-    pub(crate) status: ToolCallStatus,
+    pub(crate) status: SubagentStatus,
     pub(crate) started_at: Instant,
     pub(crate) duration_secs: Option<u64>,
+    pub(crate) replayed: bool,
+    pub(crate) created_seq: u64,
+    pub(crate) updated_seq: u64,
 }
 
 impl SubagentEntry {
-    pub(crate) fn elapsed_secs(&self) -> u64 {
-        self.duration_secs
-            .unwrap_or_else(|| self.started_at.elapsed().as_secs())
+    pub(crate) fn is_active(&self) -> bool {
+        self.status == SubagentStatus::Active
     }
 
-    pub(crate) fn is_running(&self) -> bool {
-        matches!(
-            self.status,
-            ToolCallStatus::Pending | ToolCallStatus::InProgress
-        )
+    pub(crate) fn display_duration(&self) -> Option<String> {
+        if self.is_active() {
+            return Some(format_duration(self.started_at.elapsed().as_secs()));
+        }
+        if self.replayed {
+            return None;
+        }
+        self.duration_secs.map(format_duration)
     }
+
+    fn matches_key(&self, key: &str) -> bool {
+        let key = key.trim();
+        if key.is_empty() {
+            return false;
+        }
+        if self.id == key
+            || self
+                .id
+                .strip_prefix("swarm:")
+                .is_some_and(|rest| rest.eq_ignore_ascii_case(key))
+            || self.conversation_id.as_deref() == Some(key)
+            || self.role.eq_ignore_ascii_case(key)
+        {
+            return true;
+        }
+        is_sharded_group_member(&self.role, key)
+            || self
+                .id
+                .strip_prefix("swarm:")
+                .is_some_and(|rest| is_sharded_group_member(rest, key))
+    }
+}
+
+fn is_sharded_group_member(candidate: &str, base: &str) -> bool {
+    if candidate.len() <= base.len() + 1 || !candidate.is_char_boundary(base.len()) {
+        return false;
+    }
+    let (head, tail) = candidate.split_at(base.len());
+    head.eq_ignore_ascii_case(base)
+        && tail
+            .strip_prefix('-')
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn bump_seq(seq: &mut u64) -> u64 {
+    *seq = seq.wrapping_add(1);
+    *seq
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum PendingSubagentOp {
+    StopAll,
+    StopIds(Vec<String>),
+    SyncList,
+    MessageSent { recipient: String },
+    ModelChanged { name: String, model: String },
 }
 
 #[derive(Clone, Debug)]
@@ -339,6 +445,8 @@ pub(crate) struct AgyState {
     pub(crate) pending_permissions: Vec<PermissionRequest>,
     pub(crate) plan: Vec<PlanEntry>,
     pub(crate) subagents: Vec<SubagentEntry>,
+    pub(super) subagent_seq: u64,
+    pub(super) pending_subagent_ops: HashMap<String, PendingSubagentOp>,
     pub(crate) config_options: Vec<ConfigOption>,
     pub(crate) current_mode: String,
     pub(crate) commands: Vec<SlashCommandInfo>,
@@ -382,6 +490,8 @@ impl Default for AgyState {
             pending_permissions: Vec::new(),
             plan: Vec::new(),
             subagents: Vec::new(),
+            subagent_seq: 0,
+            pending_subagent_ops: HashMap::new(),
             config_options: Vec::new(),
             current_mode: "auto".into(),
             commands: default_local_commands(),
@@ -514,46 +624,391 @@ impl AgyState {
         (done, total, in_progress)
     }
 
-    pub(crate) fn running_subagent_count(&self) -> usize {
-        self.subagents.iter().filter(|s| s.is_running()).count()
+    pub(crate) fn active_subagent_count(&self) -> usize {
+        self.subagents.iter().filter(|s| s.is_active()).count()
     }
 
-    pub(crate) fn upsert_subagent(&mut self, update: &ToolCallUpdate) {
-        let finished = matches!(
-            update.status,
-            ToolCallStatus::Completed | ToolCallStatus::Failed
-        );
-        if let Some(existing) = self
-            .subagents
-            .iter_mut()
-            .find(|s| s.id == update.tool_call_id)
-        {
-            existing.status = update.status;
-            if let Some(role) = &update.subagent_role {
-                existing.role = role.clone();
+    pub(crate) fn subagent_counts(&self) -> SubagentCounts {
+        let mut counts = SubagentCounts {
+            total: self.subagents.len(),
+            ..Default::default()
+        };
+        for sub in &self.subagents {
+            match sub.status {
+                SubagentStatus::Active => counts.active += 1,
+                SubagentStatus::Failed => counts.failed += 1,
+                SubagentStatus::Completed => counts.completed += 1,
+                SubagentStatus::Stopped => counts.stopped += 1,
             }
-            if let Some(detail) = &update.subagent_detail {
-                existing.detail = detail.clone();
-            }
-            if finished && existing.duration_secs.is_none() {
-                existing.duration_secs = Some(existing.started_at.elapsed().as_secs().max(1));
+        }
+        counts
+    }
+
+    /// Subagents ordered by status precedence (`Active` > `Failed` > `Completed` > `Stopped`),
+    /// with the most recently updated entry first inside each group.
+    pub(crate) fn ordered_subagents(&self) -> Vec<&SubagentEntry> {
+        let mut ordered: Vec<&SubagentEntry> = self.subagents.iter().collect();
+        ordered.sort_by_key(|s| (s.status.precedence(), std::cmp::Reverse(s.updated_seq)));
+        ordered
+    }
+
+    pub(crate) fn apply_tool_call_subagent(&mut self, update: &ToolCallUpdate, replaying: bool) {
+        if let Some(event) = &update.subagent_event {
+            match event {
+                SubagentEvent::Spawn(spawns) => {
+                    for spawn in spawns {
+                        self.upsert_subagent_spawn(&update.tool_call_id, spawn, replaying);
+                    }
+                }
+                SubagentEvent::StopAll => {
+                    self.handle_subagent_op(
+                        &update.tool_call_id,
+                        update.status,
+                        PendingSubagentOp::StopAll,
+                        None,
+                        None,
+                        replaying,
+                    );
+                }
+                SubagentEvent::StopIds(ids) => {
+                    self.handle_subagent_op(
+                        &update.tool_call_id,
+                        update.status,
+                        PendingSubagentOp::StopIds(ids.clone()),
+                        None,
+                        None,
+                        replaying,
+                    );
+                }
+                SubagentEvent::SyncStates(sync) => match update.status {
+                    ToolCallStatus::Completed => {
+                        self.pending_subagent_ops.remove(&update.tool_call_id);
+                        self.apply_subagent_sync(&sync.updates, sync.none_active, replaying);
+                    }
+                    ToolCallStatus::Failed => {
+                        self.pending_subagent_ops.remove(&update.tool_call_id);
+                    }
+                    ToolCallStatus::Pending | ToolCallStatus::InProgress => {
+                        self.pending_subagent_ops
+                            .insert(update.tool_call_id.clone(), PendingSubagentOp::SyncList);
+                    }
+                },
+                SubagentEvent::MessageSent { recipient } => {
+                    self.handle_subagent_op(
+                        &update.tool_call_id,
+                        update.status,
+                        PendingSubagentOp::MessageSent {
+                            recipient: recipient.clone(),
+                        },
+                        None,
+                        None,
+                        replaying,
+                    );
+                }
+                SubagentEvent::ModelChanged { name, model } => {
+                    self.handle_subagent_op(
+                        &update.tool_call_id,
+                        update.status,
+                        PendingSubagentOp::ModelChanged {
+                            name: name.clone(),
+                            model: model.clone(),
+                        },
+                        None,
+                        None,
+                        replaying,
+                    );
+                }
             }
             return;
         }
-        self.subagents.push(SubagentEntry {
-            id: update.tool_call_id.clone(),
-            role: update
-                .subagent_role
-                .clone()
-                .unwrap_or_else(|| "Subagent".into()),
-            detail: update
-                .subagent_detail
-                .clone()
-                .unwrap_or_else(|| update.title.clone()),
-            status: update.status,
-            started_at: Instant::now(),
-            duration_secs: finished.then_some(1),
+
+        // Status/output-only `tool_call_update` where `name` was omitted.
+        if self.pending_subagent_ops.contains_key(&update.tool_call_id) {
+            match update.status {
+                ToolCallStatus::Completed => {
+                    if let Some(op) = self.pending_subagent_ops.remove(&update.tool_call_id) {
+                        self.execute_subagent_op(
+                            op,
+                            update.subagent_sync.as_ref(),
+                            update.output_preview.as_deref(),
+                            replaying,
+                        );
+                    }
+                }
+                ToolCallStatus::Failed => {
+                    self.pending_subagent_ops.remove(&update.tool_call_id);
+                }
+                ToolCallStatus::Pending | ToolCallStatus::InProgress => {}
+            }
+            return;
+        }
+
+        // Follow-up delta for an existing `invoke_subagent` or `swarm(add)` tool call:
+        // record returned conversationId or failure without marking an async launch as done.
+        for existing in &mut self.subagents {
+            if existing.id != update.tool_call_id
+                && existing.launch_tool_call_id != update.tool_call_id
+            {
+                continue;
+            }
+            if existing.conversation_id.is_none()
+                && existing.agent_type.as_deref() != Some("swarm")
+                && let Some(cid) = &update.subagent_conversation_id
+            {
+                existing.conversation_id = Some(cid.clone());
+            }
+            if update.status == ToolCallStatus::Failed && existing.status == SubagentStatus::Active
+            {
+                existing.status = SubagentStatus::Failed;
+                if !replaying && existing.duration_secs.is_none() {
+                    existing.duration_secs = Some(existing.started_at.elapsed().as_secs().max(1));
+                }
+                existing.updated_seq = bump_seq(&mut self.subagent_seq);
+            }
+        }
+    }
+
+    fn handle_subagent_op(
+        &mut self,
+        tool_call_id: &str,
+        status: ToolCallStatus,
+        op: PendingSubagentOp,
+        sync: Option<&SubagentSync>,
+        output_preview: Option<&str>,
+        replaying: bool,
+    ) {
+        match status {
+            ToolCallStatus::Completed => {
+                self.pending_subagent_ops.remove(tool_call_id);
+                self.execute_subagent_op(op, sync, output_preview, replaying);
+            }
+            ToolCallStatus::Failed => {
+                self.pending_subagent_ops.remove(tool_call_id);
+            }
+            ToolCallStatus::Pending | ToolCallStatus::InProgress => {
+                self.pending_subagent_ops
+                    .insert(tool_call_id.to_owned(), op);
+            }
+        }
+    }
+
+    fn execute_subagent_op(
+        &mut self,
+        op: PendingSubagentOp,
+        sync: Option<&SubagentSync>,
+        output_preview: Option<&str>,
+        replaying: bool,
+    ) {
+        match op {
+            PendingSubagentOp::StopAll => self.stop_all_active_subagents(replaying),
+            PendingSubagentOp::StopIds(ids) => self.stop_subagents_by_ids(&ids, replaying),
+            PendingSubagentOp::SyncList => {
+                if let Some(sync) = sync {
+                    self.apply_subagent_sync(&sync.updates, sync.none_active, replaying);
+                } else {
+                    let parsed = parse_subagent_list_output(None, output_preview);
+                    self.apply_subagent_sync(&parsed.updates, parsed.none_active, replaying);
+                }
+            }
+            PendingSubagentOp::MessageSent { recipient } => {
+                for sub in &mut self.subagents {
+                    if sub.matches_key(&recipient) && sub.status == SubagentStatus::Completed {
+                        sub.status = SubagentStatus::Active;
+                        sub.started_at = Instant::now();
+                        sub.duration_secs = None;
+                        sub.replayed = replaying;
+                        sub.updated_seq = bump_seq(&mut self.subagent_seq);
+                    }
+                }
+            }
+            PendingSubagentOp::ModelChanged { name, model } => {
+                let is_all = name.eq_ignore_ascii_case("all");
+                for sub in &mut self.subagents {
+                    let matched = if is_all {
+                        sub.agent_type.as_deref() == Some("swarm")
+                            && sub.status != SubagentStatus::Stopped
+                    } else {
+                        sub.matches_key(&name)
+                    };
+                    if matched {
+                        sub.model = Some(model.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn upsert_subagent_spawn(
+        &mut self,
+        launch_tool_call_id: &str,
+        spawn: &SubagentSpawn,
+        replaying: bool,
+    ) {
+        let existing_idx = self.subagents.iter().position(|s| {
+            s.id == spawn.id
+                || spawn
+                    .conversation_id
+                    .as_deref()
+                    .is_some_and(|cid| s.conversation_id.as_deref() == Some(cid))
         });
+        if let Some(idx) = existing_idx {
+            let existing = &mut self.subagents[idx];
+            if existing.conversation_id.is_none() && spawn.conversation_id.is_some() {
+                existing.conversation_id = spawn.conversation_id.clone();
+            }
+            if !spawn.role.is_empty() && spawn.role != "Subagent" {
+                existing.role = spawn.role.clone();
+            }
+            if spawn.agent_type.is_some() {
+                existing.agent_type = spawn.agent_type.clone();
+            }
+            if spawn.model.is_some() {
+                existing.model = spawn.model.clone();
+            }
+            if !spawn.detail.is_empty() {
+                existing.detail = spawn.detail.clone();
+            }
+            let is_new_launch = existing.launch_tool_call_id != launch_tool_call_id;
+            if is_new_launch {
+                existing.launch_tool_call_id = launch_tool_call_id.to_owned();
+            }
+            if spawn.failed && existing.status != SubagentStatus::Failed {
+                existing.status = SubagentStatus::Failed;
+                if !replaying && existing.duration_secs.is_none() {
+                    existing.duration_secs = Some(existing.started_at.elapsed().as_secs().max(1));
+                }
+                existing.updated_seq = bump_seq(&mut self.subagent_seq);
+            } else if !spawn.failed && is_new_launch && existing.status != SubagentStatus::Active {
+                existing.status = SubagentStatus::Active;
+                existing.started_at = Instant::now();
+                existing.duration_secs = None;
+                existing.replayed = replaying;
+                existing.updated_seq = bump_seq(&mut self.subagent_seq);
+            }
+            return;
+        }
+
+        let seq = bump_seq(&mut self.subagent_seq);
+        let status = if spawn.failed {
+            SubagentStatus::Failed
+        } else {
+            SubagentStatus::Active
+        };
+        self.subagents.push(SubagentEntry {
+            id: spawn.id.clone(),
+            launch_tool_call_id: launch_tool_call_id.to_owned(),
+            conversation_id: spawn.conversation_id.clone(),
+            role: spawn.role.clone(),
+            agent_type: spawn.agent_type.clone(),
+            model: spawn.model.clone(),
+            detail: spawn.detail.clone(),
+            status,
+            started_at: Instant::now(),
+            duration_secs: (spawn.failed && !replaying).then_some(1),
+            replayed: replaying,
+            created_seq: seq,
+            updated_seq: seq,
+        });
+    }
+
+    fn stop_all_active_subagents(&mut self, replaying: bool) {
+        for sub in &mut self.subagents {
+            if sub.status == SubagentStatus::Active {
+                sub.status = SubagentStatus::Stopped;
+                if !replaying && sub.duration_secs.is_none() {
+                    sub.duration_secs = Some(sub.started_at.elapsed().as_secs().max(1));
+                }
+                sub.updated_seq = bump_seq(&mut self.subagent_seq);
+            }
+        }
+    }
+
+    fn stop_subagents_by_ids(&mut self, ids: &[String], replaying: bool) {
+        for sub in &mut self.subagents {
+            if sub.status != SubagentStatus::Stopped && ids.iter().any(|id| sub.matches_key(id)) {
+                sub.status = SubagentStatus::Stopped;
+                if !replaying && sub.duration_secs.is_none() {
+                    sub.duration_secs = Some(sub.started_at.elapsed().as_secs().max(1));
+                }
+                sub.updated_seq = bump_seq(&mut self.subagent_seq);
+            }
+        }
+    }
+
+    fn apply_subagent_sync(
+        &mut self,
+        updates: &[(String, SubagentStatus)],
+        none_active: bool,
+        replaying: bool,
+    ) {
+        for (key, next_status) in updates {
+            for sub in &mut self.subagents {
+                if sub.matches_key(key) && sub.status != *next_status {
+                    let was_active = sub.status == SubagentStatus::Active;
+                    sub.status = *next_status;
+                    if *next_status == SubagentStatus::Active {
+                        sub.started_at = Instant::now();
+                        sub.duration_secs = None;
+                        sub.replayed = replaying;
+                    } else if was_active && !replaying && sub.duration_secs.is_none() {
+                        sub.duration_secs = Some(sub.started_at.elapsed().as_secs().max(1));
+                    }
+                    sub.updated_seq = bump_seq(&mut self.subagent_seq);
+                }
+            }
+        }
+        if none_active {
+            for sub in &mut self.subagents {
+                if sub.status == SubagentStatus::Active {
+                    sub.status = SubagentStatus::Completed;
+                    if !replaying && sub.duration_secs.is_none() {
+                        sub.duration_secs = Some(sub.started_at.elapsed().as_secs().max(1));
+                    }
+                    sub.updated_seq = bump_seq(&mut self.subagent_seq);
+                }
+            }
+        }
+    }
+
+    /// Reconcile an incoming subagent completion message when it references a tracked conversationId.
+    pub(crate) fn reconcile_subagent_message(&mut self, text: &str, replaying: bool) {
+        if text.is_empty() || !self.subagents.iter().any(SubagentEntry::is_active) {
+            return;
+        }
+        for sub in &mut self.subagents {
+            if sub.status != SubagentStatus::Active {
+                continue;
+            }
+            if let Some(cid) = sub.conversation_id.as_deref()
+                && cid.len() >= 6
+                && text.contains(cid)
+            {
+                sub.status = SubagentStatus::Completed;
+                if !replaying && sub.duration_secs.is_none() {
+                    sub.duration_secs = Some(sub.started_at.elapsed().as_secs().max(1));
+                }
+                sub.updated_seq = bump_seq(&mut self.subagent_seq);
+            }
+        }
+    }
+
+    /// Historical sessions loaded from disk are idle; settle any still-active replayed entries.
+    pub(crate) fn settle_replayed_subagents(&mut self) {
+        if self.is_working() {
+            return;
+        }
+        for sub in &mut self.subagents {
+            if sub.status == SubagentStatus::Active && sub.replayed {
+                sub.status = SubagentStatus::Completed;
+                sub.duration_secs = None;
+            }
+        }
+        self.pending_subagent_ops.clear();
+    }
+
+    pub(crate) fn stop_active_subagents_on_exit(&mut self) {
+        self.stop_all_active_subagents(false);
+        self.pending_subagent_ops.clear();
     }
 
     pub(crate) fn filtered_commands(&self, query: &str) -> Vec<&SlashCommandInfo> {
@@ -603,6 +1058,8 @@ impl AgyState {
         self.pending_permissions.clear();
         self.plan.clear();
         self.subagents.clear();
+        self.subagent_seq = 0;
+        self.pending_subagent_ops.clear();
         self.session_title = None;
         self.usage = UsageInfo::default();
         self.composer_menu = None;
@@ -868,5 +1325,244 @@ mod tests {
         assert_eq!(format_tokens(1_048_576), "1.0M");
         assert_eq!(parse_rfc3339_utc("1970-01-01T00:00:00Z"), Some(0));
         assert!(parse_rfc3339_utc("2026-12-23T10:00:00Z").is_some());
+    }
+
+    #[test]
+    fn subagent_lifecycle_keeps_background_agents_active_and_orders_by_precedence() {
+        use crate::services::agy::protocol::{SessionUpdate, parse_session_update};
+
+        let ws = std::path::Path::new(r"C:\repo");
+        let mut state = AgyState::default();
+        let apply = |state: &mut AgyState, update: serde_json::Value, replaying: bool| {
+            let params = serde_json::json!({"sessionId": "s1", "update": update});
+            let (_, event) = parse_session_update(&params, ws).unwrap();
+            match event {
+                SessionUpdate::ToolCall(tc) | SessionUpdate::ToolCallDelta(tc) => {
+                    state.apply_tool_call_subagent(&tc, replaying);
+                }
+                _ => unreachable!(),
+            }
+        };
+
+        // Launch 4 subagents; invoke_subagent completing only means launch succeeded.
+        for (tc_id, role, cid) in [
+            ("tc-stopped", "Stopped Auditor", "conv-11111111"),
+            ("tc-done", "Done Auditor", "conv-22222222"),
+            ("tc-failed", "Failed Auditor", "conv-33333333"),
+            ("tc-active", "Active Auditor", "conv-44444444"),
+        ] {
+            apply(
+                &mut state,
+                serde_json::json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": tc_id,
+                    "name": "invoke_subagent",
+                    "status": "in_progress",
+                    "args": {
+                        "Role": role,
+                        "TypeName": "research",
+                        "Model": "Gemini Helium (High)",
+                        "Prompt": "Audit `C:\\repo\\src\\main.rs`"
+                    }
+                }),
+                false,
+            );
+            let final_status = if tc_id == "tc-failed" {
+                "failed"
+            } else {
+                "completed"
+            };
+            // Status/output-only delta omitting `name` and `args`.
+            apply(
+                &mut state,
+                serde_json::json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": tc_id,
+                    "status": final_status,
+                    "rawOutput": { "conversationId": cid }
+                }),
+                false,
+            );
+        }
+
+        assert_eq!(state.active_subagent_count(), 3);
+        assert_eq!(state.subagent_counts().failed, 1);
+
+        // One subagent finishes and sends its report containing its conversationId.
+        state.reconcile_subagent_message("Message from conv-22222222: Audit complete.", false);
+        assert_eq!(state.active_subagent_count(), 2);
+        assert_eq!(state.subagent_counts().completed, 1);
+
+        // Two-phase manage_subagents kill (in_progress with args, then status-only completed).
+        apply(
+            &mut state,
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-kill-one",
+                "name": "manage_subagents",
+                "status": "in_progress",
+                "args": { "Action": "kill", "ConversationIds": ["conv-11111111"] }
+            }),
+            false,
+        );
+        apply(
+            &mut state,
+            serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-kill-one",
+                "status": "completed"
+            }),
+            false,
+        );
+
+        let ordered_roles: Vec<&str> = state
+            .ordered_subagents()
+            .into_iter()
+            .map(|s| s.role.as_str())
+            .collect();
+        assert_eq!(
+            ordered_roles,
+            vec![
+                "Active Auditor",
+                "Failed Auditor",
+                "Done Auditor",
+                "Stopped Auditor"
+            ]
+        );
+        assert_eq!(
+            state.subagent_counts().summary_text(),
+            "1 active · 1 failed · 1 done · 1 stopped"
+        );
+
+        // kill_all stops the remaining active subagent.
+        apply(
+            &mut state,
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-kill-all",
+                "name": "manage_subagents",
+                "status": "completed",
+                "args": { "Action": "kill_all" }
+            }),
+            false,
+        );
+        assert_eq!(state.active_subagent_count(), 0);
+        assert_eq!(state.subagent_counts().stopped, 2);
+
+        // Replayed session settles active entries without fake 1s durations.
+        state.reset_conversation();
+        apply(
+            &mut state,
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-old",
+                "name": "invoke_subagent",
+                "status": "completed",
+                "args": { "Role": "Old Auditor", "Prompt": "Past audit" }
+            }),
+            true,
+        );
+        state.settle_replayed_subagents();
+        assert_eq!(state.active_subagent_count(), 0);
+        assert_eq!(state.subagents[0].status, SubagentStatus::Completed);
+        assert_eq!(state.subagents[0].display_duration(), None);
+    }
+
+    #[test]
+    fn swarm_subagents_handle_respawn_failed_delta_all_model_and_strict_matching() {
+        use crate::services::agy::protocol::{SessionUpdate, parse_session_update};
+
+        let ws = std::path::Path::new(r"C:\repo");
+        let mut state = AgyState::default();
+        let apply = |state: &mut AgyState, update: serde_json::Value| {
+            let params = serde_json::json!({"sessionId": "s1", "update": update});
+            let (_, event) = parse_session_update(&params, ws).unwrap();
+            match event {
+                SessionUpdate::ToolCall(tc) | SessionUpdate::ToolCallDelta(tc) => {
+                    state.apply_tool_call_subagent(&tc, false);
+                }
+                _ => unreachable!(),
+            }
+        };
+
+        // Spawn two sharded swarm workers and an unrelated hyphenated role.
+        apply(
+            &mut state,
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-swarm-1",
+                "name": "swarm",
+                "status": "completed",
+                "args": { "action": "add", "name": "code", "n": 2, "brief": "Audit modules" }
+            }),
+        );
+        apply(
+            &mut state,
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-reviewer",
+                "name": "invoke_subagent",
+                "status": "completed",
+                "args": { "Role": "code-reviewer", "Prompt": "Review PR" }
+            }),
+        );
+
+        // Mentioning a swarm worker name in a user message must not mark it completed.
+        state.reconcile_subagent_message("Please ask code-1 to double check", false);
+        assert_eq!(state.active_subagent_count(), 3);
+
+        // Switching model for "all" updates swarm workers only.
+        apply(
+            &mut state,
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-model",
+                "name": "swarm",
+                "status": "completed",
+                "args": { "action": "model", "name": "all", "model": "pro" }
+            }),
+        );
+        assert_eq!(state.subagents[0].model.as_deref(), Some("Pro"));
+        assert_eq!(state.subagents[1].model.as_deref(), Some("Pro"));
+        assert_eq!(state.subagents[2].model, None);
+
+        // Killing group "code" stops code-1 and code-2, NOT "code-reviewer".
+        apply(
+            &mut state,
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-kill-code",
+                "name": "swarm",
+                "status": "completed",
+                "args": { "action": "kill", "name": "code" }
+            }),
+        );
+        assert_eq!(state.subagents[0].status, SubagentStatus::Stopped);
+        assert_eq!(state.subagents[1].status, SubagentStatus::Stopped);
+        assert_eq!(state.subagents[2].status, SubagentStatus::Active);
+
+        // Re-adding "code-1" with a new tool_call_id reactivates it.
+        apply(
+            &mut state,
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-swarm-respawn",
+                "name": "swarm",
+                "status": "in_progress",
+                "args": { "action": "add", "name": "code-1", "brief": "Retry" }
+            }),
+        );
+        assert_eq!(state.subagents[0].status, SubagentStatus::Active);
+
+        // A nameless failed delta for that swarm launch marks it Failed.
+        apply(
+            &mut state,
+            serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-swarm-respawn",
+                "status": "failed"
+            }),
+        );
+        assert_eq!(state.subagents[0].status, SubagentStatus::Failed);
     }
 }
