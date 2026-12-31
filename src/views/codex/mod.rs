@@ -2466,7 +2466,7 @@ impl CodexPane {
                             .flex()
                             .justify_end()
                             .child(
-                                question_bubble(turn, window)
+                                question_bubble(turn, window, cx)
                                     .when(!turn.attachments.is_empty(), |bubble| {
                                         bubble.child(self.render_attachments(
                                             &turn.attachments,
@@ -2476,7 +2476,7 @@ impl CodexPane {
                                     })
                                     .when(!turn.prompt.is_empty(), |bubble| {
                                         bubble.child(
-                                            markdown::prose()
+                                            markdown::prose(cx)
                                                 .child(gpui::StyledText::new(turn.prompt.clone())),
                                         )
                                     }),
@@ -3524,16 +3524,17 @@ impl Render for CodexPane {
     }
 }
 
-fn question_bubble(turn: &Turn, window: &Window) -> Div {
+fn question_bubble(turn: &Turn, window: &Window, cx: &gpui::App) -> Div {
+    let font = crate::services::terminal_font::AgentFont::global(cx);
     let text = &turn.prompt;
     let max_width = px(640.0);
     let width = if turn.attachments.is_empty() && text.len() <= 160 && !text.contains(['\r', '\n'])
     {
         let mut run = gpui::TextStyle::default().to_run(text.len());
-        run.font = gpui::font(markdown::BODY_FONT);
+        run.font = gpui::font(font.family.clone());
         let line = window
             .text_system()
-            .layout_line(text, px(markdown::BODY_SIZE), &[run], None);
+            .layout_line(text, px(font.size), &[run], None);
         (line.width.ceil() + px(32.0)).min(max_width)
     } else {
         max_width

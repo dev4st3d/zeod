@@ -2297,7 +2297,7 @@ impl AgyPane {
                     .flex()
                     .justify_end()
                     .child(
-                        question_bubble(turn, window)
+                        question_bubble(turn, window, cx)
                             .when(!turn.attachments.is_empty(), |bubble| {
                                 bubble.child(self.render_attachments(
                                     &turn.attachments,
@@ -2310,7 +2310,7 @@ impl AgyPane {
                                 #[cfg(test)]
                                 tests::record_layout(cx, turn.id, None, &text);
                                 bubble.child(
-                                    markdown::prose()
+                                    markdown::prose(cx)
                                         .debug_selector(|| format!("agy-question-{}", turn.id))
                                         .child(text),
                                 )
@@ -2975,7 +2975,8 @@ impl Render for AgyPane {
     }
 }
 
-fn question_bubble(turn: &ConversationTurn, window: &Window) -> Div {
+fn question_bubble(turn: &ConversationTurn, window: &Window, cx: &gpui::App) -> Div {
+    let font = crate::services::terminal_font::AgentFont::global(cx);
     // Use a definite border-box width. Measuring a shrink-to-fit child of the
     // scroll container can otherwise leave just the padding around a zero-width line.
     let text = &turn.user_text;
@@ -2983,10 +2984,10 @@ fn question_bubble(turn: &ConversationTurn, window: &Window) -> Div {
     let width = if turn.attachments.is_empty() && text.len() <= 160 && !text.contains(['\r', '\n'])
     {
         let mut run = gpui::TextStyle::default().to_run(text.len());
-        run.font = gpui::font(markdown::BODY_FONT);
+        run.font = gpui::font(font.family.clone());
         let line = window
             .text_system()
-            .layout_line(text, px(markdown::BODY_SIZE), &[run], None);
+            .layout_line(text, px(font.size), &[run], None);
         (line.width.ceil() + px(32.0)).min(max_width)
     } else {
         max_width

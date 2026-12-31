@@ -18,6 +18,7 @@ impl AgyPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let font = crate::services::terminal_font::AgentFont::global(cx).clone();
         let working = self.s.is_working();
         let can_send = self.s.composer_has_text || !self.s.attachments.is_empty();
         let focused = self
@@ -159,8 +160,9 @@ impl AgyPane {
                                             .bordered(false)
                                             .px_0()
                                             .py_0()
-                                            .font_family(chrome::CHROME_FONT)
-                                            .text_size(px(14.0))
+                                            .font_family(font.family.clone())
+                                            .text_size(px(font.size))
+                                            .line_height(px(font.line_height_px()))
                                             .text_color(theme::bone()),
                                     ),
                             )

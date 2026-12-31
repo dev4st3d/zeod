@@ -24,14 +24,20 @@ use gpui::{
 use gpui_component::highlighter::HighlightTheme;
 use url::Url;
 
+use crate::services::terminal_font::{AgentFont, TerminalFont};
 use crate::syntax::{self, DocumentHighlights};
 use crate::theme::{self, Appearance, terminal_manager as chrome};
 use crate::views::agy::state::{CopyTarget, TableSort, TableSortDir};
 use crate::views::controls::{FocusVisible, icon_svg, text_tooltip};
 
-pub(crate) const BODY_FONT: &str = chrome::CHROME_FONT;
-pub(crate) const BODY_SIZE: f32 = 14.0;
-pub(crate) const LINE_HEIGHT: f32 = 23.0;
+const BODY_FONT: &str = chrome::CHROME_FONT;
+
+fn scaled(el: Div, font: &TerminalFont, size: f32, height: f32) -> Div {
+    let scale = font.size / AgentFont::defaults().size;
+    let size = size * scale;
+    let height = height * scale * font.line_height / AgentFont::defaults().line_height;
+    el.text_size(px(size)).line_height(px(height.max(size)))
+}
 const THOUGHT_SIZE: f32 = 12.5;
 const THOUGHT_LINE_HEIGHT: f32 = 19.5;
 const STREAM_TABLE_FIT_PX: f32 = 796.0;
@@ -99,15 +105,16 @@ fn column() -> Div {
 
 // Stretch the text itself to the column. An auto-sized row can measure unwrapped
 // text at its intrinsic width, even when the outer bubble has a maximum width.
-pub(crate) fn prose() -> Div {
+pub(crate) fn prose(cx: &App) -> Div {
+    let font = AgentFont::global(cx);
     div()
         .w_full()
         .min_w_0()
         .flex_shrink_0()
         .whitespace_normal()
-        .font_family(BODY_FONT)
-        .text_size(px(BODY_SIZE))
-        .line_height(px(LINE_HEIGHT))
+        .font_family(font.family.clone())
+        .text_size(px(font.size))
+        .line_height(px(font.line_height_px()))
         .text_color(theme::bone())
 }
 
@@ -118,7 +125,7 @@ pub(crate) fn render_markdown<H: MarkdownHost>(
     cx: &mut Context<H>,
 ) -> Vec<AnyElement> {
     let Ok(Node::Root(root)) = to_mdast(markdown, &ParseOptions::gfm()) else {
-        return vec![prose().child(markdown.to_owned()).into_any_element()];
+        return vec![prose(cx).child(markdown.to_owned()).into_any_element()];
     };
     let mut renderer = Renderer {
         turn_id,
@@ -149,12 +156,15 @@ pub(crate) fn render_thought_markdown<H: MarkdownHost>(
             renderer.blocks(&root.children, 0, true)
         }
         _ => vec![
-            prose()
-                .text_size(px(THOUGHT_SIZE))
-                .line_height(px(THOUGHT_LINE_HEIGHT))
-                .text_color(theme::ash())
-                .child(markdown.to_owned())
-                .into_any_element(),
+            scaled(
+                prose(cx),
+                AgentFont::global(cx),
+                THOUGHT_SIZE,
+                THOUGHT_LINE_HEIGHT,
+            )
+            .text_color(theme::ash())
+            .child(markdown.to_owned())
+            .into_any_element(),
         ],
     };
     column()
@@ -228,12 +238,15 @@ struct Renderer<'a, 'b, H: MarkdownHost> {
 
 impl<H: MarkdownHost> Renderer<'_, '_, H> {
     fn base_prose(&self, muted: bool) -> Div {
-        let mut el = prose();
+        let mut el = prose(self.cx);
         if self.thought_mode {
-            el = el
-                .text_size(px(THOUGHT_SIZE))
-                .line_height(px(THOUGHT_LINE_HEIGHT))
-                .text_color(theme::ash());
+            el = scaled(
+                el,
+                AgentFont::global(self.cx),
+                THOUGHT_SIZE,
+                THOUGHT_LINE_HEIGHT,
+            )
+            .text_color(theme::ash());
         } else if muted {
             el = el.text_color(theme::ash());
         }
@@ -271,8 +284,7 @@ impl<H: MarkdownHost> Renderer<'_, '_, H> {
                         }
                         el.when(top_gap > 0.0, |el| el.mt(px(top_gap)))
                             .when(lead_title, |el| {
-                                el.text_size(px(14.5))
-                                    .line_height(px(22.0))
+                                scaled(el, AgentFont::global(self.cx), 14.5, 22.0)
                                     .when(i > 0, |el| el.pt(px(2.0)))
                             })
                             .child(text)
@@ -297,8 +309,7 @@ impl<H: MarkdownHost> Renderer<'_, '_, H> {
                                     .border_b_1()
                                     .border_color(theme::tint(theme::edge(), 0.65))
                             })
-                            .text_size(px(size))
-                            .line_height(px(lh))
+                            .map(|el| scaled(el, AgentFont::global(self.cx), size, lh))
                             .child(self.inline(
                                 &h.children,
                                 offset,
@@ -322,9 +333,10 @@ impl<H: MarkdownHost> Renderer<'_, '_, H> {
                             19.0
                         };
                         let row_lh = if self.thought_mode {
-                            THOUGHT_LINE_HEIGHT
+                            AgentFont::global(self.cx).line_height_px() * THOUGHT_SIZE
+                                / AgentFont::defaults().size
                         } else {
-                            LINE_HEIGHT
+                            AgentFont::global(self.cx).line_height_px()
                         };
                         column()
                             .when(top_gap > 0.0, |el| el.mt(px(top_gap)))
@@ -1073,9 +1085,7 @@ impl<H: MarkdownHost> Renderer<'_, '_, H> {
             |p| p.start.offset,
         );
         let inline = self.inline(&tc.children, cell_offset, false, false, emphasize_key);
-        prose()
-            .text_size(px(13.0))
-            .line_height(px(19.5))
+        scaled(prose(self.cx), AgentFont::global(self.cx), 13.0, 19.5)
             .when(align == AlignKind::Center, |el| el.text_center())
             .when(align == AlignKind::Right, |el| el.text_right())
             .child(inline)
@@ -1090,7 +1100,13 @@ impl<H: MarkdownHost> Renderer<'_, '_, H> {
         muted: bool,
         medium_weight: bool,
     ) -> AnyElement {
-        let parsed = Inline::new(children, title, muted, medium_weight);
+        let parsed = Inline::new(
+            children,
+            title,
+            muted,
+            medium_weight,
+            AgentFont::global(self.cx).family.clone(),
+        );
         let plain: SharedString = parsed.plain.into();
         let styled = StyledText::new(plain.clone()).with_runs(parsed.runs);
         #[cfg(test)]
@@ -2134,10 +2150,16 @@ struct Inline {
 }
 
 impl Inline {
-    fn new(children: &[Node], title: bool, muted: bool, medium_weight: bool) -> Self {
+    fn new(
+        children: &[Node],
+        title: bool,
+        muted: bool,
+        medium_weight: bool,
+        family: SharedString,
+    ) -> Self {
         let mut result = Self::default();
         let mut run = gpui::TextStyle::default().to_run(0);
-        run.font = font(BODY_FONT);
+        run.font = font(family);
         run.color = if muted {
             theme::ash().into()
         } else {
@@ -2226,7 +2248,13 @@ mod tests {
         let Node::Paragraph(para) = &root.children().unwrap()[0] else {
             panic!("expected paragraph")
         };
-        Inline::new(&para.children, false, false, false)
+        Inline::new(
+            &para.children,
+            false,
+            false,
+            false,
+            AgentFont::defaults().family.clone(),
+        )
     }
 
     #[test]

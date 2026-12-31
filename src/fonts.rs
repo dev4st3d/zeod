@@ -69,6 +69,28 @@ fn installed_font_names(cx: &App) -> &'static HashSet<String> {
     INSTALLED_NAMES.get_or_init(|| cx.text_system().all_font_names().into_iter().collect())
 }
 
+pub(crate) fn agent_families(cx: &App) -> &'static [SharedString] {
+    use crate::services::terminal_font::AGENT_FAMILY;
+    static FAMILIES: OnceLock<Vec<SharedString>> = OnceLock::new();
+    FAMILIES.get_or_init(|| {
+        let mut names = vec![SharedString::new_static(AGENT_FAMILY), mono()];
+        names.extend(
+            installed_font_names(cx)
+                .iter()
+                .filter(|name| {
+                    !name.starts_with(['.', '@'])
+                        && !name.is_empty()
+                        && name.as_str() != AGENT_FAMILY
+                        && name.as_str() != DEFAULT_MONO
+                })
+                .cloned()
+                .map(SharedString::from),
+        );
+        names[2..].sort_unstable();
+        names
+    })
+}
+
 /// The bundled face first, then installed families that keep a fixed cell width.
 pub(crate) fn terminal_families(cx: &App) -> &'static [SharedString] {
     MONO_FAMILIES.get_or_init(|| discover_terminal_families(cx))

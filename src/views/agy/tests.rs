@@ -119,6 +119,44 @@ async fn composer_popups_do_not_move_history_or_chat(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn agent_font_reflows_questions_and_answers_together(cx: &mut TestAppContext) {
+    use crate::services::terminal_font::{AgentFont, TerminalFont};
+
+    cx.update(gpui_component::init);
+    cx.update(|cx| {
+        crate::fonts::initialize(cx);
+        cx.set_global(Layouts::default());
+    });
+    let (view, vcx) = cx.add_window_view(|w, cx| {
+        let mut pane = test_pane(w, cx);
+        pane.s.viewing_history = false;
+        let mut turn = ConversationTurn::new(1, "Short question".into(), vec![]);
+        turn.status = TurnStatus::Completed;
+        turn.assistant_text = "A **short** answer".into();
+        pane.s.turns.push(turn);
+        pane
+    });
+    vcx.simulate_resize(size(px(900.0), px(670.0)));
+    vcx.run_until_parked();
+    vcx.update_window_entity(&view, |_, _, cx| {
+        cx.set_global(AgentFont(TerminalFont {
+            family: crate::fonts::mono(),
+            size: 20.0,
+            line_height: 1.7,
+        }));
+        cx.refresh_windows();
+    });
+    vcx.run_until_parked();
+    vcx.update_window_entity(&view, |_, _, cx| {
+        let layouts = cx.global::<Layouts>();
+        for layout in [&layouts.question, &layouts.paragraph] {
+            assert_eq!(layout.borrow().as_ref().unwrap().line_height(), px(34.0));
+        }
+        assert!(TerminalFont::global(cx).is_default());
+    });
+}
+
+#[gpui::test]
 async fn long_turns_wrap_and_keep_their_height_on_resize_and_scroll(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     cx.update(|cx| {

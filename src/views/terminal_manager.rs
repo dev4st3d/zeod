@@ -42,7 +42,7 @@ use crate::{
         paths, project_files,
         project_git::{GitLineStats, GitStatus},
         project_root::{self, ProjectRoot},
-        terminal_font::{self, TerminalFont},
+        terminal_font::{self, AgentFont, TerminalFont},
         terminal_shell::{self, TerminalShell},
         terminal_workspace::TerminalWorkspace,
         window_state::{self, SavedWindow, WindowMode},
@@ -58,7 +58,7 @@ const UPDATE_LAYOUT_ERROR: &str = "Zeod needs to save the latest layout before r
 const SAVE_FAIL_ERROR: &str =
     "Layout changes could not be saved. Check storage access and choose Retry save.";
 
-const PREF_COUNT: usize = 5;
+const PREF_COUNT: usize = 6;
 
 /// `(filename, log_label, load_error_notice)` indexed by `PrefSlot`.
 const PREF_META: [(&str, &str, &str); PREF_COUNT] = [
@@ -86,6 +86,11 @@ const PREF_META: [(&str, &str, &str); PREF_COUNT] = [
         "project-root.json",
         "Projects folder",
         "The saved projects folder could not be read. Choose a folder in Settings to save a new preference.",
+    ),
+    (
+        "agent-font.json",
+        "Agent font",
+        "The saved agent font could not be read. Choose a font to save a new preference.",
     ),
 ];
 
@@ -146,6 +151,7 @@ enum PrefSlot {
     Shell,
     Keymap,
     ProjectRoot,
+    AgentFont,
 }
 
 type StatusGit = (
@@ -273,13 +279,14 @@ impl TerminalManager {
                 terminal_shell::load(&p(PrefSlot::Shell)),
                 keymap::load(&p(PrefSlot::Keymap)),
                 project_root::load(&p(PrefSlot::ProjectRoot)),
+                AgentFont::load(&p(PrefSlot::AgentFont)),
             )
         };
         Self::spawn_bg(
             window,
             cx,
             load,
-            move |v, ((mut ws, warn), app, font, sh, km, pr), w, cx| {
+            move |v, ((mut ws, warn), app, font, sh, km, pr, agent), w, cx| {
                 if let Some(a) = v.check_pref(PrefSlot::Appearance, app) {
                     theme::set_appearance(a);
                     FileEditor::apply_appearance(cx);
@@ -294,6 +301,17 @@ impl TerminalManager {
                         f = f.with_family(terminal_font::DEFAULT_FAMILY.into());
                     }
                     v.apply_font(f, cx);
+                }
+                if let Some(AgentFont(mut font)) = v.check_pref(PrefSlot::AgentFont, agent) {
+                    if font.family != terminal_font::AGENT_FAMILY
+                        && !fonts::is_installed(cx, &font.family)
+                    {
+                        v.add_notice(
+                            "The selected agent font is unavailable. Using the default family.",
+                        );
+                        font.family = terminal_font::AGENT_FAMILY.into();
+                    }
+                    cx.set_global(AgentFont(font));
                 }
                 if let Some(mut s) = v.check_pref(PrefSlot::Shell, sh) {
                     if !terminal_shell::is_available(&s) {
@@ -601,6 +619,7 @@ impl TerminalManager {
         let revs = self.s.pref_revs;
         let dirty = |s: PrefSlot| self.s.pref_revs[s as usize] != self.s.pref_saved[s as usize];
         let app_v = dirty(PrefSlot::Appearance).then(theme::appearance);
+        let agent_v = dirty(PrefSlot::AgentFont).then(|| AgentFont::global(cx).clone());
         let font_v = dirty(PrefSlot::Font).then(|| TerminalFont::global(cx).clone());
         let shell_v = dirty(PrefSlot::Shell).then(|| TerminalShell::global(cx).clone());
         let km_v = dirty(PrefSlot::Keymap).then(|| Keymap::global(cx).clone());
@@ -614,6 +633,7 @@ impl TerminalManager {
                 shell_v.map(|v| terminal_shell::save(&f(PrefSlot::Shell), &v)),
                 km_v.map(|v| keymap::save(&f(PrefSlot::Keymap), &v)),
                 root_v.map(|v| project_root::save(&f(PrefSlot::ProjectRoot), &v)),
+                agent_v.map(|v| terminal_font::save(&f(PrefSlot::AgentFont), &v)),
             ]
         };
         Self::spawn_bg(w, cx, work, move |v, results, w, cx| {
@@ -694,6 +714,11 @@ impl TerminalManager {
                 if self.settings.is_none() {
                     self.focus_active(w, cx);
                 }
+            }
+            SettingsEvent::AgentFontChanged(font) => {
+                cx.set_global(AgentFont(font.clone()));
+                cx.refresh_windows();
+                self.bump_pref(PrefSlot::AgentFont, w, cx);
             }
             SettingsEvent::FontChanged(font) => {
                 self.apply_font(font.clone(), cx);

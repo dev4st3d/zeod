@@ -1,4 +1,4 @@
-//! Settings dialog for the terminal, projects folder, appearance, and keyboard shortcuts.
+//! Settings dialog for the terminal, agents, projects folder, appearance, and keyboard shortcuts.
 //!
 //! Choices apply immediately. The dialog only reports them as events; the
 //! manager owns persistence and rebinding so a failed save never blocks typing.
@@ -22,7 +22,7 @@ use crate::fonts;
 use crate::services::keymap::{self, Keymap, Shortcut};
 use crate::services::paths;
 use crate::services::project_root::{self, ProjectRoot};
-use crate::services::terminal_font::TerminalFont;
+use crate::services::terminal_font::{AgentFont, TerminalFont};
 use crate::services::terminal_shell::{self, ShellChoice, TerminalShell};
 use crate::theme::{self, terminal_manager as chrome};
 
@@ -51,6 +51,7 @@ static DEFAULT_CHIPS: LazyLock<Vec<Vec<SharedString>>> = LazyLock::new(|| {
 pub(crate) enum SettingsEvent {
     AppearanceChanged(theme::Appearance),
     FontChanged(TerminalFont),
+    AgentFontChanged(TerminalFont),
     ShellChanged(TerminalShell),
     ProjectRootChanged(ProjectRoot),
     ShortcutChanged(Shortcut, Keystroke),
@@ -62,6 +63,7 @@ pub(crate) enum SettingsEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
     Terminal,
+    Agentic,
     Projects,
     Appearance,
     Keyboard,
@@ -136,15 +138,38 @@ pub(crate) struct SettingsPanel {
     _project_root_check: Option<Task<()>>,
     _recorder: Option<Subscription>,
     _shell_discovery: Task<()>,
-    _observers: [Subscription; 4],
+    _observers: [Subscription; 5],
 }
 
 impl EventEmitter<SettingsEvent> for SettingsPanel {}
 
 impl SettingsPanel {
-    pub(crate) fn new(tab: SettingsTab, cx: &mut Context<Self>) -> Self {
-        let base = fonts::terminal_families(cx);
-        let current = &TerminalFont::global(cx).family;
+    fn font(tab: SettingsTab, cx: &App) -> &TerminalFont {
+        if tab == SettingsTab::Agentic {
+            AgentFont::global(cx)
+        } else {
+            TerminalFont::global(cx)
+        }
+    }
+
+    fn font_changed(&self, font: TerminalFont) -> SettingsEvent {
+        if self.tab == SettingsTab::Agentic {
+            SettingsEvent::AgentFontChanged(font)
+        } else {
+            SettingsEvent::FontChanged(font)
+        }
+    }
+
+    fn font_choices(
+        tab: SettingsTab,
+        cx: &App,
+    ) -> (Cow<'static, [SharedString]>, SharedString, usize) {
+        let base = if tab == SettingsTab::Agentic {
+            fonts::agent_families(cx)
+        } else {
+            fonts::terminal_families(cx)
+        };
+        let current = &Self::font(tab, cx).family;
         let (families, family_cursor) = match base.iter().position(|f| f == current) {
             Some(pos) => (Cow::Borrowed(base), pos),
             None => {
@@ -165,6 +190,11 @@ impl SettingsPanel {
             ))
         };
 
+        (families, family_hint, family_cursor)
+    }
+
+    pub(crate) fn new(tab: SettingsTab, cx: &mut Context<Self>) -> Self {
+        let (families, family_hint, family_cursor) = Self::font_choices(tab, cx);
         let mut shells = vec![ShellChoice::system_default()];
         let active_shell = TerminalShell::global(cx);
         if let Some(program) = &active_shell.program {
@@ -223,6 +253,7 @@ impl SettingsPanel {
             _shell_discovery: shell_discovery,
             _observers: [
                 cx.observe_global::<Keymap>(|_, cx| cx.notify()),
+                cx.observe_global::<AgentFont>(|_, cx| cx.notify()),
                 cx.observe_global::<TerminalFont>(|_, cx| cx.notify()),
                 cx.observe_global::<TerminalShell>(|_, cx| cx.notify()),
                 cx.observe_global::<ProjectRoot>(|panel, cx| {
@@ -368,7 +399,10 @@ impl SettingsPanel {
         self.shell_menu_open = false;
         self.tab = tab;
         match tab {
-            SettingsTab::Terminal => self.family.scroll_to_cursor(),
+            SettingsTab::Terminal | SettingsTab::Agentic => {
+                (self.families, self.family_hint, self.family.cursor) = Self::font_choices(tab, cx);
+                self.family.scroll_to_cursor();
+            }
             SettingsTab::Projects => self.refresh_project_root_status(cx),
             SettingsTab::Appearance => self.appearance.scroll_to_cursor(),
             SettingsTab::Keyboard => self
@@ -384,9 +418,9 @@ impl SettingsPanel {
             return;
         };
         self.family.cursor = index;
-        let font = TerminalFont::global(cx);
+        let font = Self::font(self.tab, cx);
         if font.family != family {
-            cx.emit(SettingsEvent::FontChanged(font.with_family(family)));
+            cx.emit(self.font_changed(font.with_family(family)));
         }
         cx.notify();
     }
@@ -397,22 +431,30 @@ impl SettingsPanel {
         dir: i8,
         cx: &mut Context<Self>,
     ) {
-        if let Some(font) = step(TerminalFont::global(cx), dir) {
-            cx.emit(SettingsEvent::FontChanged(font));
+        if let Some(font) = step(Self::font(self.tab, cx), dir) {
+            cx.emit(self.font_changed(font));
         }
     }
 
-    fn reset_terminal(&mut self, cx: &mut Context<Self>) {
+    fn reset_font_tab(&mut self, cx: &mut Context<Self>) {
         self.shell_menu_open = false;
-        let font = TerminalFont::default();
-        if *TerminalFont::global(cx) != font {
+        let font = if self.tab == SettingsTab::Agentic {
+            AgentFont::defaults().clone()
+        } else {
+            TerminalFont::default()
+        };
+        if *Self::font(self.tab, cx) != font {
             self.family.cursor = self
                 .families
                 .iter()
                 .position(|f| *f == font.family)
                 .unwrap_or(0);
             self.family.scroll_to_cursor();
-            cx.emit(SettingsEvent::FontChanged(font));
+            cx.emit(self.font_changed(font));
+        }
+        if self.tab == SettingsTab::Agentic {
+            cx.notify();
+            return;
         }
         let shell = TerminalShell::default();
         if !TerminalShell::global(cx).same(&shell) {
@@ -672,8 +714,9 @@ impl SettingsPanel {
     }
 
     fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        const TABS: [(&str, &str, SettingsTab); 4] = [
+        const TABS: [(&str, &str, SettingsTab); 5] = [
             ("settings-tab-terminal", "Terminal", SettingsTab::Terminal),
+            ("settings-tab-agentic", "Agentic", SettingsTab::Agentic),
             ("settings-tab-projects", "Projects", SettingsTab::Projects),
             (
                 "settings-tab-appearance",
@@ -788,9 +831,9 @@ impl SettingsPanel {
             )
     }
 
-    fn terminal_tab(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn font_tab(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (family, size, lh, lh_px, shrink, grow, tighten, loosen) = {
-            let f = TerminalFont::global(cx);
+            let f = Self::font(self.tab, cx);
             (
                 f.family.clone(),
                 f.size,
@@ -873,7 +916,7 @@ impl SettingsPanel {
                                 cx,
                             )),
                     )
-                    .child(self.shell_picker(cx))
+                    .when(self.tab == SettingsTab::Terminal, |el| el.child(self.shell_picker(cx)))
                     .child(
                         div()
                             .flex_1()
@@ -882,7 +925,14 @@ impl SettingsPanel {
                             .flex_col()
                             .gap(px(chrome::SMALL_GAP))
                             .child(section_label("Preview"))
-                            .child(preview(family, size, lh_px, prompt)),
+                            .child(if self.tab == SettingsTab::Agentic {
+                                div().flex_1().min_h_0().overflow_hidden().p(px(chrome::INSET))
+                                    .rounded(px(chrome::CONTROL_RADIUS)).bg(theme::canvas())
+                                    .font_family(family).text_size(px(size)).line_height(px(lh_px))
+                                    .text_color(theme::bone()).child("What changed?\n\nI updated the layout and checked that long messages wrap correctly.").into_any_element()
+                            } else {
+                                preview(family, size, lh_px, prompt).into_any_element()
+                            }),
                     ),
             )
     }
@@ -1481,6 +1531,10 @@ impl SettingsPanel {
                 "Reset terminal",
                 "Font applies immediately · Shell applies to new terminals.",
             ),
+            SettingsTab::Agentic => (
+                "Reset font",
+                "Applies to Codex and Antigravity chats immediately.",
+            ),
             SettingsTab::Projects => ("Clear folder", "Used when creating a new project."),
             SettingsTab::Appearance => (
                 "Reset theme",
@@ -1505,8 +1559,8 @@ impl SettingsPanel {
                 action_button("settings-reset", reset_label, resettable).on_click_if(
                     resettable,
                     cx.listener(move |v, _, w, cx| match tab {
-                        SettingsTab::Terminal => {
-                            v.reset_terminal(cx);
+                        SettingsTab::Terminal | SettingsTab::Agentic => {
+                            v.reset_font_tab(cx);
                             w.focus(&v.family.focus);
                         }
                         SettingsTab::Projects => {
@@ -1563,9 +1617,14 @@ impl Render for SettingsPanel {
             .min((f32::from(vp.height) - chrome::DIALOG_MARGIN * 2.0).max(320.0));
         let (body, resettable, open_shell_menu) = match self.tab {
             SettingsTab::Terminal => (
-                self.terminal_tab(window, cx).into_any_element(),
+                self.font_tab(window, cx).into_any_element(),
                 !TerminalFont::global(cx).is_default() || !TerminalShell::global(cx).is_default(),
                 self.shell_menu_open,
+            ),
+            SettingsTab::Agentic => (
+                self.font_tab(window, cx).into_any_element(),
+                AgentFont::global(cx) != AgentFont::defaults(),
+                false,
             ),
             SettingsTab::Projects => (
                 self.projects_tab(cx).into_any_element(),

@@ -1,4 +1,4 @@
-//! Terminal font preference: family, size, and line height. Other text keeps its design faces.
+//! Independent terminal and agent font preferences with shared sizing and storage.
 
 use std::io;
 use std::path::Path;
@@ -40,6 +40,33 @@ impl Default for TerminalFont {
 }
 
 impl Global for TerminalFont {}
+
+pub(crate) const AGENT_FAMILY: &str = crate::theme::terminal_manager::CHROME_FONT;
+static DEFAULT_AGENT: LazyLock<TerminalFont> = LazyLock::new(|| TerminalFont {
+    family: AGENT_FAMILY.into(),
+    size: 14.0,
+    line_height: 1.6,
+});
+
+#[derive(Clone, Debug)]
+pub(crate) struct AgentFont(pub(crate) TerminalFont);
+
+impl Global for AgentFont {}
+
+impl AgentFont {
+    pub(crate) fn global(cx: &App) -> &TerminalFont {
+        cx.try_global::<Self>()
+            .map_or(&DEFAULT_AGENT, |font| &font.0)
+    }
+
+    pub(crate) fn defaults() -> &'static TerminalFont {
+        &DEFAULT_AGENT
+    }
+
+    pub(crate) fn load(path: &Path) -> io::Result<Self> {
+        load_or_default(path, &DEFAULT_AGENT).map(Self)
+    }
+}
 
 impl TerminalFont {
     pub(crate) fn global(cx: &App) -> &Self {
@@ -90,22 +117,25 @@ struct StoredFont {
 }
 
 pub(crate) fn load(path: &Path) -> io::Result<TerminalFont> {
-    let Some(stored) =
-        load_versioned_json::<StoredFont>(path, 1, "Unsupported terminal font version")?
+    load_or_default(path, &DEFAULT_FONT)
+}
+
+fn load_or_default(path: &Path, default: &TerminalFont) -> io::Result<TerminalFont> {
+    let Some(stored) = load_versioned_json::<StoredFont>(path, 1, "Unsupported font version")?
     else {
-        return Ok(TerminalFont::default());
+        return Ok(default.clone());
     };
     let family = stored.family.trim();
     if family.is_empty()
         || family.chars().count() > MAX_FAMILY_LEN
         || family.chars().any(char::is_control)
     {
-        return Err(invalid_data("Invalid terminal font family"));
+        return Err(invalid_data("Invalid font family"));
     }
     if !(MIN_SIZE..=MAX_SIZE).contains(&stored.size)
         || !(MIN_LINE_HEIGHT..=MAX_LINE_HEIGHT).contains(&stored.line_height)
     {
-        return Err(invalid_data("Terminal font size is out of range"));
+        return Err(invalid_data("Font size is out of range"));
     }
     Ok(TerminalFont {
         family: family.to_owned().into(),
