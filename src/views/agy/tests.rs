@@ -281,6 +281,43 @@ fn clamp_layout(width: f32) -> f32 {\n\
 }
 
 #[gpui::test]
+async fn wide_code_block_does_not_add_empty_scroll_space(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|w, cx| {
+        let mut pane = test_pane(w, cx);
+        pane.s.viewing_history = false;
+        let mut turn = ConversationTurn::new(1, "Explain this code".into(), vec![]);
+        turn.status = TurnStatus::Completed;
+        turn.assistant_text = format!(
+            "```rs\n{}\n```\n\n> {}",
+            "let value = 42; ".repeat(80),
+            "This paragraph wraps after a wide code block. ".repeat(80),
+        );
+        pane.s.turns.push(turn);
+        pane
+    });
+
+    for width in [1280.0, 460.0, 868.0] {
+        vcx.simulate_resize(size(px(width), px(600.0)));
+        vcx.update_window_entity(&view, |v, _, cx| {
+            v.scroll_to_bottom();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        let stream = vcx.debug_bounds("agy-stream").unwrap();
+        let answer = vcx.debug_bounds("agy-answer-1").unwrap();
+        let gap = stream.bottom() - answer.bottom();
+        // Only the stream and content padding should remain below the Copy row.
+        assert!(
+            (gap - px(34.0)).abs() <= px(1.0),
+            "width {width}, gap {gap:?}, answer {answer:?}, stream {stream:?}"
+        );
+        assert!(answer.left() >= stream.left() && answer.right() <= stream.right());
+    }
+}
+
+#[gpui::test]
 async fn paste_image_once_without_replacing_text_and_keep_text_paste(cx: &mut TestAppContext) {
     use crate::services::agy::protocol::PromptBlock;
     cx.update(gpui_component::init);

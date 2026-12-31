@@ -1873,8 +1873,9 @@ impl AgyPane {
                     .px(px(24.0))
                     .py(px(14.0))
                     .child(
-                        // Center via a horizontal flex row so Taffy clamps the column to
-                        // max_w(820) on the main axis before measuring wrapped text height.
+                        // Start at the reading width and let the row shrink it for narrow panes.
+                        // With a zero flex basis and max_w, wide code blocks can make Taffy
+                        // reserve the height of text wrapped at a much smaller width.
                         div()
                             .w_full()
                             .min_w_0()
@@ -1884,8 +1885,7 @@ impl AgyPane {
                             .child(
                                 div()
                                     .debug_selector(|| "agy-stream-content".into())
-                                    .flex_1()
-                                    .max_w(px(820.0))
+                                    .w(px(820.0))
                                     .min_w_0()
                                     .pb(px(20.0))
                                     .flex()
