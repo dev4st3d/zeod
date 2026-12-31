@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Offline fixture for recording the native ZEOD pane; never used in normal installs."""
+import json
+import os
+import select
+import sys
+
+
+def trace(direction, frame):
+    if path := os.environ.get("ZEOD_CODEX_FIXTURE_LOG"):
+        with open(path, "a", encoding="utf-8") as log:
+            log.write(json.dumps({"direction":direction,"frame":frame}, ensure_ascii=False)+"\n")
+
+
+def send(**frame):
+    trace("out", frame)
+    print(json.dumps(frame, ensure_ascii=False), flush=True)
+
+
+def event(method, **params):
+    send(method=method, params=params)
+
+
+def result(request, **payload):
+    send(id=request["id"], result=payload)
+
+
+if sys.argv[1:] != ["app-server"]:
+    sys.exit("The recording fixture supports only codex app-server")
+
+# A scripted mock. stdin is read line-by-line on the same thread; the timeout loop
+# lets the native Stop button interrupt a streaming turn during the recording.
+thread_count = turn_count = 0
+pending = []
+active = None
+wire = bytearray()
+cwd = os.getcwd()
+models = [
+    {"id":"gpt-6.2-sol", "model":"gpt-6.2-sol", "displayName":"GPT-6.2 Sol", "defaultReasoningEffort":"medium", "isDefault":True,
+     "supportedReasoningEfforts":[{"reasoningEffort":effort,"description":"Demo option"} for effort in ("low","medium","high","xhigh","max","ultra")]},
+    {"id":"gpt-6.2-astra", "model":"gpt-6.2-astra", "displayName":"GPT-6.2 Astra", "defaultReasoningEffort":"high", "isDefault":False,
+     "supportedReasoningEfforts":[{"reasoningEffort":effort,"description":"Demo option"} for effort in ("medium","high","xhigh","max","ultra")]},
+]
+
+def turn_record(key, prompt, answer):
+    return {"id":key,"status":"completed","items":[
+        {"id":key+"-user","type":"userMessage","content":[{"type":"text","text":prompt}]},
+        {"id":key+"-reply","type":"agentMessage","text":answer},
+    ]}
+
+
+def fixture_thread(key, title, stamp, turns, working_dir=cwd, history_mode="paginated"):
+    return {"id":key,"name":title,"preview":title,"cwd":working_dir,"updatedAt":stamp,
+            "status":{"type":"idle"},"historyMode":history_mode,"ephemeral":False,
+            "model":"gpt-6.2-sol","reasoningEffort":"high","turns":turns}
+
+threads = {
+    "demo-saved-editor": fixture_thread("demo-saved-editor", "Editor layout review", 1798682400, [
+        turn_record("saved-1", "Can you inspect the editor's wrapping behavior?", "**Start with the affected range.**\n\nMeasure only the lines touched by the edit. The layout cache can retain widths for unaffected lines."),
+        turn_record("saved-2", "What would make the fallback necessary?", "If the widest line shrinks, re-evaluate the maximum; otherwise reuse it. Then compare incremental and full layouts on the same fixture.")]),
+    "demo-saved-terminal": fixture_thread("demo-saved-terminal", "Terminal scrollback notes", 1798678800, [turn_record("saved-3", "Why preserve the terminal's scrollback?", "Keep active sessions attached while switching panes. Retain the scroll anchor so revisiting a terminal is predictable.")], history_mode="legacy"),
+    "demo-saved-readme": fixture_thread("demo-saved-readme", "README launch checklist", 1798675200, [turn_record("saved-4", "What belongs in the launch checklist?", "Build, open a project, check the editor and terminal, then verify preferences and recovery after restart.")]),
+    "demo-unrelated": fixture_thread("demo-unrelated", "Unrelated project — should not appear", 1798689999, [], working_dir=os.path.join(os.path.dirname(cwd), "other-project")),
+}
+
+while True:
+    # Python's text reader may prefetch other app-server requests (initialize
+    # notification + thread/start). Use unbuffered framing to avoid hiding them.
+    ready = select.select([0], [], [], 0.055 if pending else None)[0]
+    if not ready:
+        callback = pending.pop(0)
+        callback()
+        continue
+    chunk = os.read(0, 65536)
+    if not chunk:
+        break
+    wire.extend(chunk)
+    while b"\n" in wire:
+        line, _, tail = wire.partition(b"\n")
+        wire = bytearray(tail)
+        request = json.loads(line)
+        trace("in", request)
+        params = request.get("params", {})
+        method = request.get("method")
+        if method == "initialize":
+            result(request, userAgent="zeod-offline-recording-fixture")
+        elif method == "model/list":
+            result(request, data=models, nextCursor=None)
+        elif method == "thread/list":
+            assert params["cwd"] == cwd
+            assert params["currentAccountOnly"] is True
+            # Deliberately include an out-of-project result to exercise the client's second filter.
+            result(request, data=[dict(thread, turns=[]) for thread in threads.values()], nextCursor=None)
+        elif method == "thread/read":
+            thread = threads[params["threadId"]]
+            result(request, thread=dict(thread, turns=thread["turns"] if params["includeTurns"] else []))
+        elif method == "thread/resume":
+            assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "never"
+            thread = threads[params["threadId"]]
+            result(request, thread=dict(thread, turns=[] if params["excludeTurns"] else thread["turns"]),
+                   model=thread["model"], reasoningEffort=thread["reasoningEffort"])
+        elif method == "thread/turns/list":
+            result(request, data=list(reversed(threads[params["threadId"]]["turns"])), nextCursor=None)
+        elif method == "thread/start":
+            assert params["sandbox"] == "read-only"
+            assert params["approvalPolicy"] == "never"
+            assert params["ephemeral"] is False
+            thread_count += 1
+            key=f"demo-thread-{thread_count}"
+            threads[key]=fixture_thread(key,"New demo chat",1798682500+thread_count,[])
+            result(request, thread=dict(threads[key]))
+        elif method == "turn/start":
+            assert params["approvalPolicy"] == "never"
+            assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+            assert params.get("model") in (None, "gpt-6.2-sol", "gpt-6.2-astra")
+            if params.get("effort"):
+                options = next(model["supportedReasoningEfforts"] for model in models if model["model"] == params["model"])
+                assert params["effort"] in [choice["reasoningEffort"] for choice in options]
+            turn_count += 1
+            thread_id = params["threadId"]
+            prompt = params["input"][0]["text"]
+            thread = threads[thread_id]
+            if params.get("model"): thread["model"] = params["model"]
+            if params.get("effort"): thread["reasoningEffort"] = params["effort"]
+            if not thread["turns"]: thread["name"] = prompt[:70]
+            turn_id = f"demo-turn-{turn_count}"
+            active = (thread_id, turn_id)
+            item_id = f"demo-message-{turn_count}"
+            action_id = f"demo-command-{turn_count}"
+            turn_params = {"threadId": thread_id, "turnId": turn_id}
+            result(request, turn={"id": turn_id, "status": "inProgress"})
+            event("turn/started", threadId=thread_id, turn={"id": turn_id, "status": "inProgress"})
+            event("item/started", **turn_params, item={"id": action_id, "type": "commandExecution", "status": "inProgress"})
+
+            def finish():
+                global active
+                event("item/completed", **turn_params, item={"id": item_id, "type": "agentMessage", "text": answer})
+                event("turn/completed", threadId=thread_id, turn={"id": turn_id, "status": "completed"})
+                threads[thread_id]["turns"].append(turn_record(turn_id, prompt, answer))
+                active = None
+
+            if turn_count == 1:
+                answer = (
+                    "**Most edits only remeasure the lines they touch.**\n\n"
+                    "In `src/views/file_editor/element.rs`, LayoutCache can reuse the known widest line and update the affected wrap rows. "
+                    "If the widest line shrinks, recompute the maximum.\n\n"
+                    "**Regression check:** compare incremental and full layouts after each edit, "
+                    "including a wrapped multi-line paste.\n\n"
+                    "I haven't changed any files."
+                )
+            else:
+                answer = (
+                    "I'd test three cases: typing in an ordinary line, deleting characters from the "
+                    "widest line, and pasting across multiple wrapped lines. In each case, compare the "
+                    "incremental result against a fresh layout, not just the timing."
+                )
+            pending = [lambda: event(
+                "item/completed", **turn_params,
+                item={"id": action_id, "type": "commandExecution", "status": "completed", "exitCode": 0},
+            )]
+            words = answer.split(" ")
+            parts = [" ".join(words[i:i + 2]) + (" " if i + 2 < len(words) else "") for i in range(0, len(words), 2)]
+            pending.extend(lambda part=part: event("item/agentMessage/delta", **turn_params, itemId=item_id, delta=part) for part in parts)
+            pending.append(finish)
+        elif method == "turn/interrupt":
+            assert active == (params["threadId"], params["turnId"])
+            result(request)
+            pending.clear()
+            event("turn/completed", threadId=active[0], turn={"id": active[1], "status": "interrupted"})
+            active = None
+        elif method == "thread/unsubscribe":
+            result(request, status="unsubscribed")
+        elif method != "initialized":
+            send(id=request.get("id"), error={"code": -32601, "message": "Unexpected fixture request"})

@@ -693,7 +693,8 @@ async fn subagents_popover_orders_active_first_stays_above_composer_and_dismisse
                         conversation_id: Some(cid.into()),
                         role: role.into(),
                         agent_type: Some("research".into()),
-                        model: Some("Helium (High)".into()),
+                        model: Some("Helium".into()),
+                        reasoning: Some("High".into()),
                         detail: format!("Read-only cleanup audit for {role}"),
                         failed,
                     }])),
@@ -759,6 +760,11 @@ async fn subagents_popover_orders_active_first_stays_above_composer_and_dismisse
 
     // Active rows must appear above failed, completed, and stopped rows.
     let active_row = vcx.debug_bounds("agy-subagent-tc-act-2").unwrap();
+    let active_meta = vcx.debug_bounds("agy-subagent-meta-tc-act-2").unwrap();
+    assert!(
+        active_meta.left() >= card.left() && active_meta.right() <= card.right(),
+        "subagent model+reasoning chip {active_meta:?} should fit inside card {card:?}"
+    );
     let failed_row = vcx.debug_bounds("agy-subagent-tc-fail-1").unwrap();
     let done_row = vcx.debug_bounds("agy-subagent-tc-done-1").unwrap();
     assert!(
@@ -796,4 +802,277 @@ async fn subagents_popover_orders_active_first_stays_above_composer_and_dismisse
         short_card.left() >= px(0.0) && short_card.right() <= px(420.0),
         "{short_card:?}"
     );
+}
+
+#[gpui::test]
+async fn agy_elicitations_progress_separation_update_steps_and_subagent_output_work(
+    cx: &mut TestAppContext,
+) {
+    use crate::services::agy::protocol::{
+        PlanEntry, PlanStatus, SubagentStatus, SubagentStatusUpdate, ToolCallKind, ToolCallUpdate,
+    };
+    use crate::services::elicitation::{
+        ElicitationMode, ElicitationRequest, FormField, FormFieldKind, SelectOption,
+    };
+
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|w, cx| {
+        let mut pane = test_pane(w, cx);
+        pane.s.viewing_history = false;
+        let turn = ConversationTurn::new(1, "Audit AGY".into(), vec![]);
+        pane.s.active_turn_id = Some(1);
+        pane.s.turns.push(turn);
+        pane
+    });
+    vcx.simulate_resize(size(px(900.0), px(640.0)));
+    vcx.run_until_parked();
+
+    // 1. Mid-turn text before a work tool is promoted to Progress, while update_steps
+    //    (including a nameless completion delta) never adds a ghost tool row or demotes final text.
+    vcx.update_window_entity(&view, |v, _, cx| {
+        v.apply_session_update(
+            SessionUpdate::AgentMessageChunk("Checking source files...".into()),
+            cx,
+        );
+        v.apply_session_update(
+            SessionUpdate::ToolCall(ToolCallUpdate {
+                tool_call_id: "tc-read".into(),
+                name: "read_file".into(),
+                kind: ToolCallKind::Read,
+                title: "src/main.rs".into(),
+                status: ToolCallStatus::InProgress,
+                locations: vec!["src/main.rs".into()],
+                output_preview: None,
+                subagent_event: None,
+                subagent_conversation_id: None,
+                subagent_sync: None,
+                plan_steps: None,
+                edit_stat: None,
+                test_summary: None,
+            }),
+            cx,
+        );
+        v.apply_session_update(
+            SessionUpdate::AgentMessageChunk("Final verified answer.".into()),
+            cx,
+        );
+        v.apply_session_update(
+            SessionUpdate::ToolCall(ToolCallUpdate {
+                tool_call_id: "tc-plan".into(),
+                name: "update_steps".into(),
+                kind: ToolCallKind::Other,
+                title: "update_steps".into(),
+                status: ToolCallStatus::InProgress,
+                locations: vec![],
+                output_preview: None,
+                subagent_event: None,
+                subagent_conversation_id: None,
+                subagent_sync: None,
+                plan_steps: Some(vec![PlanEntry {
+                    content: "Finish audit".into(),
+                    status: PlanStatus::InProgress,
+                }]),
+                edit_stat: None,
+                test_summary: None,
+            }),
+            cx,
+        );
+        // Nameless completion delta for update_steps must NOT create a ghost tool row!
+        v.apply_session_update(
+            SessionUpdate::ToolCallDelta(ToolCallUpdate {
+                tool_call_id: "tc-plan".into(),
+                name: String::new(),
+                kind: ToolCallKind::Other,
+                title: "Tool call".into(),
+                status: ToolCallStatus::Completed,
+                locations: vec![],
+                output_preview: None,
+                subagent_event: None,
+                subagent_conversation_id: None,
+                subagent_sync: None,
+                plan_steps: None,
+                edit_stat: None,
+                test_summary: None,
+            }),
+            cx,
+        );
+        assert_eq!(v.s.turns[0].tool_calls.len(), 1);
+        assert_eq!(
+            v.s.turns[0].latest_progress(),
+            Some("Checking source files...")
+        );
+        assert_eq!(v.s.turns[0].assistant_text, "Final verified answer.");
+        assert_eq!(v.s.plan.len(), 1);
+
+        // 2. Subagent output captured and expandable in Subagents popover.
+        v.apply_session_update(
+            SessionUpdate::SubagentUpdate(SubagentStatusUpdate {
+                id: "sub-out-1".into(),
+                role: Some("Protocol Auditor".into()),
+                model: Some("Helium".into()),
+                reasoning: Some("Medium".into()),
+                detail: Some("Inspect ACP handlers".into()),
+                status: SubagentStatus::Completed,
+                output: Some("Found missing elicitation/create handler.".into()),
+            }),
+            cx,
+        );
+        v.s.popover = Some(RightPopover::Subagents);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    let sub_row = vcx.debug_bounds("agy-subagent-sub-out-1").unwrap();
+    vcx.simulate_click(sub_row.center(), Default::default());
+    vcx.run_until_parked();
+    let out_bounds = vcx.debug_bounds("agy-subagent-out-1").unwrap();
+    assert!(out_bounds.size.height > px(20.0), "{out_bounds:?}");
+    vcx.update_window_entity(&view, |v, _, cx| {
+        assert!(v.s.expanded_subagents.contains("sub-out-1"));
+        v.s.popover = None;
+        cx.notify();
+    });
+
+    // 3. Interactive elicitation request surfaces card, sets NeedsInput & needs_attention, and submits.
+    vcx.update_window_entity(&view, |v, w, cx| {
+        v.handle_agy_event(
+            AgyEvent::ElicitationRequested(ElicitationRequest {
+                request_id: serde_json::json!(55),
+                session_id: None,
+                elicitation_id: None,
+                title: "Choose mode".into(),
+                message: "Select how to apply changes".into(),
+                mode: ElicitationMode::Form {
+                    fields: vec![FormField {
+                        key: "mode".into(),
+                        label: "Mode".into(),
+                        description: None,
+                        required: true,
+                        kind: FormFieldKind::SingleSelect {
+                            options: vec![
+                                SelectOption {
+                                    value: "safe".into(),
+                                    label: "Safe".into(),
+                                    description: None,
+                                },
+                                SelectOption {
+                                    value: "fast".into(),
+                                    label: "Fast".into(),
+                                    description: None,
+                                },
+                            ],
+                            default: Some("safe".into()),
+                        },
+                    }],
+                },
+            }),
+            w,
+            cx,
+        );
+        assert!(v.needs_attention());
+        assert_eq!(v.s.turns[0].status, TurnStatus::NeedsInput);
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("agy-progress-1").is_none(),
+        "progress callout should not render"
+    );
+    let card = vcx.debug_bounds("agy-elicitation-0").unwrap();
+    let stream = vcx.debug_bounds("agy-stream").unwrap();
+    let composer = vcx.debug_bounds("agy-composer").unwrap();
+    assert!(
+        card.top() >= stream.bottom() - px(1.0) && card.bottom() <= composer.top() + px(1.0),
+        "question box {card:?} should be docked between stream {stream:?} and composer {composer:?}"
+    );
+    let submit = vcx.debug_bounds("agy-el-submit-0").unwrap();
+    vcx.simulate_click(submit.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update_window_entity(&view, |v, _, _| {
+        assert!(!v.needs_attention());
+        assert_eq!(v.s.turns[0].status, TurnStatus::Working);
+    });
+}
+
+#[gpui::test]
+async fn prompt_finished_settles_active_subagents_and_stops_tick_timer(cx: &mut TestAppContext) {
+    use crate::services::agy::protocol::{
+        SubagentEvent, SubagentSpawn, SubagentStatus, ToolCallKind,
+    };
+
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|w, cx| {
+        let mut pane = test_pane(w, cx);
+        pane.s.viewing_history = false;
+        pane.s.config_options.push(ConfigOption {
+            id: "thought_level".into(),
+            name: "Thinking".into(),
+            category: "thought_level".into(),
+            current_value: "high".into(),
+            options: vec![ConfigChoice {
+                value: "high".into(),
+                name: "High".into(),
+                description: None,
+            }],
+        });
+        let turn = ConversationTurn::new(1, "Fire subagents".into(), vec![]);
+        pane.s.active_turn_id = Some(1);
+        pane.s.turns.push(turn);
+        pane.s.popover = Some(RightPopover::Subagents);
+        pane
+    });
+    vcx.simulate_resize(size(px(900.0), px(640.0)));
+    vcx.run_until_parked();
+
+    vcx.update_window_entity(&view, |v, _, cx| {
+        v.apply_session_update(
+            SessionUpdate::ToolCall(crate::services::agy::protocol::ToolCallUpdate {
+                tool_call_id: "tc-alpha".into(),
+                name: "invoke_subagent".into(),
+                kind: ToolCallKind::Other,
+                title: "UI Test Worker Alpha".into(),
+                status: ToolCallStatus::Completed,
+                locations: vec![],
+                output_preview: None,
+                subagent_event: Some(SubagentEvent::Spawn(vec![SubagentSpawn {
+                    id: "tc-alpha".into(),
+                    conversation_id: Some("conv-alpha-1".into()),
+                    role: "UI Test Worker Alpha".into(),
+                    agent_type: Some("research".into()),
+                    model: None,
+                    reasoning: None,
+                    detail: "Reply immediately with: Subagent 1 ready".into(),
+                    failed: false,
+                }])),
+                subagent_conversation_id: Some("conv-alpha-1".into()),
+                subagent_sync: None,
+                plan_steps: None,
+                edit_stat: None,
+                test_summary: None,
+            }),
+            cx,
+        );
+        assert_eq!(v.s.active_subagent_count(), 1);
+        assert_eq!(v.s.subagents[0].model.as_deref(), Some("Model 0"));
+        assert_eq!(v.s.subagents[0].reasoning.as_deref(), Some("High"));
+        assert!(v.tick_task.is_some());
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("agy-subagent-meta-tc-alpha").is_some());
+
+    vcx.update_window_entity(&view, |v, w, cx| {
+        v.handle_agy_event(
+            AgyEvent::PromptFinished {
+                turn_id: 1,
+                stop_reason: "end_turn".into(),
+                usage: None,
+            },
+            w,
+            cx,
+        );
+        assert_eq!(v.s.active_subagent_count(), 0);
+        assert_eq!(v.s.subagents[0].status, SubagentStatus::Completed);
+        assert!(v.s.subagents[0].duration_secs.is_some());
+        assert!(v.tick_task.is_none());
+    });
 }

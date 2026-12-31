@@ -4,6 +4,8 @@ pub(crate) mod app_update;
 pub(crate) mod appearance;
 pub mod atomic_file;
 pub(crate) mod clipboard;
+pub(crate) mod codex;
+pub(crate) mod elicitation;
 pub(crate) mod file_operations;
 pub(crate) mod keymap;
 pub(crate) mod paths;

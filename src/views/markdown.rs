@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ::markdown::{
@@ -23,19 +24,74 @@ use gpui::{
 use gpui_component::highlighter::HighlightTheme;
 use url::Url;
 
-use super::state::{AgyState, CopyTarget, TableSort, TableSortDir};
-use super::{AgyPane, AgyPaneEvent};
 use crate::syntax::{self, DocumentHighlights};
 use crate::theme::{self, Appearance, terminal_manager as chrome};
+use crate::views::agy::state::{CopyTarget, TableSort, TableSortDir};
 use crate::views::controls::{FocusVisible, icon_svg, text_tooltip};
 
-pub(super) const BODY_FONT: &str = chrome::CHROME_FONT;
-pub(super) const BODY_SIZE: f32 = 14.0;
-pub(super) const LINE_HEIGHT: f32 = 23.0;
+pub(crate) const BODY_FONT: &str = chrome::CHROME_FONT;
+pub(crate) const BODY_SIZE: f32 = 14.0;
+pub(crate) const LINE_HEIGHT: f32 = 23.0;
 const THOUGHT_SIZE: f32 = 12.5;
 const THOUGHT_LINE_HEIGHT: f32 = 19.5;
 const STREAM_TABLE_FIT_PX: f32 = 796.0;
 const CODE_CACHE_CAPACITY: usize = 64;
+
+pub(crate) enum MarkdownLinkAction {
+    OpenUrl(String),
+    OpenWorkspaceFile(PathBuf),
+}
+
+pub(crate) fn resolve_markdown_link(
+    workspace: &Path,
+    destination: &str,
+) -> Result<MarkdownLinkAction, &'static str> {
+    let url = Url::parse(destination).or_else(|_| {
+        Url::from_directory_path(workspace)
+            .map_err(|_| ())?
+            .join(destination)
+            .map_err(|_| ())
+    });
+    match url {
+        Ok(url) if matches!(url.scheme(), "https" | "http") => {
+            Ok(MarkdownLinkAction::OpenUrl(url.into()))
+        }
+        Ok(url) if url.scheme() == "file" && url.host().is_none() => {
+            if let Ok(path) = url.to_file_path()
+                && path.starts_with(workspace)
+            {
+                Ok(MarkdownLinkAction::OpenWorkspaceFile(path))
+            } else {
+                Err("Open a file inside this workspace.")
+            }
+        }
+        _ => Err("This link cannot be opened here."),
+    }
+}
+
+pub(crate) trait MarkdownHost: 'static + Sized {
+    fn id_prefix(&self) -> &'static str;
+    fn active_copy(&self) -> Option<&CopyTarget>;
+    fn table_sort(&self, turn_id: u64, offset: usize) -> Option<TableSort>;
+    fn copy_text(&mut self, target: CopyTarget, text: String, cx: &mut Context<Self>);
+    fn cycle_table_sort(&mut self, turn_id: u64, offset: usize, col: usize, cx: &mut Context<Self>);
+    fn reset_table_sort(&mut self, turn_id: u64, offset: usize, cx: &mut Context<Self>);
+    fn open_markdown_link(&mut self, destination: &str, cx: &mut Context<Self>);
+
+    #[cfg(test)]
+    fn record_markdown_layout(
+        &self,
+        _cx: &App,
+        _turn_id: u64,
+        _offset: usize,
+        _styled: &StyledText,
+    ) {
+    }
+}
+
+fn md_id(prefix: &'static str, suffix: &'static str, num: u64) -> ElementId {
+    ElementId::Name(format!("{prefix}-{suffix}-{num}").into())
+}
 
 fn column() -> Div {
     div().w_full().min_w_0().flex_shrink_0().flex().flex_col()
@@ -43,7 +99,7 @@ fn column() -> Div {
 
 // Stretch the text itself to the column. An auto-sized row can measure unwrapped
 // text at its intrinsic width, even when the outer bubble has a maximum width.
-pub(super) fn prose() -> Div {
+pub(crate) fn prose() -> Div {
     div()
         .w_full()
         .min_w_0()
@@ -55,18 +111,18 @@ pub(super) fn prose() -> Div {
         .text_color(theme::bone())
 }
 
-pub(super) fn render_markdown(
+pub(crate) fn render_markdown<H: MarkdownHost>(
     turn_id: u64,
     markdown: &str,
-    state: &AgyState,
-    cx: &mut Context<AgyPane>,
+    host: &H,
+    cx: &mut Context<H>,
 ) -> Vec<AnyElement> {
     let Ok(Node::Root(root)) = to_mdast(markdown, &ParseOptions::gfm()) else {
         return vec![prose().child(markdown.to_owned()).into_any_element()];
     };
     let mut renderer = Renderer {
         turn_id,
-        state,
+        host,
         cx,
         thought_mode: false,
     };
@@ -75,17 +131,18 @@ pub(super) fn render_markdown(
 
 /// Render reasoning / thinking text with full GFM Markdown support in the same
 /// typographic ink family (`theme::ash()`) as the assistant response below.
-pub(super) fn render_thought_markdown(
+pub(crate) fn render_thought_markdown<H: MarkdownHost>(
     turn_id: u64,
     markdown: &str,
-    state: &AgyState,
-    cx: &mut Context<AgyPane>,
+    host: &H,
+    cx: &mut Context<H>,
 ) -> Div {
+    let prefix = host.id_prefix();
     let body = match to_mdast(markdown, &ParseOptions::gfm()) {
         Ok(Node::Root(root)) => {
             let mut renderer = Renderer {
                 turn_id,
-                state,
+                host,
                 cx,
                 thought_mode: true,
             };
@@ -101,7 +158,7 @@ pub(super) fn render_thought_markdown(
         ],
     };
     column()
-        .debug_selector(|| format!("agy-thought-{turn_id}"))
+        .debug_selector(move || format!("{prefix}-thought-{turn_id}"))
         .children(body)
 }
 
@@ -162,14 +219,14 @@ fn block_top_gap(prev: BlockKind, curr: BlockKind, depth: usize, thought: bool) 
     }
 }
 
-struct Renderer<'a, 'b> {
+struct Renderer<'a, 'b, H: MarkdownHost> {
     turn_id: u64,
-    state: &'a AgyState,
-    cx: &'a mut Context<'b, AgyPane>,
+    host: &'a H,
+    cx: &'a mut Context<'b, H>,
     thought_mode: bool,
 }
 
-impl Renderer<'_, '_> {
+impl<H: MarkdownHost> Renderer<'_, '_, H> {
     fn base_prose(&self, muted: bool) -> Div {
         let mut el = prose();
         if self.thought_mode {
@@ -206,8 +263,10 @@ impl Renderer<'_, '_> {
                         let text = self.inline(&p.children, offset, lead_title, muted, false);
                         let mut el = self.base_prose(muted);
                         if !self.thought_mode {
-                            el = el.debug_selector(|| {
-                                format!("agy-paragraph-{}-{offset}", self.turn_id)
+                            let prefix = self.host.id_prefix();
+                            let turn_id = self.turn_id;
+                            el = el.debug_selector(move || {
+                                format!("{prefix}-paragraph-{turn_id}-{offset}")
                             });
                         }
                         el.when(top_gap > 0.0, |el| el.mt(px(top_gap)))
@@ -407,18 +466,19 @@ impl Renderer<'_, '_> {
         let line_count = code.lines().count().max(1);
         let show_line_numbers = line_count >= 3 && !is_diff;
         let copy_target = CopyTarget::CodeBlock(self.turn_id, offset);
-        let is_copied = self.state.active_copy.as_ref() == Some(&copy_target);
+        let is_copied = self.host.active_copy() == Some(&copy_target);
         let pane = self.cx.weak_entity();
-        let copy_id: ElementId = (
-            "agy-code-copy",
+        let prefix = self.host.id_prefix();
+        let copy_id = md_id(
+            prefix,
+            "code-copy",
             self.turn_id.wrapping_mul(1009) + offset as u64,
-        )
-            .into();
-        let scroll_id: ElementId = (
-            "agy-code-scroll",
+        );
+        let scroll_id = md_id(
+            prefix,
+            "code-scroll",
             self.turn_id.wrapping_mul(1009) + offset as u64,
-        )
-            .into();
+        );
 
         let body: AnyElement = if is_diff {
             let lines: Vec<AnyElement> = code
@@ -637,16 +697,17 @@ impl Renderer<'_, '_> {
         if model.cols == 0 {
             return div().into_any_element();
         }
-        let sort = self.state.table_sorts.get(&(self.turn_id, offset)).copied();
+        let sort = self.host.table_sort(self.turn_id, offset);
         let row_order = model.sorted_row_indices(sort);
         let sizing = model.compute_column_sizing();
         let md_target = CopyTarget::TableMarkdown(self.turn_id, offset);
         let csv_target = CopyTarget::TableCsv(self.turn_id, offset);
-        let copied_md = self.state.active_copy.as_ref() == Some(&md_target);
-        let copied_csv = self.state.active_copy.as_ref() == Some(&csv_target);
+        let copied_md = self.host.active_copy() == Some(&md_target);
+        let copied_csv = self.host.active_copy() == Some(&csv_target);
         let md_export = model.to_markdown(&row_order);
         let csv_export = model.to_csv(&row_order);
         let turn_id = self.turn_id;
+        let prefix = self.host.id_prefix();
         let pane_md = self.cx.weak_entity();
         let pane_csv = self.cx.weak_entity();
         let pane_reset = self.cx.weak_entity();
@@ -710,7 +771,7 @@ impl Renderer<'_, '_> {
                         )
                         .child(
                             div()
-                                .id(("agy-tbl-reset", base_id))
+                                .id(md_id(prefix, "tbl-reset", base_id))
                                 .px(px(5.0))
                                 .py(px(1.0))
                                 .rounded(px(4.0))
@@ -720,8 +781,7 @@ impl Renderer<'_, '_> {
                                 .hover(|s| s.bg(theme::panel_hover()).text_color(theme::bone()))
                                 .on_click(move |_, _, cx| {
                                     let _ = pane_reset.update(cx, |v, cx| {
-                                        v.s.table_sorts.remove(&(turn_id, offset));
-                                        cx.notify();
+                                        v.reset_table_sort(turn_id, offset, cx);
                                     });
                                 })
                                 .child("Reset"),
@@ -735,7 +795,7 @@ impl Renderer<'_, '_> {
                     .items_center()
                     .gap(px(2.0))
                     .child(table_copy_btn(
-                        ("agy-tbl-md", base_id),
+                        md_id(prefix, "tbl-md", base_id),
                         if copied_md { "Copied" } else { "MD" },
                         copied_md,
                         "Copy table as Markdown",
@@ -746,7 +806,7 @@ impl Renderer<'_, '_> {
                         },
                     ))
                     .child(table_copy_btn(
-                        ("agy-tbl-csv", base_id),
+                        md_id(prefix, "tbl-csv", base_id),
                         if copied_csv { "Copied" } else { "CSV" },
                         copied_csv,
                         "Copy table as CSV",
@@ -779,8 +839,14 @@ impl Renderer<'_, '_> {
                 };
                 let pane_sort = self.cx.weak_entity();
                 let mut cell = div()
-                    .id(("agy-tbl-hdr", base_id.wrapping_mul(31) + col_idx as u64))
-                    .debug_selector(move || format!("agy-table-hdr-{turn_id}-{offset}-{col_idx}"))
+                    .id(md_id(
+                        prefix,
+                        "tbl-hdr",
+                        base_id.wrapping_mul(31) + col_idx as u64,
+                    ))
+                    .debug_selector(move || {
+                        format!("{prefix}-table-hdr-{turn_id}-{offset}-{col_idx}")
+                    })
                     .tab_index(0)
                     .cursor_pointer()
                     .min_w_0()
@@ -806,8 +872,7 @@ impl Renderer<'_, '_> {
                     .tooltip(text_tooltip("Sort column"))
                     .on_click(move |_, _, cx| {
                         let _ = pane_sort.update(cx, |v, cx| {
-                            v.s.cycle_table_sort(turn_id, offset, col_idx);
-                            cx.notify();
+                            v.cycle_table_sort(turn_id, offset, col_idx, cx);
                         });
                     });
                 cell = apply_col_width(cell, &sizing, col_idx);
@@ -905,7 +970,11 @@ impl Renderer<'_, '_> {
                     .collect();
 
                 div()
-                    .id(("agy-tbl-row", base_id.wrapping_mul(97) + visual_idx as u64))
+                    .id(md_id(
+                        prefix,
+                        "tbl-row",
+                        base_id.wrapping_mul(97) + visual_idx as u64,
+                    ))
                     .w_full()
                     .flex()
                     .when(is_zebra, |el| el.bg(theme::tint(theme::canvas(), 0.32)))
@@ -930,7 +999,7 @@ impl Renderer<'_, '_> {
 
         let grid_container: AnyElement = if sizing.needs_hscroll {
             div()
-                .id(("agy-tbl-scroll", base_id))
+                .id(md_id(prefix, "tbl-scroll", base_id))
                 .w_full()
                 .min_w_0()
                 .overflow_x_scroll()
@@ -941,7 +1010,7 @@ impl Renderer<'_, '_> {
         };
 
         column()
-            .debug_selector(move || format!("agy-table-{turn_id}-{offset}"))
+            .debug_selector(move || format!("{prefix}-table-{turn_id}-{offset}"))
             .when(top_gap > 0.0, |el| el.mt(px(top_gap)))
             .rounded(px(10.0))
             .bg(theme::floor())
@@ -1026,9 +1095,11 @@ impl Renderer<'_, '_> {
         let styled = StyledText::new(plain.clone()).with_runs(parsed.runs);
         #[cfg(test)]
         if !self.thought_mode {
-            super::tests::record_layout(self.cx, self.turn_id, Some(offset), &styled);
+            self.host
+                .record_markdown_layout(self.cx, self.turn_id, offset, &styled);
         }
         let layout = styled.layout().clone();
+        let prefix = self.host.id_prefix();
         let text_el = if parsed.links.is_empty() {
             styled.into_any_element()
         } else {
@@ -1037,7 +1108,7 @@ impl Renderer<'_, '_> {
             InteractiveText::new(
                 (
                     SharedString::from(format!(
-                        "agy-link-{}-{}",
+                        "{prefix}-link-{}-{}",
                         self.turn_id, self.thought_mode as u8
                     )),
                     offset,
@@ -1046,32 +1117,7 @@ impl Renderer<'_, '_> {
             )
             .on_click(ranges, move |i, _, cx| {
                 let _ = pane.update(cx, |view, cx| {
-                    let url = Url::parse(&destinations[i]).or_else(|_| {
-                        Url::from_directory_path(&view.workspace)
-                            .map_err(|_| ())?
-                            .join(&destinations[i])
-                            .map_err(|_| ())
-                    });
-                    match url {
-                        Ok(url) if matches!(url.scheme(), "https" | "http") => {
-                            cx.open_url(url.as_str())
-                        }
-                        Ok(url) if url.scheme() == "file" && url.host().is_none() => {
-                            if let Ok(path) = url.to_file_path()
-                                && path.starts_with(&view.workspace)
-                            {
-                                cx.emit(AgyPaneEvent::OpenFile(path));
-                            } else {
-                                view.s.banner_notice =
-                                    Some("Open a file inside this workspace.".into());
-                                cx.notify();
-                            }
-                        }
-                        _ => {
-                            view.s.banner_notice = Some("This link cannot be opened here.".into());
-                            cx.notify();
-                        }
-                    }
+                    view.open_markdown_link(&destinations[i], cx);
                 });
             })
             .into_any_element()

@@ -23,6 +23,7 @@ use super::controls::{
 };
 use super::{
     agy::{AgyPane, AgyPaneEvent},
+    codex::{self, CodexPane, CodexPaneEvent},
     file_editor::{FileEditor, FileEditorEvent},
     image_viewer::{ImageViewer, ImageViewerEvent},
     terminal_manager::attention_mark,
@@ -454,6 +455,7 @@ impl FileTab {
 enum TabContent {
     Terminal(Entity<TerminalSession>),
     Agy(Entity<AgyPane>),
+    Codex(Entity<CodexPane>),
     File {
         path: PathBuf,
         path_display: SharedString,
@@ -491,6 +493,7 @@ impl TabContent {
         match self {
             Self::Terminal(s) => s.clone().into(),
             Self::Agy(p) => p.clone().into(),
+            Self::Codex(p) => p.clone().into(),
             Self::File { tab, .. } => dispatch_file_tab!(tab, v => v.clone().into()),
             Self::Diff { view, .. } => view.clone().into(),
         }
@@ -635,8 +638,14 @@ impl TerminalView {
         }
         self.git_branch = branch.clone();
         for tab in &self.tabs {
-            if let Some(agy) = tab.content.agy() {
-                agy.update(cx, |p, cx| p.set_git_branch(branch.clone(), cx));
+            match &tab.content {
+                TabContent::Agy(agy) => {
+                    agy.update(cx, |p, cx| p.set_git_branch(branch.clone(), cx));
+                }
+                TabContent::Codex(codex) => {
+                    codex.update(cx, |p, cx| p.set_git_branch(branch.clone(), cx));
+                }
+                _ => {}
             }
         }
     }
@@ -652,6 +661,7 @@ impl TerminalView {
                     cx.notify();
                 }),
                 TabContent::Agy(p) => p.update(cx, |_, cx| cx.notify()),
+                TabContent::Codex(p) => p.update(cx, |_, cx| cx.notify()),
                 TabContent::File { tab, .. } => {
                     dispatch_file_tab!(tab, v => v.update(cx, |_, cx| cx.notify()))
                 }
@@ -738,6 +748,7 @@ impl TerminalView {
         match self.tabs.get(self.active).map(|t| &t.content) {
             Some(TabContent::Terminal(s)) => w.focus(&s.read(cx).focus_handle),
             Some(TabContent::Agy(p)) => p.update(cx, |p, cx| p.focus(w, cx)),
+            Some(TabContent::Codex(p)) => p.update(cx, |p, cx| p.focus(w, cx)),
             Some(TabContent::File { tab, .. }) => {
                 dispatch_file_tab!(tab, v => v.update(cx, |v, cx| v.focus(w, cx)))
             }
@@ -749,11 +760,11 @@ impl TerminalView {
     pub(crate) fn has_running_sessions(&self, cx: &gpui::App) -> bool {
         self.terminals()
             .any(|(_, s)| s.read(cx).status.is_running())
-            || self
-                .tabs
-                .iter()
-                .filter_map(|t| t.content.agy())
-                .any(|p| p.read(cx).is_working())
+            || self.tabs.iter().any(|tab| match &tab.content {
+                TabContent::Agy(p) => p.read(cx).is_working(),
+                TabContent::Codex(p) => p.read(cx).is_working(),
+                _ => false,
+            })
     }
 
     pub(crate) fn terminal_summary(&self, cx: &gpui::App) -> TerminalSummary {
@@ -1115,6 +1126,26 @@ impl TerminalView {
         self.select_tab(id, w, cx);
     }
 
+    fn add_codex_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        let branch = self.git_branch.clone();
+        let pane = cx.new(|cx| CodexPane::new(workspace, branch, w, cx));
+        let sub = cx.subscribe_in(&pane, w, |v, _, ev: &CodexPaneEvent, w, cx| match ev {
+            CodexPaneEvent::OpenFile(path) => v.open_file(path.clone(), w, cx),
+            CodexPaneEvent::MetadataChanged => {
+                cx.emit(TerminalPanelEvent::ContentChanged);
+                cx.notify();
+            }
+        });
+        let id = self.next_tab_id();
+        self.tabs.push(WorkspaceTab {
+            id,
+            content: TabContent::Codex(pane),
+            _sub: sub,
+        });
+        self.select_tab(id, w, cx);
+    }
+
     fn select_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
             return false;
@@ -1197,6 +1228,19 @@ impl TerminalView {
                 working,
                 "Close this Antigravity tab?",
                 "Antigravity is still running a task in this tab and will stop.",
+                "Close tab",
+                w,
+                cx,
+                move |v, w, cx| v.remove_tab(id, w, cx),
+            );
+            return;
+        }
+        if let TabContent::Codex(pane) = &tab.content {
+            let working = pane.read(cx).is_working();
+            self.confirm_if(
+                working,
+                "Close this Codex tab?",
+                "The active Codex turn will stop.",
                 "Close tab",
                 w,
                 cx,
@@ -1347,15 +1391,21 @@ impl TerminalView {
             self.close_tab(dirty_id, w, cx);
             return;
         }
-        let running = self
-            .terminals()
-            .any(|(id, s)| id != keep_id && s.read(cx).status.is_running());
+        let running = self.tabs.iter().any(|tab| {
+            tab.id != keep_id
+                && match &tab.content {
+                    TabContent::Terminal(session) => session.read(cx).status.is_running(),
+                    TabContent::Agy(pane) => pane.read(cx).is_working(),
+                    TabContent::Codex(pane) => pane.read(cx).is_working(),
+                    _ => false,
+                }
+        });
         let n = self.tabs.len() - 1;
         let title = format!("Close {n} other tab{}?", if n == 1 { "" } else { "s" });
         self.confirm_if(
             running,
             &title,
-            "Running shells and commands in those tabs will stop.",
+            "Running shells and agent turns in those tabs will stop.",
             "Close other tabs",
             w,
             cx,
@@ -1859,6 +1909,7 @@ impl TerminalView {
 enum TabMenuKind {
     Terminal,
     Agy,
+    Codex,
     File(PathBuf),
     Diff,
 }
@@ -1867,6 +1918,7 @@ enum TabMenuKind {
 pub(super) enum TabTooltip {
     Terminal(SharedString, SharedString, bool),
     Agy(SharedString, bool, bool),
+    Codex(SharedString, bool, bool),
     File(SharedString),
     Diff(SharedString),
 }
@@ -1884,11 +1936,21 @@ impl TabTooltip {
             }
             Self::Agy(title, working, attention) => {
                 let status = if *attention {
-                    "Needs approval"
+                    "Needs attention"
                 } else if *working {
                     "Working"
                 } else {
                     "Antigravity"
+                };
+                format!("{title} · {status}")
+            }
+            Self::Codex(title, working, attention) => {
+                let status = if *attention {
+                    "Needs attention"
+                } else if *working {
+                    "Working"
+                } else {
+                    "Codex"
                 };
                 format!("{title} · {status}")
             }
@@ -2001,22 +2063,25 @@ impl Render for TerminalView {
                             }
                             "up" => {
                                 cx.stop_propagation();
-                                v.new_tab_menu_selected = 0;
+                                let first = usize::from(!can_add);
+                                v.new_tab_menu_selected =
+                                    v.new_tab_menu_selected.saturating_sub(1).max(first);
                                 cx.notify();
                             }
                             "down" => {
                                 cx.stop_propagation();
-                                v.new_tab_menu_selected = 1;
+                                v.new_tab_menu_selected = (v.new_tab_menu_selected + 1).min(2);
                                 cx.notify();
                             }
                             "enter" => {
                                 cx.stop_propagation();
                                 let pick = v.new_tab_menu_selected;
                                 v.set_dropdown_open(DropdownKind::NewTabMenu, false, w, cx);
-                                if pick == 0 && can_add {
-                                    v.add_tab(w, cx);
-                                } else if pick == 1 {
-                                    v.add_agy_tab(w, cx);
+                                match pick {
+                                    0 if can_add => v.add_tab(w, cx),
+                                    1 => v.add_agy_tab(w, cx),
+                                    2 => v.add_codex_tab(w, cx),
+                                    _ => {}
                                 }
                             }
                             _ => {}
@@ -2064,6 +2129,26 @@ impl Render for TerminalView {
                                     .child(
                                         div().flex_1().min_w_0().truncate().child("Antigravity"),
                                     ),
+                            ),
+                    )
+                    .child(
+                        option_row("new-tab-codex", selected == 2)
+                            .debug_selector(|| "new-tab-codex".into())
+                            .w_full()
+                            .px(px(8.0))
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.set_dropdown_open(DropdownKind::NewTabMenu, false, w, cx);
+                                v.add_codex_tab(w, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon_svg(codex::ICON, 14.0, theme::focus()))
+                                    .child(div().flex_1().min_w_0().truncate().child("Codex")),
                             ),
                     );
                 let popup = anchored()
@@ -2164,6 +2249,21 @@ impl TerminalView {
                     badge,
                     attention,
                     TabMenuKind::Agy,
+                )
+            }
+            TabContent::Codex(pane) => {
+                let p = pane.read(cx);
+                let label = p.title();
+                let working = p.is_working();
+                let attention = p.needs_attention();
+                let tip = TabTooltip::Codex(label.clone(), working, attention);
+                (
+                    label,
+                    tip,
+                    codex::ICON,
+                    working.then_some((SharedString::new_static("●"), theme::modified())),
+                    attention,
+                    TabMenuKind::Codex,
                 )
             }
             TabContent::File {
@@ -2395,6 +2495,26 @@ fn tab_context_menu(
                             && let Some(pane) = tab.content.agy().cloned()
                         {
                             pane.update(cx, |p, cx| p.start_new_chat(w, cx));
+                        }
+                    },
+                ))
+                .separator();
+        }
+        TabMenuKind::Codex => {
+            menu = menu
+                .item(deferred_menu_item(
+                    "New chat",
+                    None,
+                    owner,
+                    move |v, w, cx| {
+                        if let Some(TabContent::Codex(pane)) = v
+                            .tabs
+                            .iter()
+                            .find(|tab| tab.id == id)
+                            .map(|tab| &tab.content)
+                        {
+                            let pane = pane.clone();
+                            pane.update(cx, |p, cx| p.new_chat(w, cx));
                         }
                     },
                 ))

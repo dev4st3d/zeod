@@ -32,6 +32,7 @@ icons!(
     "chevron-up.svg",
     "circle-x.svg",
     "close.svg",
+    "codex.svg",
     "cog.svg",
     "collapse-all.svg",
     "copy.svg",

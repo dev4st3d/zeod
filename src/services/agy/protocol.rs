@@ -229,10 +229,10 @@ impl SubagentStatus {
 
     pub(crate) const fn section_title(self) -> &'static str {
         match self {
-            Self::Active => "ACTIVE",
-            Self::Failed => "FAILED",
-            Self::Completed => "COMPLETED",
-            Self::Stopped => "STOPPED",
+            Self::Active => "Active",
+            Self::Failed => "Failed",
+            Self::Completed => "Completed",
+            Self::Stopped => "Stopped",
         }
     }
 }
@@ -244,6 +244,7 @@ pub(crate) struct SubagentSpawn {
     pub(crate) role: String,
     pub(crate) agent_type: Option<String>,
     pub(crate) model: Option<String>,
+    pub(crate) reasoning: Option<String>,
     pub(crate) detail: String,
     pub(crate) failed: bool,
 }
@@ -260,8 +261,14 @@ pub(crate) enum SubagentEvent {
     StopIds(Vec<String>),
     StopAll,
     SyncStates(SubagentSync),
-    MessageSent { recipient: String },
-    ModelChanged { name: String, model: String },
+    MessageSent {
+        recipient: String,
+    },
+    ModelChanged {
+        name: String,
+        model: String,
+        reasoning: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -335,17 +342,36 @@ pub(crate) struct SessionOpened {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubagentStatusUpdate {
+    pub(crate) id: String,
+    pub(crate) role: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) reasoning: Option<String>,
+    pub(crate) detail: Option<String>,
+    pub(crate) status: SubagentStatus,
+    pub(crate) output: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SessionUpdate {
     UserMessageChunk(String),
     AgentThoughtChunk(String),
+    AgentProgressChunk(String),
     AgentMessageChunk(String),
     ToolCall(ToolCallUpdate),
     ToolCallDelta(ToolCallUpdate),
-    Plan(Vec<PlanEntry>),
+    Plan {
+        explanation: Option<String>,
+        entries: Vec<PlanEntry>,
+    },
+    SubagentUpdate(SubagentStatusUpdate),
+    Notice(String),
     AvailableCommands(Vec<SlashCommandInfo>),
     ConfigOptions(Vec<ConfigOption>),
     CurrentMode(String),
-    SessionInfo { title: Option<String> },
+    SessionInfo {
+        title: Option<String>,
+    },
     Usage(UsageInfo),
 }
 
@@ -738,18 +764,41 @@ pub(crate) fn parse_session_update(
         }
         "agent_message_chunk" => {
             let text = extract_chunk_text(update)?;
-            SessionUpdate::AgentMessageChunk(text)
+            let phase = update
+                .get("phase")
+                .or_else(|| update.get("_meta").and_then(|m| m.get("phase")))
+                .or_else(|| update.get("content").and_then(|c| c.get("phase")))
+                .and_then(Value::as_str);
+            if phase == Some("commentary") {
+                SessionUpdate::AgentProgressChunk(text)
+            } else {
+                SessionUpdate::AgentMessageChunk(text)
+            }
         }
         "tool_call" => SessionUpdate::ToolCall(parse_tool_call(update, workspace)?),
         "tool_call_update" => SessionUpdate::ToolCallDelta(parse_tool_call(update, workspace)?),
-        "plan" => {
+        "plan" | "plan_update" => {
+            let explanation = update
+                .get("explanation")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let entries = update
                 .get("entries")
+                .or_else(|| update.get("steps"))
+                .or_else(|| update.get("plan"))
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|e| {
-                            let content = e.get("content")?.as_str()?.trim().to_owned();
+                            let content = e
+                                .get("content")
+                                .or_else(|| e.get("title"))
+                                .or_else(|| e.get("step"))?
+                                .as_str()?
+                                .trim()
+                                .to_owned();
                             if content.is_empty() {
                                 return None;
                             }
@@ -763,7 +812,33 @@ pub(crate) fn parse_session_update(
                         .collect()
                 })
                 .unwrap_or_default();
-            SessionUpdate::Plan(entries)
+            SessionUpdate::Plan {
+                explanation,
+                entries,
+            }
+        }
+        "plan_removed" => SessionUpdate::Plan {
+            explanation: None,
+            entries: Vec::new(),
+        },
+        "subagent_update" => {
+            SessionUpdate::SubagentUpdate(parse_subagent_update(update, workspace)?)
+        }
+        "notice" => {
+            let text = update
+                .get("message")
+                .or_else(|| update.get("text"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    update
+                        .get("content")
+                        .and_then(|c| c.get("text"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            SessionUpdate::Notice(text)
         }
         "available_commands_update" => {
             let cmds = update
@@ -903,14 +978,20 @@ fn parse_tool_call(update: &Value, workspace: &Path) -> Option<ToolCallUpdate> {
     } else {
         None
     };
-    let plan_steps = if name == "update_steps" {
+    let plan_steps = if name == "update_steps" || name.is_empty() {
         args.and_then(|a| a.get("steps"))
             .and_then(Value::as_array)
             .map(|steps| {
                 steps
                     .iter()
                     .filter_map(|s| {
-                        let content = s.get("title")?.as_str()?.trim().to_owned();
+                        let content = s
+                            .get("title")
+                            .or_else(|| s.get("content"))
+                            .or_else(|| s.get("step"))?
+                            .as_str()?
+                            .trim()
+                            .to_owned();
                         if content.is_empty() {
                             return None;
                         }
@@ -924,8 +1005,9 @@ fn parse_tool_call(update: &Value, workspace: &Path) -> Option<ToolCallUpdate> {
                             status: st,
                         })
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
             })
+            .filter(|v| !v.is_empty() || name == "update_steps")
     } else {
         None
     };
@@ -990,10 +1072,11 @@ fn parse_invoke_subagent(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&role))
         .map(str::to_owned);
-    let model = args
-        .and_then(|a| a.get("Model").or_else(|| a.get("model")))
-        .and_then(Value::as_str)
-        .and_then(format_subagent_model);
+    let (model, reasoning) = parse_subagent_model_and_reasoning(
+        args.and_then(|a| a.get("Model").or_else(|| a.get("model")))
+            .and_then(Value::as_str),
+        extract_reasoning_field(args),
+    );
     let detail = args
         .and_then(|a| {
             a.get("Prompt")
@@ -1009,6 +1092,7 @@ fn parse_invoke_subagent(
         role,
         agent_type,
         model,
+        reasoning,
         detail,
         failed: status == ToolCallStatus::Failed,
     }]))
@@ -1077,10 +1161,11 @@ fn parse_swarm_event(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("worker");
-        let model = args
-            .and_then(|a| a.get("model"))
-            .and_then(Value::as_str)
-            .and_then(format_subagent_model);
+        let (model, reasoning) = parse_subagent_model_and_reasoning(
+            args.and_then(|a| a.get("model").or_else(|| a.get("Model")))
+                .and_then(Value::as_str),
+            extract_reasoning_field(args),
+        );
         let brief = args
             .and_then(|a| a.get("brief"))
             .and_then(Value::as_str)
@@ -1114,6 +1199,7 @@ fn parse_swarm_event(
                     role: worker_name,
                     agent_type: Some("swarm".into()),
                     model: model.clone(),
+                    reasoning: reasoning.clone(),
                     detail,
                     failed,
                 });
@@ -1129,6 +1215,7 @@ fn parse_swarm_event(
                     role: worker_name,
                     agent_type: Some("swarm".into()),
                     model: model.clone(),
+                    reasoning: reasoning.clone(),
                     detail: brief.clone(),
                     failed,
                 });
@@ -1141,6 +1228,7 @@ fn parse_swarm_event(
                 role: base.to_owned(),
                 agent_type: Some("swarm".into()),
                 model,
+                reasoning,
                 detail: brief,
                 failed,
             }]
@@ -1172,34 +1260,141 @@ fn parse_swarm_event(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
-        let model = args
-            .and_then(|a| a.get("model"))
-            .and_then(Value::as_str)
-            .and_then(format_subagent_model)?;
+        let (model, reasoning) = parse_subagent_model_and_reasoning(
+            args.and_then(|a| a.get("model").or_else(|| a.get("Model")))
+                .and_then(Value::as_str),
+            extract_reasoning_field(args),
+        );
+        let model = model?;
         return Some(SubagentEvent::ModelChanged {
             name: target.to_owned(),
             model,
+            reasoning,
         });
     }
     None
 }
 
-pub(crate) fn format_subagent_model(raw: &str) -> Option<String> {
+fn extract_reasoning_field(obj: Option<&Value>) -> Option<&str> {
+    let obj = obj?;
+    for key in [
+        "Reasoning",
+        "reasoning",
+        "ReasoningEffort",
+        "reasoningEffort",
+        "ThoughtLevel",
+        "thoughtLevel",
+        "Effort",
+        "effort",
+    ] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn parse_known_reasoning_tag(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("inherit") {
+    if trimmed.is_empty() || !trimmed.is_ascii() {
         return None;
     }
-    let formatted = match trimmed {
+    match trimmed.to_ascii_lowercase().as_str() {
+        "xhigh" | "extra high" | "extra_high" | "extra-high" => Some("XHigh".into()),
+        "high" => Some("High".into()),
+        "medium" | "med" => Some("Medium".into()),
+        "low" => Some("Low".into()),
+        "minimal" | "min" => Some("Minimal".into()),
+        "max" => Some("Max".into()),
+        "none" | "off" => Some("Off".into()),
+        "thinking" | "extended" => Some("Thinking".into()),
+        _ => None,
+    }
+}
+
+pub(crate) fn normalize_reasoning_label(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("inherit")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        return None;
+    }
+    if let Some(known) = parse_known_reasoning_tag(trimmed) {
+        return Some(known);
+    }
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if first.is_ascii_lowercase() && trimmed.chars().all(|c| !c.is_ascii_uppercase()) {
+        let mut out = String::with_capacity(trimmed.len());
+        out.push(first.to_ascii_uppercase());
+        out.push_str(chars.as_str());
+        Some(out)
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Normalize a raw subagent model identifier and optional reasoning effort into
+/// concise `(model_name, reasoning_level)` display labels.
+pub(crate) fn parse_subagent_model_and_reasoning(
+    raw_model: Option<&str>,
+    raw_reasoning: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let mut reasoning = raw_reasoning.and_then(normalize_reasoning_label);
+    let Some(trimmed) = raw_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("inherit"))
+    else {
+        return (None, reasoning);
+    };
+
+    let mut base = trimmed;
+    if let Some(no_close) = base.strip_suffix(')')
+        && let Some((head, inside)) = no_close.rsplit_once('(')
+        && let Some(tag) = parse_known_reasoning_tag(inside)
+    {
+        let head = head.trim();
+        if !head.is_empty() {
+            base = head;
+            if reasoning.is_none() {
+                reasoning = Some(tag);
+            }
+        }
+    } else if let Some((head, tail)) = base.rsplit_once(" · ")
+        && let Some(tag) = parse_known_reasoning_tag(tail)
+    {
+        let head = head.trim();
+        if !head.is_empty() {
+            base = head;
+            if reasoning.is_none() {
+                reasoning = Some(tag);
+            }
+        }
+    }
+
+    let formatted = match base {
         "flash_lite" => "Flash Lite".to_owned(),
         "flash" => "Flash".to_owned(),
         "pro" => "Pro".to_owned(),
-        other => other
-            .strip_prefix("Gemini ")
-            .unwrap_or(other)
-            .trim()
-            .to_owned(),
+        other => match other.strip_prefix("Gemini ") {
+            Some(rest)
+                if rest
+                    .trim()
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| !b.is_ascii_digit()) =>
+            {
+                rest.trim().to_owned()
+            }
+            _ => other.trim().to_owned(),
+        },
     };
-    (!formatted.is_empty()).then_some(formatted)
+    let model = (!formatted.is_empty()).then_some(formatted);
+    (model, reasoning)
 }
 
 fn clean_subagent_detail(raw: &str, workspace: &Path) -> String {
@@ -1668,35 +1863,175 @@ fn format_tool_title(
     }
 }
 
+fn parse_subagent_update(update: &Value, workspace: &Path) -> Option<SubagentStatusUpdate> {
+    let id = update
+        .get("subagentSessionId")
+        .or_else(|| update.get("subagentId"))
+        .or_else(|| update.get("conversationId"))
+        .or_else(|| update.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let role = update
+        .get("title")
+        .or_else(|| update.get("role"))
+        .or_else(|| update.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let (model, reasoning) = parse_subagent_model_and_reasoning(
+        update.get("model").and_then(Value::as_str),
+        extract_reasoning_field(Some(update)),
+    );
+    let detail = update
+        .get("description")
+        .or_else(|| update.get("detail"))
+        .or_else(|| update.get("prompt"))
+        .and_then(Value::as_str)
+        .map(|s| clean_subagent_detail(s, workspace))
+        .filter(|s| !s.is_empty());
+    let status = update
+        .get("status")
+        .or_else(|| update.get("state"))
+        .and_then(Value::as_str)
+        .and_then(parse_subagent_status_word)
+        .unwrap_or(SubagentStatus::Active);
+    let output = update
+        .get("output")
+        .or_else(|| update.get("message"))
+        .or_else(|| update.get("result"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_block(s, 4000));
+    Some(SubagentStatusUpdate {
+        id,
+        role,
+        model,
+        reasoning,
+        detail,
+        status,
+        output,
+    })
+}
+
 fn extract_tool_detail(update: &Value) -> Option<String> {
-    let args = update.get("args").or_else(|| update.get("rawInput"))?;
-    if let Some(cmd) = args
-        .get("CommandLine")
-        .or_else(|| args.get("command"))
-        .and_then(Value::as_str)
-    {
-        return Some(cmd.to_owned());
+    if let Some(args) = update.get("args").or_else(|| update.get("rawInput")) {
+        if let Some(cmd) = args
+            .get("CommandLine")
+            .or_else(|| args.get("command"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(truncate_block(cmd, 800));
+        }
+        if let Some(path) = args
+            .get("Path")
+            .or_else(|| args.get("path"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            if let Some(edits) = args.get("Edits").and_then(Value::as_array) {
+                return Some(format!("{path} ({} edit(s))", edits.len()));
+            }
+            return Some(path.to_owned());
+        }
+        if let Some(url) = args
+            .get("url")
+            .or_else(|| args.get("uri"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(url.to_owned());
+        }
+        if let Some(query) = args
+            .get("query")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(query.to_owned());
+        }
+        if let Some(prompt) = args
+            .get("Prompt")
+            .or_else(|| args.get("prompt"))
+            .or_else(|| args.get("brief"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(truncate_block(prompt, 400));
+        }
+        if let Some(obj) = args.as_object() {
+            let mut lines = Vec::new();
+            for (k, v) in obj.iter().take(4) {
+                let summary = match v {
+                    Value::String(s) if !s.trim().is_empty() => truncate_line(s, 90),
+                    Value::Bool(b) => b.to_string(),
+                    Value::Number(n) => n.to_string(),
+                    _ => continue,
+                };
+                lines.push(format!("{k}: {summary}"));
+            }
+            if !lines.is_empty() {
+                return Some(truncate_block(&lines.join("\n"), 400));
+            }
+        }
     }
-    if let Some(path) = args
-        .get("Path")
-        .or_else(|| args.get("path"))
+    if let Some(path) = update
+        .get("locations")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|loc| loc.get("path"))
         .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
     {
         return Some(path.to_owned());
-    }
-    if let Some(query) = args.get("query").and_then(Value::as_str) {
-        return Some(query.to_owned());
     }
     None
 }
 
 fn extract_output_preview(update: &Value) -> Option<String> {
     if let Some(raw) = update.get("rawOutput") {
-        if let Some(s) = raw.as_str() {
+        if let Some(s) = raw.as_str().filter(|s| !s.trim().is_empty()) {
             return Some(truncate_block(s, 4000));
         }
-        if let Some(s) = raw.get("output").and_then(Value::as_str) {
+        if let Some(s) = raw
+            .get("output")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
             return Some(truncate_block(s, 4000));
+        }
+        let stdout = raw
+            .get("stdout")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let stderr = raw
+            .get("stderr")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (stdout, stderr) {
+            (Some(out), Some(err)) => {
+                return Some(truncate_block(&format!("{out}\n{err}"), 4000));
+            }
+            (Some(out), None) => return Some(truncate_block(out, 4000)),
+            (None, Some(err)) => return Some(truncate_block(err, 4000)),
+            (None, None) => {}
+        }
+        if let Some(err) = raw
+            .get("error")
+            .and_then(|e| {
+                e.as_str()
+                    .or_else(|| e.get("message").and_then(Value::as_str))
+            })
+            .or_else(|| raw.get("message").and_then(Value::as_str))
+            .or_else(|| raw.get("result").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(truncate_block(err, 4000));
         }
     }
     if let Some(arr) = update.get("content").and_then(Value::as_array) {
@@ -1993,7 +2328,8 @@ mod tests {
         assert_eq!(spawns.len(), 1);
         assert_eq!(spawns[0].role, "Test runner");
         assert_eq!(spawns[0].agent_type.as_deref(), Some("research"));
-        assert_eq!(spawns[0].model.as_deref(), Some("Helium (High)"));
+        assert_eq!(spawns[0].model.as_deref(), Some("Helium"));
+        assert_eq!(spawns[0].reasoning.as_deref(), Some("High"));
         assert_eq!(spawns[0].detail, "Running workspace tests for src\\main.rs");
 
         let kill_notif = json!({
@@ -2116,5 +2452,107 @@ mod tests {
                 none_active: false,
             })
         );
+    }
+
+    #[test]
+    fn parses_plan_updates_subagent_updates_commentary_phase_and_rich_details() {
+        let ws = Path::new(r"C:\repo");
+
+        let plan_notif = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "plan_update",
+                "explanation": "Auditing AGY ACP handlers",
+                "entries": [
+                    { "content": "Add elicitation", "status": "in_progress" },
+                    { "content": "Add tests", "status": "pending" }
+                ]
+            }
+        });
+        let (
+            _,
+            SessionUpdate::Plan {
+                explanation,
+                entries,
+            },
+        ) = parse_session_update(&plan_notif, ws).unwrap()
+        else {
+            panic!("expected plan update");
+        };
+        assert_eq!(explanation.as_deref(), Some("Auditing AGY ACP handlers"));
+        assert_eq!(entries.len(), 2);
+
+        let commentary = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "phase": "commentary",
+                "content": { "type": "text", "text": "Checking files..." }
+            }
+        });
+        assert_eq!(
+            parse_session_update(&commentary, ws),
+            Some((
+                "s1".into(),
+                SessionUpdate::AgentProgressChunk("Checking files...".into())
+            ))
+        );
+
+        let sub_upd = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "subagent_update",
+                "subagentSessionId": "sub-99",
+                "title": "Code Reviewer",
+                "status": "completed",
+                "output": "No regressions found."
+            }
+        });
+        let (_, SessionUpdate::SubagentUpdate(upd)) = parse_session_update(&sub_upd, ws).unwrap()
+        else {
+            panic!("expected subagent update");
+        };
+        assert_eq!(upd.id, "sub-99");
+        assert_eq!(upd.status, SubagentStatus::Completed);
+        assert_eq!(upd.output.as_deref(), Some("No regressions found."));
+
+        // Model + reasoning normalization covers embedded tags, separate fields, and non-reasoning parens.
+        assert_eq!(
+            parse_subagent_model_and_reasoning(Some("Gemini Neon (High)"), None),
+            (Some("Neon".into()), Some("High".into()))
+        );
+        assert_eq!(
+            parse_subagent_model_and_reasoning(Some("Gemini 3.1 Pro"), Some("extra_high")),
+            (Some("Gemini 3.1 Pro".into()), Some("XHigh".into()))
+        );
+        assert_eq!(
+            parse_subagent_model_and_reasoning(Some("Claude Opus 4.6 (Thinking)"), Some("high")),
+            (Some("Claude Opus 4.6".into()), Some("High".into()))
+        );
+        assert_eq!(
+            parse_subagent_model_and_reasoning(Some("Orchestrator (Neon)"), None),
+            (Some("Orchestrator (Neon)".into()), None)
+        );
+        assert_eq!(
+            parse_subagent_model_and_reasoning(Some("inherit"), None),
+            (None, None)
+        );
+        assert_eq!(
+            parse_subagent_model_and_reasoning(Some("gpt-5.4"), Some("medium")),
+            (Some("gpt-5.4".into()), Some("Medium".into()))
+        );
+
+        let mcp_perm = json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "toolCallId": "p1",
+                "name": "mcp_fetch",
+                "title": "Fetch docs",
+                "rawInput": { "url": "https://example.com/docs" }
+            },
+            "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }]
+        });
+        let req = parse_permission_request(json!(5), &mcp_perm).unwrap();
+        assert_eq!(req.detail.as_deref(), Some("https://example.com/docs"));
     }
 }

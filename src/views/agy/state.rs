@@ -9,8 +9,8 @@ use crate::services::agy::{
     protocol::{
         AgentInfo, ConfigOption, EditStat, PermissionRequest, PlanEntry, PlanStatus,
         SessionSummary, SlashCommandInfo, SubagentEvent, SubagentSpawn, SubagentStatus,
-        SubagentSync, TestSummary, ToolCallKind, ToolCallStatus, ToolCallUpdate, UsageInfo,
-        parse_subagent_list_output,
+        SubagentStatusUpdate, SubagentSync, TestSummary, ToolCallKind, ToolCallStatus,
+        ToolCallUpdate, UsageInfo, parse_subagent_list_output, parse_subagent_model_and_reasoning,
     },
     settings::AgySettings,
 };
@@ -27,6 +27,7 @@ pub(crate) enum ConnectionState {
 pub(crate) enum TurnStatus {
     Working,
     NeedsApproval,
+    NeedsInput,
     Completed,
     Paused,
     Failed(String),
@@ -173,12 +174,14 @@ impl SubagentCounts {
 #[derive(Clone, Debug)]
 pub(crate) struct SubagentEntry {
     pub(crate) id: String,
-    pub(super) launch_tool_call_id: String,
+    pub(crate) launch_tool_call_id: String,
     pub(crate) conversation_id: Option<String>,
     pub(crate) role: String,
     pub(crate) agent_type: Option<String>,
     pub(crate) model: Option<String>,
+    pub(crate) reasoning: Option<String>,
     pub(crate) detail: String,
+    pub(crate) output: Option<String>,
     pub(crate) status: SubagentStatus,
     pub(crate) started_at: Instant,
     pub(crate) duration_secs: Option<u64>,
@@ -246,13 +249,20 @@ pub(super) enum PendingSubagentOp {
     StopAll,
     StopIds(Vec<String>),
     SyncList,
-    MessageSent { recipient: String },
-    ModelChanged { name: String, model: String },
+    MessageSent {
+        recipient: String,
+    },
+    ModelChanged {
+        name: String,
+        model: String,
+        reasoning: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum Activity {
     Thought(String),
+    Progress(String),
     // Tool entries are append-only. Subsequent ACP deltas update the same row in place.
     Tool(usize),
 }
@@ -302,6 +312,40 @@ impl ConversationTurn {
             Some(Activity::Thought(text)) => text.push_str(chunk),
             _ => self.activity.push(Activity::Thought(chunk.to_owned())),
         }
+    }
+
+    pub(super) fn append_progress(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        match self.activity.last_mut() {
+            Some(Activity::Progress(text)) => text.push_str(chunk),
+            _ => self.activity.push(Activity::Progress(chunk.to_owned())),
+        }
+    }
+
+    pub(crate) fn promote_answer_to_progress(&mut self) {
+        let moved = std::mem::take(&mut self.assistant_text);
+        let trimmed = moved.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.activity.push(Activity::Progress(trimmed.to_owned()));
+    }
+
+    pub(crate) fn latest_progress(&self) -> Option<&str> {
+        self.activity.iter().rev().find_map(|item| match item {
+            Activity::Progress(text) if !text.trim().is_empty() => Some(text.trim()),
+            _ => None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn progress_count(&self) -> usize {
+        self.activity
+            .iter()
+            .filter(|item| matches!(item, Activity::Progress(text) if !text.trim().is_empty()))
+            .count()
     }
 
     pub(crate) fn upsert_tool(&mut self, update: &ToolCallUpdate) {
@@ -444,8 +488,11 @@ pub(crate) struct AgyState {
     pub(crate) queued: Vec<QueuedPrompt>,
     pub(crate) pending_permissions: Vec<PermissionRequest>,
     pub(crate) plan: Vec<PlanEntry>,
+    pub(crate) plan_explanation: Option<String>,
+    pub(crate) plan_tool_call_ids: HashSet<String>,
     pub(crate) subagents: Vec<SubagentEntry>,
     pub(super) subagent_seq: u64,
+    pub(crate) expanded_subagents: HashSet<String>,
     pub(super) pending_subagent_ops: HashMap<String, PendingSubagentOp>,
     pub(crate) config_options: Vec<ConfigOption>,
     pub(crate) current_mode: String,
@@ -489,8 +536,11 @@ impl Default for AgyState {
             queued: Vec::new(),
             pending_permissions: Vec::new(),
             plan: Vec::new(),
+            plan_explanation: None,
+            plan_tool_call_ids: HashSet::new(),
             subagents: Vec::new(),
             subagent_seq: 0,
+            expanded_subagents: HashSet::new(),
             pending_subagent_ops: HashMap::new(),
             config_options: Vec::new(),
             current_mode: "auto".into(),
@@ -583,6 +633,33 @@ impl AgyState {
         "High".into()
     }
 
+    /// Resolve the parent session's active `(model, reasoning)` pair for subagents
+    /// launched with `inherit` or an omitted model field.
+    fn inherited_subagent_model_and_reasoning(&self) -> (Option<String>, Option<String>) {
+        let raw_model = self.config_option("model").and_then(|opt| {
+            opt.options
+                .iter()
+                .find(|c| c.value == opt.current_value)
+                .map(|c| c.name.as_str())
+                .or_else(|| {
+                    (!opt.current_value.trim().is_empty()).then_some(opt.current_value.as_str())
+                })
+        });
+        let raw_effort = ["thought_level", "reasoning_effort", "reasoning", "effort"]
+            .into_iter()
+            .find_map(|id| self.config_option(id))
+            .and_then(|opt| {
+                opt.options
+                    .iter()
+                    .find(|c| c.value == opt.current_value)
+                    .map(|c| c.name.as_str())
+                    .or_else(|| {
+                        (!opt.current_value.trim().is_empty()).then_some(opt.current_value.as_str())
+                    })
+            });
+        parse_subagent_model_and_reasoning(raw_model, raw_effort)
+    }
+
     pub(crate) fn cycle_table_sort(&mut self, turn_id: u64, offset: usize, col: usize) {
         let key = (turn_id, offset);
         let next = match self.table_sorts.get(&key).copied() {
@@ -656,8 +733,18 @@ impl AgyState {
         if let Some(event) = &update.subagent_event {
             match event {
                 SubagentEvent::Spawn(spawns) => {
+                    let initial_output = useful_subagent_tool_output(
+                        update.status,
+                        update.output_preview.as_deref(),
+                        update.subagent_conversation_id.as_deref(),
+                    );
                     for spawn in spawns {
-                        self.upsert_subagent_spawn(&update.tool_call_id, spawn, replaying);
+                        self.upsert_subagent_spawn(
+                            &update.tool_call_id,
+                            spawn,
+                            initial_output.as_deref(),
+                            replaying,
+                        );
                     }
                 }
                 SubagentEvent::StopAll => {
@@ -705,13 +792,18 @@ impl AgyState {
                         replaying,
                     );
                 }
-                SubagentEvent::ModelChanged { name, model } => {
+                SubagentEvent::ModelChanged {
+                    name,
+                    model,
+                    reasoning,
+                } => {
                     self.handle_subagent_op(
                         &update.tool_call_id,
                         update.status,
                         PendingSubagentOp::ModelChanged {
                             name: name.clone(),
                             model: model.clone(),
+                            reasoning: reasoning.clone(),
                         },
                         None,
                         None,
@@ -744,7 +836,12 @@ impl AgyState {
         }
 
         // Follow-up delta for an existing `invoke_subagent` or `swarm(add)` tool call:
-        // record returned conversationId or failure without marking an async launch as done.
+        // record returned conversationId, output/error, or failure without marking an async launch as done.
+        let delta_output = useful_subagent_tool_output(
+            update.status,
+            update.output_preview.as_deref(),
+            update.subagent_conversation_id.as_deref(),
+        );
         for existing in &mut self.subagents {
             if existing.id != update.tool_call_id
                 && existing.launch_tool_call_id != update.tool_call_id
@@ -757,6 +854,9 @@ impl AgyState {
             {
                 existing.conversation_id = Some(cid.clone());
             }
+            if let Some(out) = &delta_output {
+                existing.output = Some(out.clone());
+            }
             if update.status == ToolCallStatus::Failed && existing.status == SubagentStatus::Active
             {
                 existing.status = SubagentStatus::Failed;
@@ -766,6 +866,81 @@ impl AgyState {
                 existing.updated_seq = bump_seq(&mut self.subagent_seq);
             }
         }
+    }
+
+    pub(crate) fn apply_subagent_status_update(
+        &mut self,
+        update: &SubagentStatusUpdate,
+        replaying: bool,
+    ) {
+        let existing_idx = self
+            .subagents
+            .iter()
+            .position(|s| s.matches_key(&update.id));
+        if let Some(idx) = existing_idx {
+            let existing = &mut self.subagents[idx];
+            if let Some(role) = &update.role
+                && !role.is_empty()
+            {
+                existing.role = role.clone();
+            }
+            if let Some(model) = &update.model {
+                existing.model = Some(model.clone());
+                if update.reasoning.is_some() {
+                    existing.reasoning = update.reasoning.clone();
+                }
+            } else if let Some(reasoning) = &update.reasoning {
+                existing.reasoning = Some(reasoning.clone());
+            }
+            if let Some(detail) = &update.detail
+                && !detail.is_empty()
+            {
+                existing.detail = detail.clone();
+            }
+            if let Some(out) = &update.output
+                && !out.trim().is_empty()
+            {
+                existing.output = Some(out.clone());
+            }
+            if existing.status != update.status {
+                let was_active = existing.status == SubagentStatus::Active;
+                existing.status = update.status;
+                if update.status == SubagentStatus::Active {
+                    existing.started_at = Instant::now();
+                    existing.duration_secs = None;
+                    existing.replayed = replaying;
+                } else if was_active && !replaying && existing.duration_secs.is_none() {
+                    existing.duration_secs = Some(existing.started_at.elapsed().as_secs().max(1));
+                }
+                existing.updated_seq = bump_seq(&mut self.subagent_seq);
+            }
+            return;
+        }
+        let (model, reasoning) = if update.model.is_some() {
+            (update.model.clone(), update.reasoning.clone())
+        } else {
+            let (inh_model, inh_reasoning) = self.inherited_subagent_model_and_reasoning();
+            (inh_model, update.reasoning.clone().or(inh_reasoning))
+        };
+        let seq = bump_seq(&mut self.subagent_seq);
+        let finished = update.status != SubagentStatus::Active;
+        self.subagents.push(SubagentEntry {
+            id: update.id.clone(),
+            launch_tool_call_id: update.id.clone(),
+            conversation_id: Some(update.id.clone()),
+            role: update.role.clone().unwrap_or_else(|| "Subagent".to_owned()),
+            agent_type: None,
+            model,
+            reasoning,
+            detail: update.detail.clone().unwrap_or_default(),
+            output: update.output.clone(),
+            status: update.status,
+            started_at: Instant::now(),
+            duration_secs: (finished && !replaying).then_some(1),
+            replayed: replaying,
+            created_seq: seq,
+            updated_seq: seq,
+        });
     }
 
     fn handle_subagent_op(
@@ -821,7 +996,11 @@ impl AgyState {
                     }
                 }
             }
-            PendingSubagentOp::ModelChanged { name, model } => {
+            PendingSubagentOp::ModelChanged {
+                name,
+                model,
+                reasoning,
+            } => {
                 let is_all = name.eq_ignore_ascii_case("all");
                 for sub in &mut self.subagents {
                     let matched = if is_all {
@@ -832,6 +1011,7 @@ impl AgyState {
                     };
                     if matched {
                         sub.model = Some(model.clone());
+                        sub.reasoning = reasoning.clone();
                     }
                 }
             }
@@ -842,8 +1022,15 @@ impl AgyState {
         &mut self,
         launch_tool_call_id: &str,
         spawn: &SubagentSpawn,
+        initial_output: Option<&str>,
         replaying: bool,
     ) {
+        let (resolved_model, resolved_reasoning) = if spawn.model.is_some() {
+            (spawn.model.clone(), spawn.reasoning.clone())
+        } else {
+            let (inh_model, inh_reasoning) = self.inherited_subagent_model_and_reasoning();
+            (inh_model, spawn.reasoning.clone().or(inh_reasoning))
+        };
         let existing_idx = self.subagents.iter().position(|s| {
             s.id == spawn.id
                 || spawn
@@ -864,9 +1051,20 @@ impl AgyState {
             }
             if spawn.model.is_some() {
                 existing.model = spawn.model.clone();
+                existing.reasoning = spawn.reasoning.clone();
+            } else {
+                if existing.model.is_none() {
+                    existing.model = resolved_model;
+                }
+                if existing.reasoning.is_none() {
+                    existing.reasoning = resolved_reasoning;
+                }
             }
             if !spawn.detail.is_empty() {
                 existing.detail = spawn.detail.clone();
+            }
+            if let Some(out) = initial_output {
+                existing.output = Some(out.to_owned());
             }
             let is_new_launch = existing.launch_tool_call_id != launch_tool_call_id;
             if is_new_launch {
@@ -900,8 +1098,10 @@ impl AgyState {
             conversation_id: spawn.conversation_id.clone(),
             role: spawn.role.clone(),
             agent_type: spawn.agent_type.clone(),
-            model: spawn.model.clone(),
+            model: resolved_model,
+            reasoning: resolved_reasoning,
             detail: spawn.detail.clone(),
+            output: initial_output.map(str::to_owned),
             status,
             started_at: Instant::now(),
             duration_secs: (spawn.failed && !replaying).then_some(1),
@@ -970,24 +1170,29 @@ impl AgyState {
         }
     }
 
-    /// Reconcile an incoming subagent completion message when it references a tracked conversationId.
+    /// Reconcile an incoming subagent message when it references a tracked conversationId,
+    /// preserving its output on the subagent card and marking active subagents completed.
     pub(crate) fn reconcile_subagent_message(&mut self, text: &str, replaying: bool) {
-        if text.is_empty() || !self.subagents.iter().any(SubagentEntry::is_active) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || self.subagents.is_empty() {
             return;
         }
         for sub in &mut self.subagents {
-            if sub.status != SubagentStatus::Active {
-                continue;
-            }
             if let Some(cid) = sub.conversation_id.as_deref()
                 && cid.len() >= 6
-                && text.contains(cid)
+                && trimmed.contains(cid)
             {
-                sub.status = SubagentStatus::Completed;
-                if !replaying && sub.duration_secs.is_none() {
-                    sub.duration_secs = Some(sub.started_at.elapsed().as_secs().max(1));
+                let snippet = bound_subagent_output(trimmed);
+                if !snippet.is_empty() {
+                    sub.output = Some(snippet);
                 }
-                sub.updated_seq = bump_seq(&mut self.subagent_seq);
+                if sub.status == SubagentStatus::Active {
+                    sub.status = SubagentStatus::Completed;
+                    if !replaying && sub.duration_secs.is_none() {
+                        sub.duration_secs = Some(sub.started_at.elapsed().as_secs().max(1));
+                    }
+                    sub.updated_seq = bump_seq(&mut self.subagent_seq);
+                }
             }
         }
     }
@@ -1001,6 +1206,29 @@ impl AgyState {
             if sub.status == SubagentStatus::Active && sub.replayed {
                 sub.status = SubagentStatus::Completed;
                 sub.duration_secs = None;
+            }
+        }
+        self.pending_subagent_ops.clear();
+    }
+
+    /// ACP `session/prompt` returns only after the turn (including awaited subagents) finishes.
+    /// Settle any remaining active subagents so elapsed timers freeze instead of ticking forever.
+    pub(crate) fn settle_turn_subagents(&mut self, stop_reason: &str) {
+        let next_status = if stop_reason == "cancelled"
+            || stop_reason == "canceled"
+            || stop_reason.starts_with("error: ")
+        {
+            SubagentStatus::Stopped
+        } else {
+            SubagentStatus::Completed
+        };
+        for sub in &mut self.subagents {
+            if sub.status == SubagentStatus::Active {
+                sub.status = next_status;
+                if !sub.replayed && sub.duration_secs.is_none() {
+                    sub.duration_secs = Some(sub.started_at.elapsed().as_secs().max(1));
+                }
+                sub.updated_seq = bump_seq(&mut self.subagent_seq);
             }
         }
         self.pending_subagent_ops.clear();
@@ -1057,8 +1285,11 @@ impl AgyState {
         self.queued.clear();
         self.pending_permissions.clear();
         self.plan.clear();
+        self.plan_explanation = None;
+        self.plan_tool_call_ids.clear();
         self.subagents.clear();
         self.subagent_seq = 0;
+        self.expanded_subagents.clear();
         self.pending_subagent_ops.clear();
         self.session_title = None;
         self.usage = UsageInfo::default();
@@ -1068,6 +1299,45 @@ impl AgyState {
         self.table_sorts.clear();
         self.active_copy = None;
     }
+}
+
+fn bound_subagent_output(raw: &str) -> String {
+    const MAX_BYTES: usize = 4000;
+    let trimmed = raw.trim();
+    if trimmed.len() <= MAX_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = MAX_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = trimmed[..end].to_owned();
+    out.push_str("\n… (truncated)");
+    out
+}
+
+fn useful_subagent_tool_output(
+    status: ToolCallStatus,
+    output_preview: Option<&str>,
+    conversation_id: Option<&str>,
+) -> Option<String> {
+    let text = output_preview?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // Always preserve error output when a subagent launch fails.
+    if status == ToolCallStatus::Failed {
+        return Some(bound_subagent_output(text));
+    }
+    // Ignore short launch receipts that only echo a conversation ID.
+    if let Some(cid) = conversation_id
+        && text.len() <= cid.len() + 64
+        && text.contains(cid)
+        && !text.contains('\n')
+    {
+        return None;
+    }
+    Some(bound_subagent_output(text))
 }
 
 pub(crate) fn default_local_commands() -> Vec<SlashCommandInfo> {
@@ -1564,5 +1834,129 @@ mod tests {
             }),
         );
         assert_eq!(state.subagents[0].status, SubagentStatus::Failed);
+    }
+
+    #[test]
+    fn subagent_output_and_progress_vs_final_answer_are_preserved() {
+        use crate::services::agy::protocol::SubagentStatusUpdate;
+
+        let mut state = AgyState::default();
+        state.apply_subagent_status_update(
+            &SubagentStatusUpdate {
+                id: "conv-sub-1".into(),
+                role: Some("Verifier".into()),
+                model: Some("Helium".into()),
+                reasoning: Some("High".into()),
+                detail: Some("Run checks".into()),
+                status: SubagentStatus::Active,
+                output: None,
+            },
+            false,
+        );
+        state.reconcile_subagent_message("conv-sub-1: All 12 checks passed.", false);
+        assert_eq!(state.subagents[0].status, SubagentStatus::Completed);
+        assert_eq!(
+            state.subagents[0].output.as_deref(),
+            Some("conv-sub-1: All 12 checks passed.")
+        );
+
+        let mut turn = ConversationTurn::new(1, "Fix bug".into(), Vec::new());
+        turn.assistant_text.push_str("Inspecting protocol.rs...");
+        turn.promote_answer_to_progress();
+        assert!(turn.assistant_text.is_empty());
+        assert_eq!(turn.progress_count(), 1);
+        assert_eq!(turn.latest_progress(), Some("Inspecting protocol.rs..."));
+        turn.assistant_text.push_str("Fixed the bug cleanly.");
+        assert_eq!(turn.assistant_text, "Fixed the bug cleanly.");
+    }
+
+    #[test]
+    fn subagent_inherits_parent_model_and_settles_on_turn_finish() {
+        use crate::services::agy::protocol::{
+            ConfigChoice, ConfigOption, SessionUpdate, parse_session_update,
+        };
+
+        let ws = std::path::Path::new(r"C:\repo");
+        let mut state = AgyState::default();
+        state.config_options = vec![
+            ConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                category: "model".into(),
+                current_value: "neon".into(),
+                options: vec![ConfigChoice {
+                    value: "neon".into(),
+                    name: "Gemini Neon".into(),
+                    description: None,
+                }],
+            },
+            ConfigOption {
+                id: "thought_level".into(),
+                name: "Thinking".into(),
+                category: "thought_level".into(),
+                current_value: "high".into(),
+                options: vec![ConfigChoice {
+                    value: "high".into(),
+                    name: "High".into(),
+                    description: None,
+                }],
+            },
+        ];
+
+        let params = serde_json::json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-inh",
+                "name": "invoke_subagent",
+                "status": "completed",
+                "args": {
+                    "Role": "UI Test Worker Alpha",
+                    "TypeName": "research",
+                    "Prompt": "Reply immediately"
+                }
+            }
+        });
+        let (_, SessionUpdate::ToolCall(tc)) = parse_session_update(&params, ws).unwrap() else {
+            panic!("expected tool call");
+        };
+        state.apply_tool_call_subagent(&tc, false);
+
+        assert_eq!(state.subagents.len(), 1);
+        assert_eq!(state.subagents[0].model.as_deref(), Some("Neon"));
+        assert_eq!(state.subagents[0].reasoning.as_deref(), Some("High"));
+        assert_eq!(state.active_subagent_count(), 1);
+
+        state.settle_turn_subagents("end_turn");
+        assert_eq!(state.active_subagent_count(), 0);
+        assert_eq!(state.subagents[0].status, SubagentStatus::Completed);
+        assert!(state.subagents[0].duration_secs.is_some());
+
+        // Cancelled turns settle active subagents as Stopped rather than Completed.
+        let params2 = serde_json::json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-cancel",
+                "name": "invoke_subagent",
+                "status": "completed",
+                "args": {
+                    "Role": "UI Test Worker Beta",
+                    "TypeName": "research",
+                    "Model": "Gemini Carbon (Low)",
+                    "Prompt": "Long task"
+                }
+            }
+        });
+        let (_, SessionUpdate::ToolCall(tc2)) = parse_session_update(&params2, ws).unwrap() else {
+            panic!("expected tool call");
+        };
+        state.apply_tool_call_subagent(&tc2, false);
+        assert_eq!(state.subagents[1].model.as_deref(), Some("Carbon"));
+        assert_eq!(state.subagents[1].reasoning.as_deref(), Some("Low"));
+
+        state.settle_turn_subagents("cancelled");
+        assert_eq!(state.active_subagent_count(), 0);
+        assert_eq!(state.subagents[1].status, SubagentStatus::Stopped);
     }
 }

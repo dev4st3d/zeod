@@ -8,9 +8,9 @@ use gpui::{
 use gpui_component::input::Input;
 
 use super::AgyPane;
-use super::state::{ConnectionState, RightPopover, RuleBucket, SubagentEntry, format_tokens};
-use crate::services::agy::protocol::{PlanStatus, SubagentStatus};
+use super::state::{ConnectionState, RightPopover, RuleBucket, format_tokens};
 use crate::theme;
+use crate::views::agent_ui;
 use crate::views::controls::{
     ButtonVariant, FocusVisible, button, detail_text, icon_button, segmented_option, text_tooltip,
 };
@@ -57,241 +57,31 @@ impl AgyPane {
     }
 
     fn render_subagents_card(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        const MAX_PER_ITEM_SEGMENTS: usize = 24;
         let counts = self.s.subagent_counts();
         let ordered = self.s.ordered_subagents();
-        let summary_right = counts.inactive_summary();
-
-        popover_shell("agy-subagents-card", "Subagents", 340.0, cx)
-            .debug_selector(|| "agy-subagents-card".into())
-            .max_w_full()
-            .min_h_0()
-            .max_h(px(360.0))
-            .overflow_hidden()
-            .shadow_md()
-            .when(counts.total > 0, |card| {
-                card.child(
-                    div()
-                        .flex_shrink_0()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(3.0))
-                        .when(counts.total <= MAX_PER_ITEM_SEGMENTS, |bar| {
-                            bar.children(ordered.iter().map(|sub| {
-                                div()
-                                    .flex_1()
-                                    .h(px(4.0))
-                                    .rounded(px(2.0))
-                                    .bg(subagent_bar_color(sub.status))
-                            }))
-                        })
-                        .when(counts.total > MAX_PER_ITEM_SEGMENTS, |bar| {
-                            bar.children(
-                                [
-                                    (counts.active, SubagentStatus::Active),
-                                    (counts.failed, SubagentStatus::Failed),
-                                    (counts.completed, SubagentStatus::Completed),
-                                    (counts.stopped, SubagentStatus::Stopped),
-                                ]
-                                .into_iter()
-                                .filter(|(count, _)| *count > 0)
-                                .map(|(count, status)| {
-                                    div()
-                                        .w(gpui::relative(count as f32 / counts.total as f32))
-                                        .min_w(px(4.0))
-                                        .h(px(4.0))
-                                        .rounded(px(2.0))
-                                        .bg(subagent_bar_color(status))
-                                }),
-                            )
-                        }),
-                )
-            })
-            .when(counts.total > 0, |card| {
-                card.child(
-                    div()
-                        .flex_shrink_0()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(div().size(px(6.0)).rounded_full().bg(
-                                    if counts.active > 0 {
-                                        theme::focus()
-                                    } else {
-                                        theme::edge()
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(if counts.active > 0 {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if counts.active > 0 {
-                                            theme::bone()
-                                        } else {
-                                            theme::git_ignored()
-                                        })
-                                        .child(format!("{} active", counts.active)),
-                                ),
-                        )
-                        .when_some(summary_right, |row, text| {
-                            row.child(detail_text(text).text_color(theme::git_ignored()))
-                        }),
-                )
-            })
-            .child(
-                div()
-                    .id("agy-subagents-body")
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .when(ordered.is_empty(), |c| {
-                        c.child(detail_text(
-                            "No subagents have been launched in this session.",
-                        ))
-                    })
-                    .children(ordered.chunk_by(|a, b| a.status == b.status).map(|group| {
-                        let status = group[0].status;
-                        let header_color = match status {
-                            SubagentStatus::Active => theme::focus(),
-                            SubagentStatus::Failed => theme::error(),
-                            SubagentStatus::Completed => theme::success(),
-                            SubagentStatus::Stopped => theme::git_ignored(),
-                        };
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(header_color)
-                                    .child(format!("{} · {}", status.section_title(), group.len())),
-                            )
-                            .children(group.iter().map(|sub| render_subagent_row(sub)))
-                    })),
-            )
+        agent_ui::render_subagents_popover(
+            "agy",
+            counts,
+            &ordered,
+            &self.s.expanded_subagents,
+            cx.listener(|v, _, _, cx| v.close_popover(cx)),
+            |v, id, cx| {
+                if !v.s.expanded_subagents.remove(&id) {
+                    v.s.expanded_subagents.insert(id);
+                }
+                cx.notify();
+            },
+            cx,
+        )
     }
 
     fn render_tasks_card(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (done, total, in_progress) = self.s.plan_counts();
-        let summary_left = if total == 0 {
-            "No steps reported yet".to_owned()
-        } else {
-            format!("{done} of {total} complete")
-        };
-        let summary_right = (in_progress > 0).then(|| format!("{in_progress} in progress"));
-
-        popover_shell("agy-tasks-card", "Task progress", 320.0, cx)
-            .debug_selector(|| "agy-tasks-card".into())
-            .max_w_full()
-            .min_h_0()
-            .max_h(px(360.0))
-            .overflow_hidden()
-            .shadow_md()
-            .when(total > 0, |card| {
-                card.child(
-                    div()
-                        .flex_shrink_0()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .children(self.s.plan.iter().map(|step| {
-                            let color = match step.status {
-                                PlanStatus::Completed => theme::success(),
-                                PlanStatus::InProgress => theme::focus(),
-                                PlanStatus::Failed => theme::error(),
-                                PlanStatus::Pending | PlanStatus::Skipped => theme::edge(),
-                            };
-                            div().flex_1().h(px(4.0)).rounded(px(2.0)).bg(color)
-                        })),
-                )
-            })
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(detail_text(summary_left))
-                    .when_some(summary_right, |row, text| {
-                        row.child(detail_text(text).text_color(theme::focus()))
-                    }),
-            )
-            .when(!self.s.plan.is_empty(), |card| {
-                card.child(
-                    div()
-                        .id("agy-tasks-body")
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .pt(px(4.0))
-                        .children(self.s.plan.iter().map(|step| {
-                            let (glyph, glyph_color, text_color, weight) = match step.status {
-                                PlanStatus::Completed => {
-                                    ("✓", theme::success(), theme::ash(), FontWeight::NORMAL)
-                                }
-                                PlanStatus::InProgress => {
-                                    ("◌", theme::focus(), theme::bone(), FontWeight::MEDIUM)
-                                }
-                                PlanStatus::Failed => {
-                                    ("✕", theme::error(), theme::error(), FontWeight::MEDIUM)
-                                }
-                                PlanStatus::Skipped => (
-                                    "–",
-                                    theme::git_ignored(),
-                                    theme::git_ignored(),
-                                    FontWeight::NORMAL,
-                                ),
-                                PlanStatus::Pending => {
-                                    ("○", theme::git_ignored(), theme::ash(), FontWeight::NORMAL)
-                                }
-                            };
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .w(px(14.0))
-                                        .text_size(px(12.5))
-                                        .text_color(glyph_color)
-                                        .flex_shrink_0()
-                                        .child(glyph),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(12.5))
-                                        .line_height(px(18.0))
-                                        .font_weight(weight)
-                                        .text_color(text_color)
-                                        .child(step.content.clone()),
-                                )
-                        })),
-                )
-            })
+        agent_ui::render_tasks_popover(
+            "agy",
+            &self.s.plan,
+            self.s.plan_explanation.as_deref(),
+            cx.listener(|v, _, _, cx| v.close_popover(cx)),
+        )
     }
 
     fn render_settings_card(&self, _window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -304,7 +94,7 @@ impl AgyPane {
             .min_h_0()
             .max_h(px(560.0))
             .overflow_hidden()
-            .shadow_md()
+            .shadow_lg()
             .child(
                 div()
                     .flex_shrink_0()
@@ -753,210 +543,6 @@ impl AgyPane {
     }
 }
 
-fn subagent_bar_color(status: SubagentStatus) -> gpui::Rgba {
-    match status {
-        SubagentStatus::Active => theme::focus(),
-        SubagentStatus::Failed => theme::error(),
-        SubagentStatus::Completed => theme::success(),
-        SubagentStatus::Stopped => theme::edge(),
-    }
-}
-
-fn render_subagent_row(sub: &SubagentEntry) -> Stateful<Div> {
-    let is_active = sub.status == SubagentStatus::Active;
-    let is_failed = sub.status == SubagentStatus::Failed;
-    let (badge_fg, badge_bg, border_color, row_bg, role_color, detail_color) = match sub.status {
-        SubagentStatus::Active => (
-            theme::focus(),
-            theme::tint(theme::focus(), 0.14),
-            theme::tint(theme::focus(), 0.4),
-            theme::floor(),
-            theme::bone(),
-            theme::ash(),
-        ),
-        SubagentStatus::Failed => (
-            theme::error(),
-            theme::tint(theme::error(), 0.14),
-            theme::tint(theme::error(), 0.4),
-            theme::error_wash(),
-            theme::bone(),
-            theme::ash(),
-        ),
-        SubagentStatus::Completed => (
-            theme::success(),
-            theme::tint(theme::success(), 0.12),
-            theme::edge_soft(),
-            theme::floor(),
-            theme::ash(),
-            theme::git_ignored(),
-        ),
-        SubagentStatus::Stopped => (
-            theme::git_ignored(),
-            theme::tint(theme::edge(), 0.55),
-            theme::edge_soft(),
-            theme::tint(theme::floor(), 0.6),
-            theme::ash(),
-            theme::git_ignored(),
-        ),
-    };
-    let meta = match (&sub.model, &sub.agent_type) {
-        (Some(m), Some(t)) => Some(format!("{m} · {t}")),
-        (Some(m), None) => Some(m.clone()),
-        (None, Some(t)) => Some(t.clone()),
-        (None, None) => None,
-    };
-    let duration = sub.display_duration();
-    let has_detail = !sub.detail.is_empty();
-    let tooltip_text = if has_detail {
-        format!("{} ({})\n{}", sub.role, sub.status.label(), sub.detail)
-    } else {
-        format!("{} ({})", sub.role, sub.status.label())
-    };
-    let row_id = sub.id.clone();
-
-    div()
-        .id(("agy-subagent-row", sub.created_seq))
-        .flex_shrink_0()
-        .px(px(9.0))
-        .py(px(if is_active || is_failed { 7.5 } else { 6.0 }))
-        .rounded(px(7.0))
-        .bg(row_bg)
-        .border_1()
-        .border_color(border_color)
-        .when(is_active, |row| row.border_l_2())
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .tooltip(text_tooltip(tooltip_text))
-        .child(
-            div()
-                .debug_selector(move || format!("agy-subagent-{row_id}"))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(match sub.status {
-                            SubagentStatus::Active => div()
-                                .size(px(7.0))
-                                .rounded_full()
-                                .bg(theme::focus())
-                                .flex_shrink_0()
-                                .into_any_element(),
-                            SubagentStatus::Failed => div()
-                                .w(px(12.0))
-                                .text_size(px(11.5))
-                                .text_color(theme::error())
-                                .flex_shrink_0()
-                                .child("✕")
-                                .into_any_element(),
-                            SubagentStatus::Completed => div()
-                                .w(px(12.0))
-                                .text_size(px(11.5))
-                                .text_color(theme::success())
-                                .flex_shrink_0()
-                                .child("✓")
-                                .into_any_element(),
-                            SubagentStatus::Stopped => div()
-                                .w(px(12.0))
-                                .text_size(px(10.0))
-                                .text_color(theme::git_ignored())
-                                .flex_shrink_0()
-                                .child("■")
-                                .into_any_element(),
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(if is_active || is_failed {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_size(px(12.5))
-                                .text_color(role_color)
-                                .child(sub.role.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .when_some(duration, |r, d| {
-                            r.child(
-                                detail_text(d)
-                                    .font_family(theme::mono())
-                                    .text_size(px(11.0))
-                                    .text_color(if is_active {
-                                        theme::ash()
-                                    } else {
-                                        theme::git_ignored()
-                                    }),
-                            )
-                        })
-                        .child(
-                            div()
-                                .px(px(5.5))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(badge_bg)
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(badge_fg)
-                                .child(sub.status.label()),
-                        ),
-                ),
-        )
-        .when(has_detail || meta.is_some(), |card| {
-            card.child(
-                div()
-                    .pl(px(14.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .when(has_detail, |row| {
-                        row.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .line_height(px(16.0))
-                                .text_color(detail_color)
-                                .child(sub.detail.clone()),
-                        )
-                    })
-                    .when_some(meta, |row, tag| {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .max_w(px(110.0))
-                                .truncate()
-                                .px(px(4.5))
-                                .py(px(0.5))
-                                .rounded(px(3.0))
-                                .bg(theme::tint(theme::edge(), 0.45))
-                                .font_family(theme::mono())
-                                .text_size(px(10.0))
-                                .text_color(theme::git_ignored())
-                                .child(tag),
-                        )
-                    }),
-            )
-        })
-}
-
 fn popover_shell(
     id: &'static str,
     title: &'static str,
@@ -967,7 +553,7 @@ fn popover_shell(
         .id(id)
         .w(px(width))
         .p(px(14.0))
-        .rounded(px(10.0))
+        .rounded(px(12.0))
         .bg(theme::panel_lift())
         .border_1()
         .border_color(theme::edge())

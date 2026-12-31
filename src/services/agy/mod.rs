@@ -18,6 +18,7 @@ use self::protocol::{
     AgentInfo, ConfigOption, IncomingMessage, PermissionOutcome, PermissionRequest, PromptBlock,
     SessionOpened, SessionSummary, SessionUpdate, UsageInfo,
 };
+use crate::services::elicitation::{self, ElicitationRequest, ElicitationResponse};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgyLaunchConfig {
@@ -49,6 +50,8 @@ pub(crate) enum AgyEvent {
         config_options: Vec<ConfigOption>,
     },
     PermissionRequested(PermissionRequest),
+    ElicitationRequested(ElicitationRequest),
+    ElicitationCompleted(String),
     PromptFinished {
         turn_id: u64,
         stop_reason: String,
@@ -207,6 +210,12 @@ impl AgyWorker {
             .send(WorkerCommand::SendRaw(protocol::permission_response_json(
                 request_id, outcome,
             )));
+    }
+
+    pub(crate) fn respond_elicitation(&self, request_id: &Value, response: &ElicitationResponse) {
+        let _ = self
+            .tx
+            .send(WorkerCommand::SendRaw(response.to_acp_json(request_id)));
     }
 }
 
@@ -417,12 +426,36 @@ fn run_worker(
                         {
                             let _ = reader_ev
                                 .send_blocking(AgyEvent::SessionUpdate { session_id, update });
+                        } else if method == "elicitation/complete"
+                            && let Some(elicitation_id) =
+                                params.get("elicitationId").and_then(Value::as_str)
+                        {
+                            let _ = reader_ev.send_blocking(AgyEvent::ElicitationCompleted(
+                                elicitation_id.to_owned(),
+                            ));
                         }
                     }
                     IncomingMessage::ServerRequest { id, method, params } => {
                         if method == "session/request_permission" {
-                            if let Some(req) = protocol::parse_permission_request(id, &params) {
+                            if let Some(req) =
+                                protocol::parse_permission_request(id.clone(), &params)
+                            {
                                 let _ = reader_ev.send_blocking(AgyEvent::PermissionRequested(req));
+                            } else {
+                                let _ = raw_reply_tx.send(protocol::permission_response_json(
+                                    &id,
+                                    &PermissionOutcome::Cancelled,
+                                ));
+                            }
+                        } else if method == "elicitation/create" {
+                            if let Some(req) =
+                                elicitation::parse_acp_elicitation(id.clone(), &params)
+                            {
+                                let _ =
+                                    reader_ev.send_blocking(AgyEvent::ElicitationRequested(req));
+                            } else {
+                                let _ =
+                                    raw_reply_tx.send(ElicitationResponse::Cancel.to_acp_json(&id));
                             }
                         } else {
                             let _ = raw_reply_tx
@@ -456,6 +489,10 @@ fn run_worker(
                 "writeTextFile": false,
             },
             "terminal": false,
+            "elicitation": {
+                "form": {},
+                "url": {},
+            },
         },
         "clientInfo": {
             "name": "zeod",

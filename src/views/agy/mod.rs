@@ -28,14 +28,16 @@ use crate::services::agy::{
     settings as agy_settings,
 };
 use crate::services::clipboard;
+use crate::services::elicitation::{ElicitationResponse, validate_safe_external_url};
 use crate::theme::{self, terminal_manager as chrome};
+use crate::views::agent_ui::{self, ElicitationPromptState, InteractivePrompt, PromptHost};
 use crate::views::controls::{
     ButtonVariant, FocusVisible, button, detail_text, icon_button, icon_svg, text_tooltip,
 };
+use crate::views::markdown::{self, MarkdownHost, MarkdownLinkAction};
 
 mod attachments;
 mod composer;
-mod markdown;
 mod overlays;
 pub(crate) mod state;
 #[cfg(test)]
@@ -67,11 +69,138 @@ pub(crate) struct AgyPane {
     file_search_cancel: Option<Arc<AtomicBool>>,
     file_search_gen: u64,
     _file_search_task: Option<Task<()>>,
+    pending_elicitations: Vec<InteractivePrompt>,
     _subs: [Subscription; 3],
     pub(super) s: AgyState,
 }
 
 impl EventEmitter<AgyPaneEvent> for AgyPane {}
+
+impl PromptHost for AgyPane {
+    fn prompt_prefix(&self) -> &'static str {
+        "agy"
+    }
+
+    fn interactive_prompt_mut(&mut self, idx: usize) -> Option<&mut InteractivePrompt> {
+        self.pending_elicitations.get_mut(idx)
+    }
+
+    fn submit_interactive_prompt(
+        &mut self,
+        idx: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(InteractivePrompt::Elicitation(state)) = self.pending_elicitations.get(idx) else {
+            return;
+        };
+        let req_id = state.request.request_id.clone();
+        match state.build_content(cx) {
+            Ok(content) => {
+                self.pending_elicitations.remove(idx);
+                if let Some(worker) = &self.worker {
+                    worker.respond_elicitation(&req_id, &ElicitationResponse::Accept(content));
+                }
+                self.sync_turn_attention_status();
+                cx.emit(AgyPaneEvent::MetadataChanged);
+                cx.notify();
+            }
+            Err(msg) => {
+                if let Some(InteractivePrompt::Elicitation(st)) =
+                    self.pending_elicitations.get_mut(idx)
+                {
+                    st.error = Some(msg.into());
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn dismiss_interactive_prompt(&mut self, idx: usize, cancel: bool, cx: &mut Context<Self>) {
+        if idx >= self.pending_elicitations.len() {
+            return;
+        }
+        let prompt = self.pending_elicitations.remove(idx);
+        if let Some(worker) = &self.worker {
+            let response = if cancel {
+                ElicitationResponse::Cancel
+            } else {
+                ElicitationResponse::Decline
+            };
+            worker.respond_elicitation(prompt.request_id(), &response);
+        }
+        self.sync_turn_attention_status();
+        cx.emit(AgyPaneEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    fn open_prompt_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Some(safe) = validate_safe_external_url(url) {
+            cx.open_url(safe);
+        } else {
+            self.s.banner_notice = Some("Blocked unsafe link.".into());
+            cx.notify();
+        }
+    }
+}
+
+impl MarkdownHost for AgyPane {
+    fn id_prefix(&self) -> &'static str {
+        "agy"
+    }
+
+    fn active_copy(&self) -> Option<&CopyTarget> {
+        self.s.active_copy.as_ref()
+    }
+
+    fn table_sort(&self, turn_id: u64, offset: usize) -> Option<state::TableSort> {
+        self.s.table_sorts.get(&(turn_id, offset)).copied()
+    }
+
+    fn copy_text(&mut self, target: CopyTarget, text: String, cx: &mut Context<Self>) {
+        AgyPane::copy_text(self, target, text, cx);
+    }
+
+    fn cycle_table_sort(
+        &mut self,
+        turn_id: u64,
+        offset: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.s.cycle_table_sort(turn_id, offset, col);
+        cx.notify();
+    }
+
+    fn reset_table_sort(&mut self, turn_id: u64, offset: usize, cx: &mut Context<Self>) {
+        self.s.table_sorts.remove(&(turn_id, offset));
+        cx.notify();
+    }
+
+    fn open_markdown_link(&mut self, destination: &str, cx: &mut Context<Self>) {
+        match markdown::resolve_markdown_link(&self.workspace, destination) {
+            Ok(MarkdownLinkAction::OpenUrl(url)) => cx.open_url(&url),
+            Ok(MarkdownLinkAction::OpenWorkspaceFile(path)) => {
+                cx.emit(AgyPaneEvent::OpenFile(path));
+            }
+            Err(message) => {
+                self.s.banner_notice = Some(message.into());
+                cx.notify();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn record_markdown_layout(
+        &self,
+        cx: &gpui::App,
+        turn_id: u64,
+        offset: usize,
+        styled: &gpui::StyledText,
+    ) {
+        tests::record_layout(cx, turn_id, Some(offset), styled);
+    }
+}
 
 impl AgyPane {
     pub(crate) fn new(
@@ -155,6 +284,7 @@ impl AgyPane {
             file_search_cancel: None,
             file_search_gen: 0,
             _file_search_task: None,
+            pending_elicitations: Vec::new(),
             _subs: [composer_sub, search_sub, rule_sub],
             s,
         }
@@ -169,7 +299,40 @@ impl AgyPane {
     }
 
     pub(crate) fn needs_attention(&self) -> bool {
-        self.s.needs_attention()
+        self.s.needs_attention() || !self.pending_elicitations.is_empty()
+    }
+
+    fn cancel_pending_interactive_requests(&mut self) {
+        if let Some(worker) = &self.worker {
+            for req in self.s.pending_permissions.drain(..) {
+                worker.respond_permission(&req.request_id, &PermissionOutcome::Cancelled);
+            }
+            for prompt in self.pending_elicitations.drain(..) {
+                worker.respond_elicitation(prompt.request_id(), &ElicitationResponse::Cancel);
+            }
+        } else {
+            self.s.pending_permissions.clear();
+            self.pending_elicitations.clear();
+        }
+    }
+
+    fn sync_turn_attention_status(&mut self) {
+        let has_perms = !self.s.pending_permissions.is_empty();
+        let has_elicit = !self.pending_elicitations.is_empty();
+        if let Some(turn) = self.active_turn_mut()
+            && matches!(
+                turn.status,
+                TurnStatus::Working | TurnStatus::NeedsApproval | TurnStatus::NeedsInput
+            )
+        {
+            turn.status = if has_perms {
+                TurnStatus::NeedsApproval
+            } else if has_elicit {
+                TurnStatus::NeedsInput
+            } else {
+                TurnStatus::Working
+            };
+        }
     }
 
     pub(crate) fn set_git_branch(&mut self, branch: Option<SharedString>, cx: &mut Context<Self>) {
@@ -190,6 +353,7 @@ impl AgyPane {
 
     pub(crate) fn start_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.image_preview = None;
+        self.cancel_pending_interactive_requests();
         if let Some(old_id) = self.s.session_id.take()
             && let Some(worker) = &self.worker
         {
@@ -229,6 +393,7 @@ impl AgyPane {
     }
 
     pub(super) fn restart_worker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_interactive_requests();
         self.s.reset_conversation();
         self.tick_task = None;
         self.s.session_id = None;
@@ -362,11 +527,38 @@ impl AgyPane {
             }
             AgyEvent::PermissionRequested(req) => {
                 self.s.pending_permissions.push(req);
-                if let Some(turn) = self.active_turn_mut() {
-                    turn.status = TurnStatus::NeedsApproval;
-                }
+                self.sync_turn_attention_status();
                 cx.emit(AgyPaneEvent::MetadataChanged);
                 self.scroll_to_bottom();
+            }
+            AgyEvent::ElicitationRequested(req) => {
+                if let Some(req_sid) = req.session_id.as_deref()
+                    && self
+                        .s
+                        .session_id
+                        .as_deref()
+                        .is_some_and(|cur| cur != req_sid)
+                {
+                    if let Some(worker) = &self.worker {
+                        worker.respond_elicitation(&req.request_id, &ElicitationResponse::Cancel);
+                    }
+                    return;
+                }
+                let state = ElicitationPromptState::from_request(req, window, cx);
+                self.pending_elicitations
+                    .push(InteractivePrompt::Elicitation(state));
+                self.sync_turn_attention_status();
+                cx.emit(AgyPaneEvent::MetadataChanged);
+                self.scroll_to_bottom();
+            }
+            AgyEvent::ElicitationCompleted(eid) => {
+                let before = self.pending_elicitations.len();
+                self.pending_elicitations
+                    .retain(|p| p.elicitation_id() != Some(eid.as_str()));
+                if self.pending_elicitations.len() != before {
+                    self.sync_turn_attention_status();
+                    cx.emit(AgyPaneEvent::MetadataChanged);
+                }
             }
             AgyEvent::PromptFinished {
                 turn_id,
@@ -379,6 +571,7 @@ impl AgyPane {
                     self.s.usage.thought_tokens = u.thought_tokens;
                 }
                 self.s.pending_permissions.clear();
+                self.pending_elicitations.clear();
                 if let Some(turn) = self.s.turns.iter_mut().find(|t| t.id == turn_id) {
                     let secs = turn.started_at.elapsed().as_secs().max(1);
                     turn.elapsed_secs = Some(secs);
@@ -393,7 +586,11 @@ impl AgyPane {
                 if self.s.active_turn_id == Some(turn_id) {
                     self.s.active_turn_id = None;
                 }
-                self.s.pending_subagent_ops.clear();
+                if !self.s.is_working() {
+                    self.s.settle_turn_subagents(&stop_reason);
+                } else {
+                    self.s.pending_subagent_ops.clear();
+                }
                 self.sync_tick_timer(cx);
                 if let Some(worker) = &self.worker {
                     worker.list_sessions(Some(self.workspace.as_path()));
@@ -417,6 +614,8 @@ impl AgyPane {
             AgyEvent::Exited { message } => {
                 self.s.active_turn_id = None;
                 self.tick_task = None;
+                self.s.pending_permissions.clear();
+                self.pending_elicitations.clear();
                 self.s.stop_active_subagents_on_exit();
                 self.s.loading_sessions = false;
                 self.s.loading_conversation = false;
@@ -431,18 +630,20 @@ impl AgyPane {
         // Keep a reader's position when new output arrives while they scroll back.
         let follow = self.stream_scroll.max_offset().height + self.stream_scroll.offset().y
             <= px(2.0)
-            && (matches!(update, SessionUpdate::AgentMessageChunk(_))
-                || (self
-                    .s
-                    .turns
-                    .last()
-                    .is_some_and(|turn| turn.activity.is_empty())
-                    && matches!(
-                        update,
-                        SessionUpdate::AgentThoughtChunk(_)
-                            | SessionUpdate::ToolCall(_)
-                            | SessionUpdate::ToolCallDelta(_)
-                    )));
+            && (matches!(
+                update,
+                SessionUpdate::AgentMessageChunk(_) | SessionUpdate::AgentProgressChunk(_)
+            ) || (self
+                .s
+                .turns
+                .last()
+                .is_some_and(|turn| turn.activity.is_empty())
+                && matches!(
+                    update,
+                    SessionUpdate::AgentThoughtChunk(_)
+                        | SessionUpdate::ToolCall(_)
+                        | SessionUpdate::ToolCallDelta(_)
+                )));
         match update {
             SessionUpdate::UserMessageChunk(text) => {
                 self.s
@@ -465,7 +666,15 @@ impl AgyPane {
             }
             SessionUpdate::AgentThoughtChunk(chunk) => {
                 if let Some(turn) = self.current_or_last_turn_mut() {
+                    if !turn.assistant_text.trim().is_empty() {
+                        turn.promote_answer_to_progress();
+                    }
                     turn.append_thought(&chunk);
+                }
+            }
+            SessionUpdate::AgentProgressChunk(chunk) => {
+                if let Some(turn) = self.current_or_last_turn_mut() {
+                    turn.append_progress(&chunk);
                 }
             }
             SessionUpdate::AgentMessageChunk(chunk) => {
@@ -474,22 +683,44 @@ impl AgyPane {
                 }
             }
             SessionUpdate::ToolCall(tc) | SessionUpdate::ToolCallDelta(tc) => {
+                let is_plan_tool = tc.name == "update_steps"
+                    || self.s.plan_tool_call_ids.contains(&tc.tool_call_id);
+                if tc.name == "update_steps" {
+                    self.s.plan_tool_call_ids.insert(tc.tool_call_id.clone());
+                }
                 if let Some(steps) = &tc.plan_steps {
                     self.s.plan = steps.clone();
+                    self.s.plan_explanation = None;
                 }
                 self.s
                     .apply_tool_call_subagent(&tc, self.s.loading_conversation);
                 if !self.s.loading_conversation {
                     self.sync_tick_timer(cx);
                 }
-                if tc.name != "update_steps"
-                    && let Some(turn) = self.current_or_last_turn_mut()
-                {
+                if !is_plan_tool && let Some(turn) = self.current_or_last_turn_mut() {
+                    let is_new_tool = !turn.tool_calls.iter().any(|t| t.id == tc.tool_call_id);
+                    if is_new_tool && !turn.assistant_text.trim().is_empty() {
+                        turn.promote_answer_to_progress();
+                    }
                     turn.upsert_tool(&tc);
                 }
             }
-            SessionUpdate::Plan(entries) => {
+            SessionUpdate::Plan {
+                explanation,
+                entries,
+            } => {
+                self.s.plan_explanation = explanation;
                 self.s.plan = entries;
+            }
+            SessionUpdate::SubagentUpdate(upd) => {
+                self.s
+                    .apply_subagent_status_update(&upd, self.s.loading_conversation);
+                if !self.s.loading_conversation {
+                    self.sync_tick_timer(cx);
+                }
+            }
+            SessionUpdate::Notice(msg) => {
+                self.s.banner_notice = Some(msg);
             }
             SessionUpdate::AvailableCommands(cmds) => {
                 self.s.merge_commands(cmds);
@@ -1175,12 +1406,8 @@ impl AgyPane {
         {
             worker.cancel_session(sid);
         }
-        // Also cancel any pending permission requests so the agent can unwind cleanly.
-        for req in self.s.pending_permissions.drain(..) {
-            if let Some(worker) = &self.worker {
-                worker.respond_permission(&req.request_id, &PermissionOutcome::Cancelled);
-            }
-        }
+        // Also cancel any pending permission/elicitation requests so the agent can unwind cleanly.
+        self.cancel_pending_interactive_requests();
         cx.emit(AgyPaneEvent::MetadataChanged);
         cx.notify();
     }
@@ -1198,12 +1425,7 @@ impl AgyPane {
         if let Some(worker) = &self.worker {
             worker.respond_permission(&req.request_id, &outcome);
         }
-        if self.s.pending_permissions.is_empty()
-            && let Some(turn) = self.active_turn_mut()
-            && turn.status == TurnStatus::NeedsApproval
-        {
-            turn.status = TurnStatus::Working;
-        }
+        self.sync_turn_attention_status();
         cx.emit(AgyPaneEvent::MetadataChanged);
         cx.notify();
     }
@@ -1220,6 +1442,7 @@ impl AgyPane {
     }
 
     fn open_session(&mut self, session_id: String, title: String, cx: &mut Context<Self>) {
+        self.cancel_pending_interactive_requests();
         if let Some(old_id) = self.s.session_id.take()
             && old_id != session_id
             && let Some(worker) = &self.worker
@@ -1784,7 +2007,7 @@ impl AgyPane {
                     .items_center()
                     .gap(px(6.0))
                     .when(total > 0, |row| {
-                        row.child(rail_pill(
+                        row.child(agent_ui::rail_pill(
                             "agy-pill-tasks",
                             "icons/checklist.svg",
                             format!("Tasks {done}/{total}"),
@@ -1795,31 +2018,9 @@ impl AgyPane {
                         ))
                     })
                     .when(sub_counts.total > 0, |row| {
-                        let sub_label =
-                            if sub_counts.active > 0 && sub_counts.active == sub_counts.total {
-                                format!("Subagents · {} active", sub_counts.active)
-                            } else if sub_counts.active > 0 {
-                                format!(
-                                    "Subagents {}/{} active",
-                                    sub_counts.active, sub_counts.total
-                                )
-                            } else if sub_counts.failed > 0 {
-                                format!(
-                                    "Subagents {} · {} failed",
-                                    sub_counts.total, sub_counts.failed
-                                )
-                            } else {
-                                format!("Subagents {}", sub_counts.total)
-                            };
-                        let status_dot = if sub_counts.active > 0 {
-                            Some(theme::focus())
-                        } else if sub_counts.failed > 0 {
-                            Some(theme::error())
-                        } else {
-                            None
-                        };
+                        let (sub_label, status_dot) = agent_ui::subagents_pill_meta(sub_counts);
                         row.child(
-                            rail_pill(
+                            agent_ui::rail_pill(
                                 "agy-pill-subagents",
                                 "icons/agent-nodes.svg",
                                 sub_label,
@@ -2051,16 +2252,31 @@ impl AgyPane {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let is_running = matches!(turn.status, TurnStatus::Working | TurnStatus::NeedsApproval);
+        let is_running = matches!(
+            turn.status,
+            TurnStatus::Working | TurnStatus::NeedsApproval | TurnStatus::NeedsInput
+        );
         let status_row = match &turn.status {
             TurnStatus::Working => Some(("Working", theme::ash())),
             TurnStatus::NeedsApproval => Some(("Needs approval", theme::modified())),
+            TurnStatus::NeedsInput => Some(("Needs input", theme::focus())),
             TurnStatus::Paused => Some(("Paused", theme::ash())),
             TurnStatus::Failed(_) => Some(("Failed", theme::error())),
             TurnStatus::Completed => None,
         };
         let duration = (is_running || turn.elapsed_secs.is_some())
             .then(|| format_duration(turn.elapsed_secs()));
+        let live_step = is_running
+            .then(|| agent_ui::active_plan_step_summary(&self.s.plan))
+            .flatten();
+        let fallback_answer = (!is_running && turn.assistant_text.is_empty())
+            .then(|| turn.latest_progress().map(str::to_owned))
+            .flatten();
+        let displayed_answer = if !turn.assistant_text.is_empty() {
+            Some(turn.assistant_text.as_str())
+        } else {
+            fallback_answer.as_deref()
+        };
         let copy_target = CopyTarget::Turn(turn.id);
         let copied = self.s.active_copy.as_ref() == Some(&copy_target);
 
@@ -2117,6 +2333,7 @@ impl AgyPane {
                                 .w_full()
                                 .flex()
                                 .items_center()
+                                .flex_wrap()
                                 .gap(px(7.0))
                                 .child(
                                     div()
@@ -2138,6 +2355,15 @@ impl AgyPane {
                                             .font_family(theme::mono())
                                             .text_color(theme::git_ignored()),
                                     )
+                                })
+                                .when_some(live_step, |row, step_summary| {
+                                    row.child(agent_ui::render_live_step_chip(
+                                        ("agy-live-step", turn.id),
+                                        step_summary,
+                                        cx.listener(|v, _, _, cx| {
+                                            v.toggle_popover(RightPopover::Tasks, cx);
+                                        }),
+                                    ))
                                 }),
                         )
                     })
@@ -2150,7 +2376,7 @@ impl AgyPane {
                         ))
                     })
                     // Assistant markdown body
-                    .when(!turn.assistant_text.is_empty(), |block| {
+                    .when_some(displayed_answer, |block, body| {
                         block.child(
                             div()
                                 .w_full()
@@ -2158,12 +2384,7 @@ impl AgyPane {
                                 .flex_shrink_0()
                                 .flex()
                                 .flex_col()
-                                .children(markdown::render_markdown(
-                                    turn.id,
-                                    &turn.assistant_text,
-                                    &self.s,
-                                    cx,
-                                )),
+                                .children(markdown::render_markdown(turn.id, body, self, cx)),
                         )
                     })
                     // Failure message
@@ -2186,7 +2407,7 @@ impl AgyPane {
                             )
                         },
                     )
-                    .when(!is_running && !turn.assistant_text.is_empty(), |block| {
+                    .when(!is_running && displayed_answer.is_some(), |block| {
                         let fg = if copied {
                             theme::success()
                         } else {
@@ -2211,7 +2432,11 @@ impl AgyPane {
                                     .tooltip(text_tooltip("Copy response"))
                                     .on_click(cx.listener(move |v, _, _, cx| {
                                         if let Some(t) = v.s.turns.get(turn_idx) {
-                                            let text = t.assistant_text.clone();
+                                            let text = if !t.assistant_text.is_empty() {
+                                                t.assistant_text.clone()
+                                            } else {
+                                                t.latest_progress().unwrap_or_default().to_owned()
+                                            };
                                             let target = CopyTarget::Turn(t.id);
                                             v.copy_text(target, text, cx);
                                         }
@@ -2246,19 +2471,23 @@ impl AgyPane {
             .iter()
             .filter(|tc| tc.status == ToolCallStatus::Failed)
             .count();
-        let has_thoughts = turn
-            .activity
-            .iter()
-            .any(|item| matches!(item, state::Activity::Thought(_)));
-        let tools = match count {
-            0 => None,
-            1 => Some("1 tool".to_owned()),
-            n => Some(format!("{n} tools")),
-        };
-        let label = match (has_thoughts, tools) {
-            (true, Some(tools)) => format!("Reasoning · {tools}"),
-            (false, Some(tools)) => tools,
-            (_, None) => "Reasoning".into(),
+        let has_notes = turn.activity.iter().any(|item| match item {
+            state::Activity::Thought(t) | state::Activity::Progress(t) => !t.trim().is_empty(),
+            state::Activity::Tool(_) => false,
+        });
+        let mut parts: Vec<String> = Vec::new();
+        if has_notes {
+            parts.push("Reasoning".into());
+        }
+        if count == 1 {
+            parts.push("1 tool".into());
+        } else if count > 1 {
+            parts.push(format!("{count} tools"));
+        }
+        let label = if parts.is_empty() {
+            "Activity".into()
+        } else {
+            parts.join(" · ")
         };
         div()
             .w_full()
@@ -2333,20 +2562,33 @@ impl AgyPane {
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
-                        .children(turn.activity.iter().filter_map(|item| {
+                        .children(turn.activity.iter().enumerate().filter_map(|(ai, item)| {
                             match item {
                                 state::Activity::Thought(text) => {
                                     let text = text.trim();
                                     (!text.is_empty()).then(|| {
-                                        markdown::render_thought_markdown(
-                                            turn.id, text, &self.s, cx,
-                                        )
+                                        markdown::render_thought_markdown(turn.id, text, self, cx)
+                                            .into_any_element()
                                     })
                                 }
-                                state::Activity::Tool(index) => turn
-                                    .tool_calls
-                                    .get(*index)
-                                    .map(|tc| self.render_tool_row(turn_idx, turn, *index, tc, cx)),
+                                state::Activity::Progress(text) => {
+                                    let text = text.trim();
+                                    (!text.is_empty()).then(|| {
+                                        markdown::render_thought_markdown(
+                                            turn.id.wrapping_mul(1000) + ai as u64,
+                                            text,
+                                            self,
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    })
+                                }
+                                state::Activity::Tool(index) => {
+                                    turn.tool_calls.get(*index).map(|tc| {
+                                        self.render_tool_row(turn_idx, turn, *index, tc, cx)
+                                            .into_any_element()
+                                    })
+                                }
                             }
                         })),
                 )
@@ -2717,6 +2959,12 @@ impl Render for AgyPane {
                 self.render_conversation_stream(window, cx)
                     .into_any_element()
             })
+            .when(!show_history, |root| {
+                root.when_some(
+                    agent_ui::render_docked_prompts(&self.pending_elicitations, self, cx),
+                    |root, tray| root.child(tray),
+                )
+            })
             .child(self.render_composer(window, cx))
             .when_some(self.render_right_popover(window, cx), |root, pop| {
                 root.child(pop)
@@ -2781,76 +3029,4 @@ fn header_action_btn(
         .on_click(on_click)
         .child(icon_svg(icon, 13.0, theme::ash()))
         .child(label)
-}
-
-fn rail_pill(
-    id: &'static str,
-    icon: &'static str,
-    label: String,
-    open: bool,
-    accent: bool,
-    status_dot: Option<gpui::Rgba>,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(26.0))
-        .px(px(9.0))
-        .rounded(px(6.0))
-        .bg(if open {
-            theme::selection()
-        } else {
-            theme::floor()
-        })
-        .border_1()
-        .border_color(if open {
-            theme::focus()
-        } else if accent {
-            theme::tint(theme::focus(), 0.55)
-        } else {
-            theme::edge()
-        })
-        .flex()
-        .items_center()
-        .gap(px(5.5))
-        .cursor_pointer()
-        .tab_index(0)
-        .text_size(px(12.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(if accent || open {
-            theme::bone()
-        } else {
-            theme::ash()
-        })
-        .hover(|s| s.bg(theme::panel_hover()))
-        .focus_visible(|s| s.border_color(theme::focus()))
-        .on_click(on_click)
-        .child(icon_svg(
-            icon,
-            13.0,
-            if accent || open {
-                theme::focus()
-            } else {
-                theme::ash()
-            },
-        ))
-        .when_some(status_dot, |el, dot_color| {
-            el.child(
-                div()
-                    .size(px(6.0))
-                    .rounded_full()
-                    .bg(dot_color)
-                    .flex_shrink_0(),
-            )
-        })
-        .child(label)
-        .child(icon_svg(
-            if open {
-                "icons/chevron-up.svg"
-            } else {
-                "icons/chevron-down.svg"
-            },
-            11.0,
-            theme::ash(),
-        ))
 }

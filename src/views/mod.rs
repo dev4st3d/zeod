@@ -1,9 +1,12 @@
+pub(crate) mod agent_ui;
 pub(crate) mod agy;
+mod codex;
 mod commit_text;
 mod controls;
 mod create_project;
 pub(crate) mod file_editor;
 pub(crate) mod image_viewer;
+pub(crate) mod markdown;
 mod project_panels;
 mod settings;
 mod shortcuts;
