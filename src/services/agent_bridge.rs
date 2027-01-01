@@ -107,17 +107,56 @@ pub(crate) struct TurnSnapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerModel {
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+}
+
+impl WorkerModel {
+    fn parse(args: &Value) -> Result<Option<Self>, String> {
+        let id = |key: &str| {
+            args.get(key)
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("Expected a non-empty '{key}' ID."))
+                })
+                .transpose()
+        };
+        let model = id("model")?;
+        let effort = id("reasoning_effort")?;
+        Ok((model.is_some() || effort.is_some()).then_some(Self { model, effort }))
+    }
+}
+
+#[derive(Default)]
+pub(crate) enum ModelSetup {
+    #[default]
+    Ready,
+    Pending(WorkerModel),
+    Failed(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BridgeCommand {
     ListAgents,
+    ListAgentModels {
+        provider: Option<AgentProvider>,
+    },
     SpawnAgent {
         provider: AgentProvider,
         access: Option<CodexAccess>,
+        selection: Option<WorkerModel>,
         wait_ready_secs: u64,
     },
     SendMessage {
         agent_id: Option<u64>,
         provider: Option<AgentProvider>,
         access: Option<CodexAccess>,
+        selection: Option<WorkerModel>,
         message: String,
         wait: bool,
         timeout_secs: u64,
@@ -149,6 +188,7 @@ impl BridgeCommand {
             }
             | Self::WaitForAgent { timeout_secs, .. } => timeout_secs.saturating_add(15),
             Self::ListAgents
+            | Self::ListAgentModels { .. }
             | Self::SendMessage { wait: false, .. }
             | Self::ReadAgent { .. }
             | Self::StopAgent { .. } => 30,
@@ -687,7 +727,7 @@ fn handle_json_rpc(msg: &Value, route: &Route) -> Option<Value> {
                         "name": BRIDGE_SERVER_NAME,
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "Zeod Agent Bridge connects AGY and Codex tabs in the current project. Use list_agents to inspect open agent tabs, spawn_agent to open a fresh AGY or Codex worker in auto mode, send_message to converse synchronously (wait=true) or dispatch parallel work (wait=false), wait_for_agent to collect results, read_agent to inspect recent turns, and stop_agent to interrupt or close a worker you spawned. You can have multi-turn conversations with peer agents until the task is complete."
+                    "instructions": "Zeod Agent Bridge connects AGY and Codex tabs in the current project. Use list_agents to inspect tabs and list_agent_models for model and reasoning_effort IDs. Pass those IDs to spawn_agent or send_message. Use spawn_agent to open an auto-mode worker, send_message for conversation (wait=true) or parallel work (wait=false), wait_for_agent to collect results, read_agent to inspect recent turns, and stop_agent to interrupt or close a worker you spawned."
                 }),
             ))
         }
@@ -754,6 +794,17 @@ fn parse_access(args: &Value) -> Result<Option<CodexAccess>, String> {
 fn parse_tool_call(name: &str, args: &Value) -> Result<BridgeCommand, String> {
     match name {
         "list_agents" => Ok(BridgeCommand::ListAgents),
+        "list_agent_models" => {
+            let provider = args
+                .get("provider")
+                .map(|v| {
+                    v.as_str()
+                        .and_then(AgentProvider::parse)
+                        .ok_or("Invalid 'provider'. Use 'agy' or 'codex'.")
+                })
+                .transpose()?;
+            Ok(BridgeCommand::ListAgentModels { provider })
+        }
         "spawn_agent" => {
             let provider = args
                 .get("provider")
@@ -769,6 +820,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<BridgeCommand, String> {
             Ok(BridgeCommand::SpawnAgent {
                 provider,
                 access,
+                selection: WorkerModel::parse(args)?,
                 wait_ready_secs,
             })
         }
@@ -811,6 +863,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<BridgeCommand, String> {
                 agent_id,
                 provider,
                 access,
+                selection: WorkerModel::parse(args)?,
                 message: message.to_owned(),
                 wait,
                 timeout_secs,
@@ -871,14 +924,34 @@ fn tool_schemas() -> Value {
         "destructiveHint": false,
         "openWorldHint": false
     });
+    let model = json!({
+        "type": "string",
+        "description": "Exact model ID from list_agent_models. Only for new workers or workers you spawned. Omit to keep the worker's selection."
+    });
+    let effort = json!({
+        "type": "string",
+        "description": "Reasoning effort ID supported by the selected model, from list_agent_models. Only for new workers or workers you spawned."
+    });
     json!([
         {
             "name": "list_agents",
-            "description": "List open AGY and Codex chat tabs in the current project, including their id, provider, title, status (starting, idle, working, needs_input, offline), and turn count.",
+            "description": "List open project agents with id, provider, title, model, reasoning_effort, status and turn count.",
             "annotations": read_only,
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "list_agent_models",
+            "description": "Read the live model picker for open project agents. Use the returned IDs in spawn_agent or send_message. If the provider is not open, call spawn_agent first, then select on send_message with its agent_id.",
+            "annotations": read_only,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string", "enum": ["agy", "codex"] }
+                },
                 "additionalProperties": false
             }
         },
@@ -894,6 +967,8 @@ fn tool_schemas() -> Value {
                         "enum": ["agy", "codex"],
                         "description": "Which agent provider to open."
                     },
+                    "model": model,
+                    "reasoning_effort": effort,
                     "access": {
                         "type": "string",
                         "enum": ["workspace_write", "read_only"],
@@ -927,6 +1002,8 @@ fn tool_schemas() -> Value {
                         "enum": ["agy", "codex"],
                         "description": "Provider to spawn automatically when agent_id is omitted."
                     },
+                    "model": model,
+                    "reasoning_effort": effort,
                     "access": {
                         "type": "string",
                         "enum": ["workspace_write", "read_only"],
@@ -1086,7 +1163,7 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 202 Accepted"));
         assert!(body.is_empty());
 
-        // 3. tools/list advertises all 6 orchestration tools.
+        // 3. tools/list advertises all orchestration tools.
         let (_, body) = post_json(
             &url,
             &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
@@ -1103,6 +1180,7 @@ mod tests {
             names,
             vec![
                 "list_agents",
+                "list_agent_models",
                 "spawn_agent",
                 "send_message",
                 "wait_for_agent",
@@ -1122,6 +1200,10 @@ mod tests {
                     agent_id: None,
                     provider: Some(AgentProvider::Codex),
                     access: Some(CodexAccess::WorkspaceWrite),
+                    selection: Some(WorkerModel {
+                        model: Some("sample".into()),
+                        effort: Some("high".into()),
+                    }),
                     message: "Audit parser".into(),
                     wait: true,
                     timeout_secs: 60,
@@ -1145,6 +1227,8 @@ mod tests {
                 "arguments": {
                     "provider": "codex",
                     "access": "workspace_write",
+                    "model": "sample",
+                    "reasoning_effort": "high",
                     "message": "Audit parser",
                     "timeout_secs": 60
                 }
@@ -1207,6 +1291,12 @@ mod tests {
             .is_err()
         );
         assert!(parse_tool_call("spawn_agent", &json!({ "provider": "other" })).is_err());
+        for invalid in [json!(" "), json!(false), json!(null)] {
+            let spawn = json!({ "provider": "agy", "model": invalid });
+            let send = json!({ "agent_id": 7, "reasoning_effort": invalid, "message": "hi" });
+            assert!(parse_tool_call("spawn_agent", &spawn).is_err());
+            assert!(parse_tool_call("send_message", &send).is_err());
+        }
         assert!(
             parse_tool_call(
                 "send_message",

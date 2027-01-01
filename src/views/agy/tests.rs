@@ -2,6 +2,54 @@ use super::*;
 use crate::services::agy::protocol::{ConfigChoice, ConfigOption};
 use gpui::{TestAppContext, size};
 
+#[gpui::test]
+async fn worker_confirms_model_before_choosing_effort(cx: &mut TestAppContext) {
+    use serde_json::json;
+    cx.update(gpui_component::init);
+    let (worker, prompt) = AgyWorker::capture_prompts();
+    let (pane, vcx) = cx.add_window_view(|w, cx| AgyPane::for_bridge_test(worker, w, cx));
+    let options = |model: &str, effort: &str| {
+        let mut efforts = vec![json!({"value": "low"})];
+        if model == "review" {
+            efforts.push(json!({"value": "high"}));
+        }
+        crate::services::agy::protocol::parse_config_options(&json!([
+            {"id": "model", "currentValue": model,
+             "options": [{"value": "default"}, {"value": "review"}]},
+            {"id": "thought_level", "currentValue": effort, "options": efforts}
+        ]))
+    };
+    vcx.update_window_entity(&pane, |v, w, cx| {
+        v.s.config_options = options("default", "low");
+        v.bridge_pick(
+            WorkerModel {
+                model: Some("review".into()),
+                effort: Some("high".into()),
+            },
+            cx,
+        );
+        for (key, effort) in [("model", "low"), ("thought_level", "high")] {
+            assert_eq!(v.bridge_status(), AgentStatus::Starting);
+            assert!(v.bridge_send("too early".into(), w, cx).is_err());
+            assert!(prompt().is_none());
+            assert_eq!(v.pending_worker_option.as_ref().unwrap().0, key);
+            v.handle_agy_event(
+                AgyEvent::ConfigUpdated {
+                    session_id: "test-session".into(),
+                    config_id: key.into(),
+                    config_options: options("review", effort),
+                },
+                w,
+                cx,
+            );
+        }
+        assert_eq!(v.bridge_status(), AgentStatus::Idle);
+        assert_eq!(v.bridge_selection(), (Some("review"), Some("high")));
+        assert!(v.bridge_send("audit".into(), w, cx).is_ok());
+        assert_eq!(prompt().unwrap()["prompt"][0]["text"], "audit");
+    });
+}
+
 #[derive(Default)]
 struct Layouts {
     question: std::cell::RefCell<Option<gpui::TextLayout>>,

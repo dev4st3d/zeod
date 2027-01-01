@@ -90,7 +90,11 @@ impl TerminalView {
     }
 
     pub(super) fn tab_ids(&self) -> Vec<u64> {
-        self.tabs.iter().map(|t| t.id).collect()
+        self.tabs
+            .iter()
+            .filter(|t| self.worker_owner(t.id).is_none())
+            .map(|t| t.id)
+            .collect()
     }
 
     pub(super) fn sync_cells(&mut self) {
@@ -385,7 +389,7 @@ impl TerminalView {
                 .capture_any_mouse_down(
                     cx.listener(move |v, _, w, cx| v.activate_pane(index, false, w, cx)),
                 )
-                .child(tab.content.view())
+                .child(self.agent_content(tab, cx))
                 .into_any_element(),
             None => self.empty_pane(index, cx),
         };

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{AgyPane, CodexPane, TabContent, TerminalPanelEvent, TerminalView, WorkspaceTab};
 use crate::services::agent_bridge::{
     AgentBridge, AgentProvider, AgentStatus, BridgeCommand, BridgeRegistration, BridgeRequest,
-    BridgeResponse, MAX_MESSAGE_BYTES, TurnSnapshot, TurnState,
+    BridgeResponse, MAX_MESSAGE_BYTES, ModelSetup, TurnSnapshot, TurnState, WorkerModel,
 };
 use crate::services::capabilities::Server;
 use crate::services::codex::CodexAccess;
@@ -66,6 +66,67 @@ impl AgentTab {
             AgentEntity::Agy(p) => p.read(cx).bridge_status(),
             AgentEntity::Codex(p) => p.read(cx).bridge_status(),
         }
+    }
+
+    fn model_setup<'a>(&self, cx: &'a App) -> &'a ModelSetup {
+        match &self.entity {
+            AgentEntity::Agy(p) => &p.read(cx).model_setup,
+            AgentEntity::Codex(p) => &p.read(cx).model_setup,
+        }
+    }
+
+    fn model_error(&self, cx: &App) -> Option<BridgeResponse> {
+        let ModelSetup::Failed(reason) = self.model_setup(cx) else {
+            return None;
+        };
+        Some(BridgeResponse::err(format!(
+            "Agent #{}: {reason} Check list_agent_models and retry send_message with this agent_id and valid IDs.",
+            self.id
+        )))
+    }
+
+    fn pick(&self, choice: WorkerModel, cx: &mut App) {
+        match &self.entity {
+            AgentEntity::Agy(p) => p.update(cx, |v, cx| v.bridge_pick(choice, cx)),
+            AgentEntity::Codex(p) => p.update(cx, |v, cx| v.bridge_pick(choice, cx)),
+        }
+    }
+
+    fn describe(&self, cx: &App, include_models: bool) -> Value {
+        let (model, effort) = match &self.entity {
+            AgentEntity::Agy(p) => p.read(cx).bridge_selection(),
+            AgentEntity::Codex(p) => p.read(cx).bridge_selection(),
+        };
+        let mut data = json!({
+            "id": self.id,
+            "provider": self.provider().as_str(),
+            "status": self.status(cx).as_str(),
+            "model": model,
+            "reasoning_effort": effort,
+        });
+        if let ModelSetup::Failed(reason) = self.model_setup(cx) {
+            data["model_error"] = json!(reason);
+        }
+        if include_models {
+            data["models"] = match &self.entity {
+                AgentEntity::Agy(p) => p.read(cx).bridge_models(),
+                AgentEntity::Codex(p) => p.read(cx).bridge_models(),
+            };
+        }
+        data
+    }
+
+    fn ready_response(&self, cx: &App) -> BridgeResponse {
+        if let Some(error) = self.model_error(cx) {
+            return error;
+        }
+        let status = self.status(cx);
+        if status == AgentStatus::Offline {
+            return BridgeResponse::err(format!("Agent #{} failed to start (offline).", self.id));
+        }
+        let mut data = self.describe(cx, true);
+        data["ready"] = json!(status != AgentStatus::Starting);
+        BridgeResponse::ok(data)
     }
 
     fn active_turn_id(&self, cx: &App) -> Option<u64> {
@@ -174,6 +235,17 @@ impl Default for AgentCoordinator {
 }
 
 impl TerminalView {
+    pub(super) fn worker_owner(&self, id: u64) -> Option<u64> {
+        self.agent_bridge.worker_owners.get(&id).copied()
+    }
+
+    pub(super) fn has_team(&self, owner: u64) -> bool {
+        self.agent_bridge
+            .worker_owners
+            .values()
+            .any(|id| *id == owner)
+    }
+
     pub(super) fn register_agent_bridge(
         &mut self,
         pane_id: u64,
@@ -269,7 +341,7 @@ impl TerminalView {
             .retain(|id, _| *id == keep_id);
         self.agent_bridge
             .worker_owners
-            .retain(|id, owner| *id == keep_id && *owner == keep_id);
+            .retain(|_, owner| *owner == keep_id);
         self.poll_agent_bridge(w, cx);
     }
 
@@ -288,26 +360,35 @@ impl TerminalView {
         let caller_gen = caller.generation(cx);
 
         match req.command {
+            BridgeCommand::ListAgentModels { provider } => {
+                let agents: Vec<Value> = self
+                    .tabs
+                    .iter()
+                    .filter_map(AgentTab::from_tab)
+                    .filter(|tab| provider.is_none_or(|p| tab.provider() == p))
+                    .map(|tab| tab.describe(cx, true))
+                    .collect();
+                let _ = req.reply_tx.send(BridgeResponse::ok(json!({
+                    "agents": agents,
+                    "note": "For a missing provider, call spawn_agent first. AGY reports reasoning_efforts for the selected model only."
+                })));
+            }
             BridgeCommand::ListAgents => {
                 let agents: Vec<Value> = self
                     .tabs
                     .iter()
                     .filter_map(AgentTab::from_tab)
                     .map(|tab| {
-                        let status = tab.status(cx);
                         let last_reply_preview = tab
                             .last_turn(cx)
                             .map(|t| preview_text(&t.reply, PREVIEW_CHARS))
                             .filter(|s| !s.is_empty());
-                        let mut entry = json!({
-                            "id": tab.id,
-                            "provider": tab.provider().as_str(),
-                            "title": tab.title(cx),
-                            "is_self": tab.id == req.caller_id,
-                            "spawned_by_self": self.agent_bridge.worker_owners.get(&tab.id) == Some(&req.caller_id),
-                            "status": status.as_str(),
-                            "turn_count": tab.turn_count(cx),
-                        });
+                        let mut entry = tab.describe(cx, false);
+                        entry["title"] = json!(tab.title(cx));
+                        entry["is_self"] = json!(tab.id == req.caller_id);
+                        entry["spawned_by_self"] =
+                            json!(self.worker_owner(tab.id) == Some(req.caller_id));
+                        entry["turn_count"] = json!(tab.turn_count(cx));
                         if let Some(preview) = last_reply_preview {
                             entry["last_reply_preview"] = json!(preview);
                         }
@@ -323,6 +404,7 @@ impl TerminalView {
             BridgeCommand::SpawnAgent {
                 provider,
                 access,
+                selection,
                 wait_ready_secs,
             } => {
                 let id = self.spawn_worker_tab(provider, access, req.caller_id, w, cx);
@@ -332,9 +414,11 @@ impl TerminalView {
                         .send(BridgeResponse::err("Could not create worker tab."));
                     return;
                 };
-                let status = target.status(cx);
-                if wait_ready_secs == 0 || status != AgentStatus::Starting {
-                    let _ = req.reply_tx.send(ready_response(id, provider, status));
+                if let Some(choice) = selection {
+                    target.pick(choice, cx);
+                }
+                if wait_ready_secs == 0 || target.status(cx) != AgentStatus::Starting {
+                    let _ = req.reply_tx.send(target.ready_response(cx));
                     return;
                 }
                 let deadline = Instant::now() + Duration::from_secs(wait_ready_secs);
@@ -354,6 +438,7 @@ impl TerminalView {
                 agent_id,
                 provider,
                 access,
+                selection,
                 message,
                 wait,
                 timeout_secs,
@@ -386,6 +471,31 @@ impl TerminalView {
                     let _ = req.reply_tx.send(BridgeResponse::err(format!(
                         "Agent #{target_id} already has a queued message waiting to start. Call wait_for_agent first."
                     )));
+                    return;
+                }
+                if let Some(choice) = selection {
+                    if !spawned
+                        && !self
+                            .team_sessions(req.caller_id, cx)
+                            .any(|t| t.id == target_id)
+                    {
+                        let _ = req.reply_tx.send(BridgeResponse::err(
+                            "Only workers spawned by this conversation can change models.",
+                        ));
+                        return;
+                    }
+                    if matches!(target.model_setup(cx), ModelSetup::Pending(_)) {
+                        let _ = req.reply_tx.send(BridgeResponse::err(
+                            "A model change is already pending. Wait for the worker to be ready.",
+                        ));
+                        return;
+                    }
+                    if matches!(target.status(cx), AgentStatus::Idle | AgentStatus::Starting) {
+                        target.pick(choice, cx);
+                    }
+                }
+                if let Some(error) = target.model_error(cx) {
+                    let _ = req.reply_tx.send(error);
                     return;
                 }
                 let target_provider = target.provider();
@@ -498,6 +608,10 @@ impl TerminalView {
                 };
                 let target_provider = target.provider();
                 let target_gen = target.generation(cx);
+                if let Some(error) = target.model_error(cx) {
+                    let _ = req.reply_tx.send(error);
+                    return;
+                }
                 let pending_dispatch = self.has_pending_dispatch(agent_id);
 
                 if !pending_dispatch {
@@ -671,6 +785,7 @@ impl TerminalView {
             }
         };
         self.agent_bridge.worker_owners.insert(id, owner_id);
+        self.bind_worker_view(id, owner_id, cx);
         cx.emit(TerminalPanelEvent::LayoutChanged);
         cx.notify();
         id
@@ -707,6 +822,10 @@ impl TerminalView {
             };
             if target.generation(cx) != waiter.target_gen {
                 waiter.reply(BridgeResponse::err("Target agent conversation changed."));
+                continue;
+            }
+            if let Some(error) = target.model_error(cx) {
+                waiter.reply(error);
                 continue;
             }
             match target.status(cx) {
@@ -775,11 +894,15 @@ impl TerminalView {
             }
             let provider = target.provider();
             let status = target.status(cx);
+            if let Some(error) = target.model_error(cx) {
+                waiter.reply(error);
+                continue;
+            }
 
             match &mut waiter.kind {
                 WaitKind::Ready => match status {
                     AgentStatus::Starting if now < waiter.deadline => remaining.push(waiter),
-                    _ => waiter.reply(ready_response(waiter.target_id, provider, status)),
+                    _ => waiter.reply(target.ready_response(cx)),
                 },
                 WaitKind::Turn { turn_id } => {
                     if turn_id.is_none() {
@@ -909,18 +1032,6 @@ impl TerminalView {
         self.agent_bridge.bridge = Some(bridge);
         self.ensure_bridge_consumer(w, cx);
     }
-}
-
-fn ready_response(id: u64, provider: AgentProvider, status: AgentStatus) -> BridgeResponse {
-    if status == AgentStatus::Offline {
-        return BridgeResponse::err(format!("Agent #{id} failed to start (offline)."));
-    }
-    BridgeResponse::ok(json!({
-        "id": id,
-        "provider": provider.as_str(),
-        "status": status.as_str(),
-        "ready": status != AgentStatus::Starting,
-    }))
 }
 
 fn turn_response(agent_id: u64, provider: AgentProvider, turn: &TurnSnapshot) -> BridgeResponse {
@@ -1082,6 +1193,19 @@ mod tests {
         assert!(!is_err);
         assert_eq!(listed["self_id"], agy_id);
         assert_eq!(listed["agents"].as_array().unwrap().len(), 2);
+
+        let url = agy_url.clone();
+        let override_peer = thread::spawn(move || {
+            mcp_call(
+                &url,
+                "send_message",
+                json!({ "agent_id": codex_id, "model": "test", "message": "Review" }),
+            )
+        });
+        let (is_err, denied) = pump_call(vcx, override_peer);
+        assert!(is_err);
+        assert!(denied["error"].as_str().unwrap().contains("spawned"));
+        assert!(codex_prompt().is_none());
 
         // 2. Synchronous multi-turn back-and-forth: AGY -> Codex -> AGY -> Codex.
         let url2 = agy_url.clone();
@@ -1260,6 +1384,59 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn worker_list_tracks_conversation_and_preserves_parent_on_close_others(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (parent_worker, _) = CodexWorker::capture_prompts();
+        let (child_worker, _) = AgyWorker::capture_prompts();
+        let mut handles = None;
+        let (_, vcx) = cx.add_window_view(|w, cx| {
+            let parent = cx.new(|cx| CodexPane::for_bridge_test(parent_worker, w, cx));
+            let child = cx.new(|cx| AgyPane::for_bridge_test(child_worker, w, cx));
+            let panel = cx.new(|cx| {
+                let mut panel = TerminalView::new("test-project".into(), cx);
+                let owner = panel.attach_codex_tab(None, parent.clone(), w, cx);
+                let id = panel.attach_agy_tab(None, child, w, cx);
+                panel.agent_bridge.worker_owners.insert(id, owner);
+                panel
+            });
+            handles = Some((panel.clone(), parent));
+            gpui_component::Root::new(panel, w, cx)
+        });
+        let (panel, parent) = handles.unwrap();
+        vcx.update_window_entity(&parent, |pane, w, cx| {
+            pane.on_event(CodexEvent::ThreadOpened("first".into()), w, cx)
+        });
+        vcx.update_window_entity(&panel, |panel, w, cx| {
+            panel.bind_worker_view(3, 2, cx);
+            panel.remove_other_tabs(2, w, cx);
+            assert_eq!(panel.tab_ids(), vec![2]);
+            assert_eq!(panel.worker_owner(3), Some(2));
+            panel.inspect_worker(2, 3, w, cx);
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("worker-sheet").is_some());
+        vcx.update_window_entity(&panel, |v, w, cx| v.close_active_tab(w, cx));
+        vcx.update_window_entity(&parent, |pane, w, cx| {
+            pane.on_event(CodexEvent::ThreadOpened("second".into()), w, cx)
+        });
+        vcx.run_until_parked();
+        // GPUI keeps debug bounds for removed elements. Check the live list instead.
+        vcx.update(|_, cx| assert_eq!(panel.read(cx).team_sessions(2, cx).count(), 0));
+        vcx.update_window_entity(&parent, |pane, w, cx| {
+            pane.on_event(CodexEvent::ThreadOpened("first".into()), w, cx)
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert_eq!(panel.read(cx).team_sessions(2, cx).count(), 1));
+        vcx.update_window_entity(&panel, |v, w, cx| {
+            v.remove_tab(2, w, cx);
+            assert!(v.tabs.is_empty());
+            assert!(v.worker_chats.is_empty());
+        });
+    }
+
+    #[gpui::test]
     async fn parallel_starting_worker_dispatches_on_ready_and_owner_can_close(
         cx: &mut TestAppContext,
     ) {
@@ -1287,6 +1464,9 @@ mod tests {
                 panel.agent_bridge.registrations.insert(agy_id, reg);
                 let worker_id = panel.attach_codex_tab(None, codex.clone(), w, cx);
                 panel.agent_bridge.worker_owners.insert(worker_id, agy_id);
+                panel.bind_worker_view(worker_id, agy_id, cx);
+                panel.active = panel.tabs.iter().position(|tab| tab.id == agy_id).unwrap();
+                panel.sync_cells();
                 handles = Some((codex.clone(), worker_id, url));
                 panel
             });
@@ -1297,13 +1477,30 @@ mod tests {
         let panel = panel_handle.unwrap();
         let (codex, worker_id, agy_url) = handles.unwrap();
 
+        vcx.run_until_parked();
+        assert_eq!(worker_id, 3);
+        let row = "team-row-3";
+        assert!(vcx.debug_bounds("terminal-tab-3").is_none());
+        assert!(vcx.debug_bounds(row).is_some());
+        let toggle = vcx.debug_bounds("team-toggle").unwrap();
+        vcx.simulate_click(toggle.center(), Default::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert!(panel.read(cx).collapsed_teams.contains(&2)));
+        let toggle = vcx.debug_bounds("team-toggle").unwrap();
+        vcx.simulate_click(toggle.center(), Default::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert!(!panel.read(cx).collapsed_teams.contains(&2)));
+
         // Dispatch async while worker is still Starting.
         let url1 = agy_url.clone();
         let dispatch = thread::spawn(move || {
             mcp_call(
                 &url1,
                 "send_message",
-                json!({ "agent_id": worker_id, "message": "Parallel audit", "wait": false }),
+                json!({
+                    "agent_id": worker_id, "message": "Parallel audit", "wait": false,
+                    "model": "reviewer", "reasoning_effort": "low"
+                }),
             )
         });
         let (is_err, queued) = pump_call(vcx, dispatch);
@@ -1321,11 +1518,51 @@ mod tests {
             vcx.update(|_, cx| panel.read(cx).agent_bridge.waiters.len() >= 2)
         });
 
-        // Worker connects -> queued prompt dispatches automatically -> worker finishes turn.
+        // The connection opens before the picker arrives. Never dispatch on the CLI default.
         vcx.update_window_entity(&codex, |v, w, cx| {
             v.on_event(CodexEvent::Ready, w, cx);
         });
+        vcx.run_until_parked();
+        assert!(codex_prompt().is_none());
+        vcx.update_window_entity(&codex, |v, w, cx| {
+            use crate::services::codex::{CodexEffort, CodexModel};
+            let model = CodexModel {
+                id: "reviewer".into(),
+                label: "Reviewer".into(),
+                efforts: vec![CodexEffort {
+                    id: "low".into(),
+                    label: "Low".into(),
+                }],
+                default_effort: None,
+                is_default: false,
+            };
+            v.on_event(CodexEvent::ModelsListed(vec![model]), w, cx);
+        });
         pump_until(vcx, |_| codex_prompt().as_deref() == Some("Parallel audit"));
+        let url = agy_url.clone();
+        let picker = thread::spawn(move || {
+            mcp_call(&url, "list_agent_models", json!({ "provider": "codex" }))
+        });
+        let (is_err, data) = pump_call(vcx, picker);
+        assert!(!is_err);
+        assert_eq!(data["agents"].as_array().unwrap().len(), 1);
+        let worker = &data["agents"][0];
+        assert_eq!(worker["model"], "reviewer");
+        assert_eq!(worker["reasoning_effort"], "low");
+        assert_eq!(worker["models"][0]["reasoning_efforts"], json!(["low"]));
+        let bounds = vcx.debug_bounds(row).unwrap();
+        vcx.simulate_click(bounds.center(), Default::default());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("worker-sheet").is_some());
+        assert!(vcx.debug_bounds("codex-turn-1").is_some());
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(panel.read(cx).inspected_worker.is_none());
+            assert!(codex.read(cx).is_working());
+            assert_eq!(codex.read(cx).bridge_turn_count(), 1);
+            assert!(!panel.read(cx).tab_ids().contains(&worker_id));
+        });
         vcx.update_window_entity(&codex, |v, w, cx| {
             v.on_event(CodexEvent::MessageComplete("Audit complete".into()), w, cx);
             v.on_event(CodexEvent::TurnFinished(CodexTurnStatus::Completed), w, cx);
@@ -1334,6 +1571,27 @@ mod tests {
         assert!(!is_err);
         assert_eq!(result["status"], "completed");
         assert_eq!(result["reply"], "Audit complete");
+
+        let url = agy_url.clone();
+        let invalid = thread::spawn(move || {
+            mcp_call(
+                &url,
+                "send_message",
+                json!({
+                    "agent_id": worker_id, "message": "Follow up", "wait": false,
+                    "model": "reviewer", "reasoning_effort": "unsupported"
+                }),
+            )
+        });
+        let (is_err, error) = pump_call(vcx, invalid);
+        assert!(is_err);
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("reasoning_effort")
+        );
+        assert!(codex_prompt().is_none());
 
         // Owner CAN close a worker tab it spawned.
         let url3 = agy_url.clone();
@@ -1347,5 +1605,7 @@ mod tests {
         let (is_err, closed) = pump_call(vcx, close_call);
         assert!(!is_err);
         assert_eq!(closed["closed"], true);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert!(!panel.read(cx).has_team(2)));
     }
 }

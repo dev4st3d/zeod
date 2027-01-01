@@ -48,6 +48,8 @@ pub(crate) enum AgyEvent {
         update: SessionUpdate,
     },
     ConfigUpdated {
+        session_id: String,
+        config_id: String,
         config_options: Vec<ConfigOption>,
     },
     PermissionRequested(PermissionRequest),
@@ -84,11 +86,20 @@ enum WorkerCommand {
 enum PendingRequest {
     Initialize,
     Authenticate,
-    ListSessions { project_only: bool },
+    ListSessions {
+        project_only: bool,
+    },
     NewSession,
-    LoadSession { session_id: String },
-    SetConfigOption,
-    Prompt { turn_id: u64 },
+    LoadSession {
+        session_id: String,
+    },
+    SetConfigOption {
+        session_id: String,
+        config_id: String,
+    },
+    Prompt {
+        turn_id: u64,
+    },
     CloseSession,
 }
 
@@ -209,16 +220,21 @@ impl AgyWorker {
         });
     }
 
-    pub(crate) fn set_config_option(&self, session_id: &str, config_id: &str, value: &str) {
-        let _ = self.tx.send(WorkerCommand::SendRequest {
-            method: "session/set_config_option",
-            params: json!({
-                "sessionId": session_id,
-                "configId": config_id,
-                "value": value,
-            }),
-            pending: PendingRequest::SetConfigOption,
-        });
+    pub(crate) fn set_config_option(&self, session_id: &str, config_id: &str, value: &str) -> bool {
+        self.tx
+            .send(WorkerCommand::SendRequest {
+                method: "session/set_config_option",
+                params: json!({
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": value,
+                }),
+                pending: PendingRequest::SetConfigOption {
+                    session_id: session_id.into(),
+                    config_id: config_id.into(),
+                },
+            })
+            .is_ok()
     }
 
     pub(crate) fn send_prompt(
@@ -657,12 +673,18 @@ fn handle_response(
                 });
             }
         }
-        (PendingRequest::SetConfigOption, Ok(val)) => {
-            if let Some(opts) = val.get("configOptions") {
-                let _ = ev_tx.send_blocking(AgyEvent::ConfigUpdated {
-                    config_options: protocol::parse_config_options(opts),
-                });
-            }
+        (
+            PendingRequest::SetConfigOption {
+                session_id,
+                config_id,
+            },
+            Ok(val),
+        ) => {
+            let _ = ev_tx.send_blocking(AgyEvent::ConfigUpdated {
+                session_id,
+                config_id,
+                config_options: protocol::parse_config_options(&val["configOptions"]),
+            });
         }
         (PendingRequest::Prompt { turn_id }, Ok(val)) => {
             let stop_reason = val
@@ -697,7 +719,17 @@ fn handle_response(
                 PendingRequest::ListSessions { .. } => "Load history",
                 PendingRequest::NewSession => "Start session",
                 PendingRequest::LoadSession { .. } => "Open conversation",
-                PendingRequest::SetConfigOption => "Update option",
+                PendingRequest::SetConfigOption {
+                    session_id,
+                    config_id,
+                } => {
+                    let _ = ev_tx.send_blocking(AgyEvent::ConfigUpdated {
+                        session_id,
+                        config_id,
+                        config_options: Vec::new(),
+                    });
+                    "Update option"
+                }
                 PendingRequest::Prompt { turn_id } => {
                     let _ = ev_tx.send_blocking(AgyEvent::PromptFinished {
                         turn_id,

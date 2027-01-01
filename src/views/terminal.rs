@@ -47,6 +47,7 @@ mod element;
 mod grid;
 mod input;
 mod snap;
+mod team;
 
 use diff::DiffView;
 use element::{TerminalElement, TerminalGeometry, TerminalRenderCache};
@@ -530,6 +531,9 @@ pub(crate) struct TerminalView {
     last_terminal_id: Option<u64>,
     next_id: u64,
     agent_bridge: agent_bridge::AgentCoordinator,
+    inspected_worker: Option<u64>,
+    worker_chats: std::collections::HashMap<u64, team::ChatKey>,
+    collapsed_teams: std::collections::HashSet<u64>,
     fallback_focus: FocusHandle,
     close_pending: bool,
     files_locked: bool,
@@ -618,6 +622,9 @@ impl TerminalView {
             last_terminal_id: Some(1),
             next_id: 2,
             agent_bridge: agent_bridge::AgentCoordinator::default(),
+            inspected_worker: None,
+            worker_chats: Default::default(),
+            collapsed_teams: Default::default(),
             fallback_focus: cx.focus_handle(),
             close_pending: false,
             files_locked: false,
@@ -748,6 +755,9 @@ impl TerminalView {
             self.last_terminal_id = Some(t.id);
         }
         self.activate(cx);
+        if self.focus_inspected_worker(w, cx) {
+            return;
+        }
         match self.tabs.get(self.active).map(|t| &t.content) {
             Some(TabContent::Terminal(s)) => w.focus(&s.read(cx).focus_handle),
             Some(TabContent::Agy(p)) => p.update(cx, |p, cx| p.focus(w, cx)),
@@ -1033,6 +1043,9 @@ impl TerminalView {
     }
 
     pub(crate) fn close_active_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.dismiss_worker(w, cx) {
+            return;
+        }
         if let Some(tab) = self.tabs.get(self.active) {
             self.close_tab(tab.id, w, cx);
         }
@@ -1050,8 +1063,13 @@ impl TerminalView {
             return;
         }
         let len = self.tabs.len();
-        let idx = (self.active + if reverse { len - 1 } else { 1 }) % len;
-        self.select_tab(self.tabs[idx].id, w, cx);
+        for step in 1..=len {
+            let idx = (self.active + if reverse { len - step } else { step }) % len;
+            if self.worker_owner(self.tabs[idx].id).is_none() {
+                self.select_tab(self.tabs[idx].id, w, cx);
+                break;
+            }
+        }
     }
 
     pub(crate) fn activate(&mut self, cx: &mut Context<Self>) {
@@ -1137,7 +1155,10 @@ impl TerminalView {
     ) -> u64 {
         let id = reserved_id.unwrap_or_else(|| self.next_tab_id());
         let sub = cx.subscribe_in(&pane, w, move |v, _, ev: &AgyPaneEvent, w, cx| match ev {
-            AgyPaneEvent::OpenFile(path) => v.open_file(path.clone(), w, cx),
+            AgyPaneEvent::OpenFile(path) => {
+                v.dismiss_worker(w, cx);
+                v.open_file(path.clone(), w, cx)
+            }
             AgyPaneEvent::MetadataChanged => {
                 v.poll_agent_bridge(w, cx);
                 cx.emit(TerminalPanelEvent::ContentChanged);
@@ -1180,7 +1201,10 @@ impl TerminalView {
     ) -> u64 {
         let id = reserved_id.unwrap_or_else(|| self.next_tab_id());
         let sub = cx.subscribe_in(&pane, w, move |v, _, ev: &CodexPaneEvent, w, cx| match ev {
-            CodexPaneEvent::OpenFile(path) => v.open_file(path.clone(), w, cx),
+            CodexPaneEvent::OpenFile(path) => {
+                v.dismiss_worker(w, cx);
+                v.open_file(path.clone(), w, cx)
+            }
             CodexPaneEvent::MetadataChanged => {
                 v.poll_agent_bridge(w, cx);
                 cx.emit(TerminalPanelEvent::ContentChanged);
@@ -1196,6 +1220,11 @@ impl TerminalView {
     }
 
     fn select_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(owner) = self.worker_owner(id) {
+            self.inspect_worker(owner, id, w, cx);
+            return true;
+        }
+        self.inspected_worker = None;
         let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
             return false;
         };
@@ -1271,6 +1300,18 @@ impl TerminalView {
             ed.update(cx, |e, cx| e.request_close(w, cx));
             return;
         }
+        if self.has_team(id) {
+            self.confirm_if(
+                true,
+                "Close this conversation?",
+                "This will also close its delegated agents and stop any running work.",
+                "Close team",
+                w,
+                cx,
+                move |v, w, cx| v.remove_tab(id, w, cx),
+            );
+            return;
+        }
         if let Some(agy) = tab.content.agy() {
             let working = agy.read(cx).is_working();
             self.confirm_if(
@@ -1323,6 +1364,22 @@ impl TerminalView {
     }
 
     fn remove_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
+        if self.has_team(id) {
+            let children: Vec<_> = self
+                .tabs
+                .iter()
+                .filter(|t| self.worker_owner(t.id) == Some(id))
+                .map(|t| t.id)
+                .collect();
+            for child in children {
+                self.remove_tab(child, w, cx);
+            }
+        }
+        self.collapsed_teams.remove(&id);
+        self.worker_chats.remove(&id);
+        if self.inspected_worker == Some(id) {
+            self.inspected_worker = None;
+        }
         if self.rename.as_ref().is_some_and(|r| r.0 == id) {
             self.rename = None;
         }
@@ -1345,6 +1402,11 @@ impl TerminalView {
             return;
         }
         self.active = selection_after_removal(self.active, idx, self.tabs.len());
+        if let Some(parent) = self.worker_owner(self.tabs[self.active].id)
+            && let Some(index) = self.tabs.iter().position(|t| t.id == parent)
+        {
+            self.active = index;
+        }
         if let Some(slot) = vacated {
             self.cells[slot] = None;
         }
@@ -1443,6 +1505,7 @@ impl TerminalView {
         }
         let running = self.tabs.iter().any(|tab| {
             tab.id != keep_id
+                && self.worker_owner(tab.id) != Some(keep_id)
                 && match &tab.content {
                     TabContent::Terminal(session) => session.read(cx).status.is_running(),
                     TabContent::Agy(pane) => pane.read(cx).is_working(),
@@ -1450,7 +1513,7 @@ impl TerminalView {
                     _ => false,
                 }
         });
-        let n = self.tabs.len() - 1;
+        let n = self.tab_ids().len().saturating_sub(1);
         let title = format!("Close {n} other tab{}?", if n == 1 { "" } else { "s" });
         self.confirm_if(
             running,
@@ -1467,8 +1530,18 @@ impl TerminalView {
         if self.rename.as_ref().is_some_and(|r| r.0 != keep_id) {
             self.rename = None;
         }
-        self.tabs
-            .retain(|t| t.id == keep_id || Self::is_protected_editor(t, cx));
+        let keep_workers: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|t| self.worker_owner(t.id) == Some(keep_id))
+            .map(|t| t.id)
+            .collect();
+        self.tabs.retain(|t| {
+            t.id == keep_id || keep_workers.contains(&t.id) || Self::is_protected_editor(t, cx)
+        });
+        self.collapsed_teams.retain(|id| *id == keep_id);
+        self.worker_chats.retain(|id, _| keep_workers.contains(id));
+        self.inspected_worker = None;
         self.on_other_tabs_closed(keep_id, w, cx);
         self.active = self.tabs.iter().position(|t| t.id == keep_id).unwrap_or(0);
         let next = self
@@ -2033,19 +2106,23 @@ impl EventEmitter<TerminalPanelEvent> for TerminalView {}
 
 impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_content = self.tabs.get(self.active).map(|t| t.content.view());
+        let active_content = self
+            .tabs
+            .get(self.active)
+            .filter(|_| self.grid.is_single())
+            .map(|t| self.agent_content(t, cx));
         let (mut term_idx, single_pane) = (0, self.grid.is_single());
         let entries: Vec<TabEntry> = self
             .tabs
             .iter()
+            .filter(|t| self.worker_owner(t.id).is_none())
             .map(|t| self.build_tab_entry(t, &mut term_idx, single_pane, cx))
             .collect();
-        let can_close_others = self.tabs.len() > 1;
+        let can_close_others = entries.len() > 1;
         let close_hint = Keymap::global(cx).hint(Shortcut::CloseTerminal);
         let tabs: Vec<_> = entries
             .iter()
-            .enumerate()
-            .map(|(i, e)| {
+            .map(|e| {
                 let rename = self
                     .rename
                     .as_ref()
@@ -2053,7 +2130,7 @@ impl Render for TerminalView {
                     .map(|r| r.1.clone());
                 workspace_tab(
                     e,
-                    i == self.active,
+                    self.tabs.get(self.active).is_some_and(|t| t.id == e.id),
                     can_close_others,
                     rename,
                     &close_hint,
@@ -2227,7 +2304,8 @@ impl Render for TerminalView {
             .min_h_0()
             .flex()
             .flex_col();
-        root.bg(theme::canvas())
+        root.relative()
+            .bg(theme::canvas())
             .child(
                 hdr.child(strip.flex().items_center().children(tabs))
                     .child(new_btn)
@@ -2236,6 +2314,7 @@ impl Render for TerminalView {
                     .when(entries.len() > 1, |h| h.child(self.tab_list(entries, cx))),
             )
             .when_some(body, |p, body| p.child(body))
+            .children(self.worker_modal(cx))
             .when(self.tabs.is_empty(), |p| {
                 p.child(pane_placeholder("Open a file or create a terminal"))
             })
@@ -2290,7 +2369,7 @@ impl TerminalView {
                 let p = pane.read(cx);
                 let label = p.title();
                 let working = p.is_working();
-                let attention = p.needs_attention();
+                let attention = p.needs_attention() || self.worker_attention(tab.id, cx);
                 let tip = TabTooltip::Agy(label.clone(), working, attention);
                 let badge = working.then_some((SharedString::new_static("●"), theme::modified()));
                 (
@@ -2306,7 +2385,7 @@ impl TerminalView {
                 let p = pane.read(cx);
                 let label = p.title();
                 let working = p.is_working();
-                let attention = p.needs_attention();
+                let attention = p.needs_attention() || self.worker_attention(tab.id, cx);
                 let tip = TabTooltip::Codex(label.clone(), working, attention);
                 (
                     label,

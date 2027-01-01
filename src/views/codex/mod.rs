@@ -16,7 +16,9 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
-use crate::services::agent_bridge::{AgentStatus, TurnSnapshot, TurnState};
+use crate::services::agent_bridge::{
+    AgentStatus, ModelSetup, TurnSnapshot, TurnState, WorkerModel,
+};
 use crate::services::agy::context::{self, ContextAttachment};
 use crate::services::agy::protocol::{
     PlanEntry, PlanStatus, SubagentStatus, parse_subagent_model_and_reasoning,
@@ -354,6 +356,8 @@ impl Turn {
 pub(super) struct CodexPane {
     bridge_server: Option<crate::services::capabilities::Server>,
     chat_generation: u64,
+    delegated: bool,
+    pub(super) model_setup: ModelSetup,
     servers: Vec<crate::services::capabilities::Server>,
     capabilities: super::capabilities::Overlay,
     references: Vec<(String, serde_json::Value)>,
@@ -623,6 +627,10 @@ impl CodexPane {
             pane.access = access;
             pane.approval_policy = CodexApprovalPolicy::Auto;
         }
+        pane.delegated = worker_access.is_some();
+        if pane.delegated {
+            pane.viewing_history = false;
+        }
         pane
     }
 
@@ -675,6 +683,8 @@ impl CodexPane {
         Self {
             bridge_server: None,
             chat_generation: 0,
+            delegated: false,
+            model_setup: ModelSetup::Ready,
             servers: vec![],
             capabilities: None,
             references: vec![],
@@ -976,6 +986,7 @@ impl CodexPane {
 
     pub(super) fn clear_session_overlays(&mut self) {
         self.chat_generation = self.chat_generation.wrapping_add(1);
+        self.model_setup = ModelSetup::Ready;
         self.plan.clear();
         self.plan_explanation = None;
         self.subagents.clear();
@@ -1187,9 +1198,20 @@ impl CodexPane {
                 metadata = true;
                 self.error = None;
             }
-            CodexEvent::ThreadOpened => {}
-            CodexEvent::ModelsListed(models) => self.apply_models(models),
-            CodexEvent::ModelsFailed(error) => self.model_failure(error),
+            CodexEvent::ThreadOpened(id) => {
+                self.catalog.thread_id = Some(id);
+                metadata = true;
+            }
+            CodexEvent::ModelsListed(models) => {
+                self.apply_models(models);
+                self.apply_worker_model();
+                metadata = true;
+            }
+            CodexEvent::ModelsFailed(error) => {
+                self.model_failure(error);
+                self.apply_worker_model();
+                metadata = true;
+            }
             CodexEvent::ThreadsListed(threads) => self.apply_threads(threads),
             CodexEvent::ThreadsFailed(error) => self.threads_failure(error),
             CodexEvent::HistoryLoaded {
@@ -1298,6 +1320,7 @@ impl CodexPane {
                     && let Some(turn) = self.turns.last_mut()
                 {
                     turn.upsert_tool(info, ToolStatus::Running);
+                    metadata = self.delegated;
                 }
             }
             CodexEvent::ToolOutputDelta { id, delta } => {
@@ -1317,6 +1340,7 @@ impl CodexPane {
                         ToolStatus::Complete
                     };
                     turn.upsert_tool(info, status);
+                    metadata = self.delegated;
                 }
             }
             CodexEvent::ApprovalRequested(req) => {
@@ -1417,11 +1441,80 @@ impl CodexPane {
         self.chat_generation
     }
 
+    pub(super) fn bridge_selection(&self) -> (Option<&str>, Option<&str>) {
+        let selected = &self.catalog.selection;
+        (selected.model.as_deref(), selected.effort.as_deref())
+    }
+
+    pub(super) fn bridge_models(&self) -> serde_json::Value {
+        use serde_json::json;
+        if !matches!(self.catalog.models_state, catalog::LoadState::Ready) {
+            return json!([]);
+        }
+        self.catalog
+            .models
+            .iter()
+            .map(|m| {
+                json!({
+                    "id": m.id,
+                    "label": m.label,
+                    "default": m.is_default,
+                    "default_reasoning_effort": m.default_effort,
+                    "reasoning_efforts": m.efforts.iter().map(|e| &e.id).collect::<Vec<_>>(),
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn bridge_pick(&mut self, choice: WorkerModel, cx: &mut Context<Self>) {
+        self.model_setup = ModelSetup::Pending(choice);
+        self.apply_worker_model();
+        cx.notify();
+    }
+
+    fn apply_worker_model(&mut self) {
+        let ModelSetup::Pending(choice) = &self.model_setup else {
+            return;
+        };
+        match self.catalog.models_state {
+            catalog::LoadState::Loading => return,
+            catalog::LoadState::Failed(_) => {
+                self.model_setup = ModelSetup::Failed("Codex could not load its model list.");
+                return;
+            }
+            catalog::LoadState::Ready => {}
+        }
+        let id = choice
+            .model
+            .as_ref()
+            .or(self.catalog.selection.model.as_ref());
+        let Some(model) = self.catalog.models.iter().find(|m| Some(&m.id) == id) else {
+            self.model_setup = ModelSetup::Failed("Choose a model ID from list_agent_models.");
+            return;
+        };
+        if let Some(effort) = &choice.effort
+            && !model.efforts.iter().any(|e| e.id == *effort)
+        {
+            self.model_setup = ModelSetup::Failed("Unsupported reasoning_effort for this model.");
+            return;
+        }
+        if choice.model.is_some() {
+            self.catalog.select_model(choice.model.clone());
+        }
+        if choice.effort.is_some() {
+            self.catalog.selection.effort = choice.effort.clone();
+        }
+        self.model_setup = ModelSetup::Ready;
+    }
+
     pub(super) fn bridge_status(&self) -> AgentStatus {
         if self.demo || self.connection == Connection::Disconnected {
             return AgentStatus::Offline;
         }
-        if self.connection == Connection::Starting {
+        if self.connection == Connection::Starting
+            || matches!(self.model_setup, ModelSetup::Pending(_))
+            || (self.delegated && matches!(self.catalog.models_state, catalog::LoadState::Loading))
+        {
             return AgentStatus::Starting;
         }
         if self.worker.is_none() || self.catalog.pending.is_some() || !self.catalog.can_send() {
@@ -1442,6 +1535,9 @@ impl CodexPane {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<u64, &'static str> {
+        if let ModelSetup::Failed(reason) = self.model_setup {
+            return Err(reason);
+        }
         if self.bridge_status() != AgentStatus::Idle {
             return Err("Codex tab is not idle.");
         }
@@ -1455,6 +1551,45 @@ impl CodexPane {
         self.is_working()
             .then(|| self.turns.last().map(|t| t.id))
             .flatten()
+    }
+
+    pub(super) fn conversation_id(&self) -> Option<&str> {
+        self.catalog.thread_id.as_deref()
+    }
+
+    pub(super) fn overlay_open(&self) -> bool {
+        self.popover.is_some()
+            || self.composer_menu.is_some()
+            || self.autocomplete.is_some()
+            || self.image_preview.is_some()
+            || self.capabilities.is_some()
+    }
+
+    pub(super) fn worker_summary(&self) -> Option<(TurnState, Option<String>)> {
+        self.turns.last().map(Self::turn_summary)
+    }
+
+    fn turn_summary(turn: &Turn) -> (TurnState, Option<String>) {
+        let state = match turn.status {
+            Status::Working | Status::Stopping => TurnState::Working,
+            Status::NeedsApproval | Status::NeedsInput => TurnState::NeedsInput,
+            Status::Complete => TurnState::Completed,
+            Status::Stopped => TurnState::Stopped,
+            Status::Failed => TurnState::Failed,
+        };
+        let activity = turn
+            .tools
+            .iter()
+            .rev()
+            .find(|tool| tool.status == ToolStatus::Running)
+            .map(|tool| {
+                format!(
+                    "{} {}",
+                    tool.verb(),
+                    tool.title.chars().take(96).collect::<String>()
+                )
+            });
+        (state, activity)
     }
 
     fn turn_snapshot(turn: &Turn) -> TurnSnapshot {
@@ -2192,7 +2327,13 @@ impl CodexPane {
 
     fn on_pane_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = e.keystroke.modifiers;
-        if m.control && !m.shift && !m.alt && !m.platform && e.keystroke.key == "k" {
+        if !self.delegated
+            && m.control
+            && !m.shift
+            && !m.alt
+            && !m.platform
+            && e.keystroke.key == "k"
+        {
             self.viewing_history = true;
             self.search_open = true;
             self.composer_menu = None;
@@ -3775,7 +3916,7 @@ impl Render for CodexPane {
                         ),
                 )
             })
-            .when(!show_history, |root| {
+            .when(!show_history && !self.delegated, |root| {
                 root.child(self.render_conversation_header(cx))
             })
             .child(if show_history {

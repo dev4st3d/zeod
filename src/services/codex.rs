@@ -272,7 +272,7 @@ pub(crate) enum CodexEvent {
         selection: CodexSelection,
     },
     HistoryFailed(String),
-    ThreadOpened,
+    ThreadOpened(String),
     ReasoningDelta(String),
     ProgressDelta {
         id: String,
@@ -1595,7 +1595,7 @@ impl<'a, W: Write> Session<'a, W> {
                 self.thread_access = turn.access;
                 self.thread = Some(id.into());
                 self.thread_needs_resume = false;
-                self.emit(CodexEvent::ThreadOpened)?;
+                self.emit(CodexEvent::ThreadOpened(id.into()))?;
                 self.start_turn()
             }
             Request::StartTurn(sequence) => {
@@ -3089,7 +3089,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(rx.try_recv(), Ok(CodexEvent::Ready));
-        assert_eq!(rx.try_recv(), Ok(CodexEvent::ThreadOpened));
+        assert_eq!(rx.try_recv(), Ok(CodexEvent::ThreadOpened("t".into())));
         assert_eq!(rx.try_recv(), Ok(CodexEvent::MessageDelta("Hello ".into())));
         assert_eq!(rx.try_recv(), Ok(CodexEvent::MessageDelta("there".into())));
         assert_eq!(

@@ -41,8 +41,10 @@ Open **+ → Capabilities** in a chat, type `/tools`, or use **Settings → Agen
 
 Every top-level AGY and Codex tab in a project automatically connects to Zeod's built-in local `zeod` MCP server (bound strictly to `127.0.0.1` with a per-tab token revoked on close). Ask either model directly—no slash commands or manual forwarding—to collaborate with the other agent, spawn fresh workers, hold multi-turn reviews, or dispatch parallel tasks across tabs in the same project.
 
-- **Tools exposed to the master agent:** `list_agents`, `spawn_agent`, `send_message` (`wait=true` for back-and-forth conversation, `wait=false` for parallel work), `wait_for_agent`, `read_agent`, and `stop_agent`.
-- **Autonomy and boundaries:** Spawned worker tabs appear as normal project tabs so you can watch live output or step in anytime. Spawned Codex workers default to workspace-write with Auto approval, and spawned AGY workers launch in auto mode. Workers stay scoped to the same project and do not receive the bridge server themselves, preventing recursive spawning. Only worker tabs spawned by that master can be closed automatically.
+- **Parent tools** include `list_agents`, `list_agent_models`, `spawn_agent`, `send_message` (`wait=true` for back-and-forth conversation, `wait=false` for parallel work), `wait_for_agent`, `read_agent`, and `stop_agent`.
+- **Worker models** come from each provider's live picker. Pass `model` and optional `reasoning_effort` IDs to `spawn_agent` or `send_message`. If the provider has no open chat, use `spawn_agent` to get its choices, then send the first message with the returned `id` as `agent_id`. Only the parent conversation can change its workers' settings. AGY lists efforts for the currently selected model. An unsupported choice blocks the prompt until the parent retries with valid IDs.
+- **Delegated agents** appear in the parent conversation’s collapsible Agents list. Select a row to open its live chat, answer a request or queue a follow-up. Escape or a click on the backdrop returns to the parent while work continues. End session releases an idle agent. Closing the parent also closes its team after confirmation.
+- **Autonomy and boundaries:** Spawned Codex workers default to workspace-write with Auto approval, and spawned AGY workers launch in auto mode. Workers stay scoped to the same project and do not receive the bridge server themselves, preventing recursive spawning. Only workers spawned by that parent can be closed automatically.
 
 ## Panes
 

@@ -19,7 +19,9 @@ use self::state::{
     QueuedPrompt, RightPopover, RuleBucket, TurnStatus, detect_autocomplete_trigger,
     format_duration, format_relative_time,
 };
-use crate::services::agent_bridge::{AgentStatus, TurnSnapshot, TurnState};
+use crate::services::agent_bridge::{
+    AgentStatus, ModelSetup, TurnSnapshot, TurnState, WorkerModel,
+};
 use crate::services::agy::{
     AgyEvent, AgyLaunchConfig, AgyWorker,
     context::{self, ContextAttachment},
@@ -53,6 +55,9 @@ pub(crate) enum AgyPaneEvent {
 pub(crate) struct AgyPane {
     bridge_server: Option<crate::services::capabilities::Server>,
     chat_generation: u64,
+    delegated: bool,
+    pub(super) model_setup: ModelSetup,
+    pending_worker_option: Option<(String, String)>,
     session_start_error: bool,
     servers: Vec<crate::services::capabilities::Server>,
     capabilities: super::capabilities::Overlay,
@@ -226,6 +231,10 @@ impl AgyPane {
         }
         let mut pane = Self::with_settings(workspace, git_branch, settings, window, cx);
         pane.bridge_server = if auto_worker { None } else { bridge_server };
+        pane.delegated = auto_worker;
+        if auto_worker {
+            pane.s.viewing_history = false;
+        }
         pane.start_worker(window, cx);
         pane
     }
@@ -297,6 +306,9 @@ impl AgyPane {
         Self {
             bridge_server: None,
             chat_generation: 0,
+            delegated: false,
+            model_setup: ModelSetup::Ready,
+            pending_worker_option: None,
             session_start_error: false,
             servers: vec![],
             capabilities: None,
@@ -389,6 +401,7 @@ impl AgyPane {
     }
 
     pub(crate) fn start_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_worker_model();
         self.image_preview = None;
         self.cancel_pending_interactive_requests();
         if let Some(old_id) = self.s.session_id.take()
@@ -434,6 +447,7 @@ impl AgyPane {
     }
 
     pub(super) fn restart_worker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_worker_model();
         self.cancel_pending_interactive_requests();
         self.chat_generation = self.chat_generation.wrapping_add(1);
         self.session_start_error = false;
@@ -531,7 +545,7 @@ impl AgyPane {
             AgyEvent::SessionOpened { replayed, opened } => {
                 self.session_start_error = false;
                 self.s.session_id = Some(opened.session_id);
-                if !opened.config_options.is_empty() {
+                if self.delegated || !opened.config_options.is_empty() {
                     self.s.config_options = opened.config_options;
                 }
                 if let Some(mode) = opened.current_mode {
@@ -556,8 +570,12 @@ impl AgyPane {
                     && let Some(sid) = self.s.session_id.clone()
                     && let Some(worker) = &self.worker
                 {
-                    worker.set_config_option(&sid, "mode", &self.s.settings.default_mode);
+                    let mode = &self.s.settings.default_mode;
+                    if worker.set_config_option(&sid, "mode", mode) && self.delegated {
+                        self.pending_worker_option = Some(("mode".into(), mode.clone()));
+                    }
                 }
+                self.apply_worker_model();
                 cx.emit(AgyPaneEvent::MetadataChanged);
             }
             AgyEvent::SessionUpdate { session_id, update } => {
@@ -572,12 +590,45 @@ impl AgyPane {
                 }
                 self.apply_session_update(update, cx);
             }
-            AgyEvent::ConfigUpdated { config_options } => {
+            AgyEvent::ConfigUpdated {
+                session_id,
+                config_id,
+                config_options,
+            } => {
+                if self.s.session_id.as_ref() != Some(&session_id) {
+                    return;
+                }
+                let confirmed = self
+                    .pending_worker_option
+                    .as_ref()
+                    .and_then(|(key, value)| {
+                        (key == &config_id).then(|| {
+                            config_options
+                                .iter()
+                                .any(|o| o.id == *key && o.current_value == *value)
+                        })
+                    });
                 if !config_options.is_empty() {
                     if let Some(m) = config_options.iter().find(|o| o.id == "mode") {
                         self.s.current_mode = m.current_value.clone();
                     }
                     self.s.config_options = config_options;
+                }
+                if let Some(confirmed) = confirmed {
+                    self.pending_worker_option = None;
+                    let changed_model = matches!(
+                        &self.model_setup,
+                        ModelSetup::Pending(WorkerModel { model: Some(id), .. })
+                            if self.s.config_option("thought_level").is_some_and(|o| o.id == config_id)
+                            && self.bridge_selection().0 != Some(id.as_str())
+                    );
+                    if changed_model || (!confirmed && config_id != "mode") {
+                        self.model_setup =
+                            ModelSetup::Failed("AGY did not confirm the selected option.");
+                    } else {
+                        self.apply_worker_model();
+                    }
+                    cx.emit(AgyPaneEvent::MetadataChanged);
                 }
             }
             AgyEvent::PermissionRequested(req) => {
@@ -775,6 +826,15 @@ impl AgyPane {
                         turn.promote_answer_to_progress();
                     }
                     turn.upsert_tool(&tc);
+                    if self.delegated
+                        && (is_new_tool
+                            || matches!(
+                                tc.status,
+                                ToolCallStatus::Completed | ToolCallStatus::Failed
+                            ))
+                    {
+                        cx.emit(AgyPaneEvent::MetadataChanged);
+                    }
                 }
             }
             SessionUpdate::Plan {
@@ -1398,6 +1458,82 @@ impl AgyPane {
         self.chat_generation
     }
 
+    fn reset_worker_model(&mut self) {
+        self.model_setup = ModelSetup::Ready;
+        self.pending_worker_option = None;
+    }
+
+    pub(super) fn bridge_selection(&self) -> (Option<&str>, Option<&str>) {
+        let current = |key| self.s.config_option(key).map(|o| o.current_value.as_str());
+        (current("model"), current("thought_level"))
+    }
+
+    pub(super) fn bridge_models(&self) -> serde_json::Value {
+        use serde_json::json;
+        let Some(model) = self.s.config_option("model") else {
+            return json!([]);
+        };
+        let efforts = self.s.config_option("thought_level");
+        model
+            .options
+            .iter()
+            .map(|m| {
+                let mut entry = json!({ "id": m.value, "label": m.name });
+                // ACP only reports effort choices for the active model.
+                if m.value == model.current_value {
+                    entry["reasoning_efforts"] = json!(
+                        efforts
+                            .iter()
+                            .flat_map(|o| &o.options)
+                            .map(|e| &e.value)
+                            .collect::<Vec<_>>()
+                    );
+                }
+                entry
+            })
+            .collect()
+    }
+
+    pub(super) fn bridge_pick(&mut self, choice: WorkerModel, cx: &mut Context<Self>) {
+        self.model_setup = ModelSetup::Pending(choice);
+        self.apply_worker_model();
+        cx.notify();
+    }
+
+    fn apply_worker_model(&mut self) {
+        let ModelSetup::Pending(choice) = &self.model_setup else {
+            return;
+        };
+        let (Some(sid), Some(worker)) = (&self.s.session_id, &self.worker) else {
+            return;
+        };
+        if self.pending_worker_option.is_some() {
+            return;
+        }
+        // Each ACP response replaces the options. Validate effort only after the model settles.
+        let settings = [("model", &choice.model), ("thought_level", &choice.effort)];
+        for &(key, requested) in &settings {
+            let Some(value) = requested else { continue };
+            let Some(option) = self
+                .s
+                .config_option(key)
+                .filter(|opt| opt.options.iter().any(|o| o.value == *value))
+            else {
+                self.model_setup = ModelSetup::Failed("Unsupported AGY model or reasoning_effort.");
+                return;
+            };
+            if option.current_value != *value {
+                if worker.set_config_option(sid, &option.id, value) {
+                    self.pending_worker_option = Some((option.id.clone(), value.clone()));
+                } else {
+                    self.model_setup = ModelSetup::Failed("Could not update AGY settings.");
+                }
+                return;
+            }
+        }
+        self.model_setup = ModelSetup::Ready;
+    }
+
     pub(super) fn bridge_status(&self) -> AgentStatus {
         match self.s.connection {
             ConnectionState::Connecting => return AgentStatus::Starting,
@@ -1413,7 +1549,7 @@ impl AgyPane {
         {
             return AgentStatus::Offline;
         }
-        if self.s.session_id.is_none() {
+        if self.s.session_id.is_none() || matches!(self.model_setup, ModelSetup::Pending(_)) {
             return AgentStatus::Starting;
         }
         if self.needs_attention() {
@@ -1431,6 +1567,9 @@ impl AgyPane {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<u64, &'static str> {
+        if let ModelSetup::Failed(reason) = self.model_setup {
+            return Err(reason);
+        }
         if self.bridge_status() != AgentStatus::Idle {
             return Err("AGY tab is not idle.");
         }
@@ -1442,6 +1581,49 @@ impl AgyPane {
 
     pub(super) fn bridge_active_turn_id(&self) -> Option<u64> {
         self.s.active_turn_id
+    }
+
+    pub(super) fn conversation_id(&self) -> Option<&str> {
+        self.s.session_id.as_deref()
+    }
+
+    pub(super) fn overlay_open(&self) -> bool {
+        self.s.popover.is_some()
+            || self.s.composer_menu.is_some()
+            || self.image_preview.is_some()
+            || self.capabilities.is_some()
+    }
+
+    pub(super) fn worker_summary(&self) -> Option<(TurnState, Option<String>)> {
+        self.s.turns.last().map(Self::turn_summary)
+    }
+
+    fn turn_summary(turn: &ConversationTurn) -> (TurnState, Option<String>) {
+        let state = match &turn.status {
+            TurnStatus::Working => TurnState::Working,
+            TurnStatus::NeedsApproval | TurnStatus::NeedsInput => TurnState::NeedsInput,
+            TurnStatus::Completed => TurnState::Completed,
+            TurnStatus::Paused => TurnState::Stopped,
+            TurnStatus::Failed(_) => TurnState::Failed,
+        };
+        let activity = turn
+            .tool_calls
+            .iter()
+            .rev()
+            .find(|tool| {
+                matches!(
+                    tool.status,
+                    ToolCallStatus::Pending | ToolCallStatus::InProgress
+                )
+            })
+            .map(|tool| {
+                format!(
+                    "{} {}",
+                    tool.verb(),
+                    tool.title.chars().take(96).collect::<String>()
+                )
+            });
+        (state, activity)
     }
 
     fn turn_snapshot(turn: &ConversationTurn) -> TurnSnapshot {
@@ -1728,6 +1910,7 @@ impl AgyPane {
         {
             worker.close_session(&old_id);
         }
+        self.reset_worker_model();
         self.chat_generation = self.chat_generation.wrapping_add(1);
         self.session_start_error = false;
         let sessions = if self.s.show_all_conversations {
@@ -1782,7 +1965,13 @@ impl AgyPane {
 
     fn on_pane_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = e.keystroke.modifiers;
-        if m.control && !m.shift && !m.alt && !m.platform && e.keystroke.key == "k" {
+        if !self.delegated
+            && m.control
+            && !m.shift
+            && !m.alt
+            && !m.platform
+            && e.keystroke.key == "k"
+        {
             self.s.viewing_history = true;
             self.s.search_open = true;
             self.s.composer_menu = None;
@@ -3245,7 +3434,7 @@ impl Render for AgyPane {
                         ),
                 )
             })
-            .when(!show_history, |root| {
+            .when(!show_history && !self.delegated, |root| {
                 root.child(self.render_conversation_header(cx))
             })
             .child(if show_history {
