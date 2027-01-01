@@ -1,5 +1,6 @@
 pub(crate) mod agent_ui;
 pub(crate) mod agy;
+mod capabilities;
 mod codex;
 mod commit_text;
 mod controls;

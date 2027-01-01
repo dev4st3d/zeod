@@ -46,10 +46,14 @@ mod tests;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AgyPaneEvent {
     OpenFile(PathBuf),
+    Handoff(String),
     MetadataChanged,
 }
 
 pub(crate) struct AgyPane {
+    servers: Vec<crate::services::capabilities::Server>,
+    capabilities: super::capabilities::Overlay,
+    custom_agent: Option<String>,
     pub(super) workspace: PathBuf,
     pub(super) git_branch: Option<SharedString>,
     focus_handle: FocusHandle,
@@ -265,6 +269,9 @@ impl AgyPane {
         };
 
         Self {
+            servers: vec![],
+            capabilities: None,
+            custom_agent: None,
             workspace,
             git_branch,
             focus_handle,
@@ -366,7 +373,7 @@ impl AgyPane {
         self.update_composer_placeholder(window, cx);
         if let Some(worker) = &self.worker {
             worker.list_sessions(Some(self.workspace.as_path()));
-            worker.new_session(&self.workspace);
+            worker.new_session(&self.workspace, &self.servers);
         }
         self.focus(window, cx);
         cx.emit(AgyPaneEvent::MetadataChanged);
@@ -409,6 +416,7 @@ impl AgyPane {
         self.s.loading_sessions = true;
         self.s.banner_notice = None;
         let launch = AgyLaunchConfig {
+            agent: self.custom_agent.clone(),
             workspace: self.workspace.clone(),
             sandbox: self.s.settings.sandbox_enabled,
             skip_permissions: self.s.settings.skip_permissions,
@@ -455,7 +463,7 @@ impl AgyPane {
                 self.s.connection = ConnectionState::Ready;
                 if let Some(worker) = &self.worker {
                     worker.list_sessions(Some(&self.workspace));
-                    worker.new_session(&self.workspace);
+                    worker.new_session(&self.workspace, &self.servers);
                 }
             }
             AgyEvent::AuthRequired { message } => {
@@ -1139,6 +1147,13 @@ impl AgyPane {
             cx.notify();
             return;
         }
+        if text == "$" {
+            let page = crate::services::capabilities::Page::Skills;
+            self.composer_input
+                .update(cx, |i, cx| i.set_value("", _window, cx));
+            self.open_capabilities(page, _window, cx);
+            return;
+        }
         match detect_autocomplete_trigger(text) {
             Some(('@', start, query)) => {
                 self.trigger_file_search(start, query, cx);
@@ -1268,6 +1283,11 @@ impl AgyPane {
     ) {
         self.s.autocomplete = None;
         match command_name {
+            "tools" => {
+                self.composer_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                self.open_capabilities(crate::services::capabilities::Page::Mcp, window, cx);
+            }
             "new" => {
                 self.composer_input
                     .update(cx, |inp, cx| inp.set_value("", window, cx));
@@ -1295,6 +1315,112 @@ impl AgyPane {
         }
     }
 
+    pub(super) fn can_receive_draft(&self, cx: &gpui::App) -> bool {
+        !self.is_working()
+            && self.composer_input.read(cx).value().is_empty()
+            && self.s.attachments.is_empty()
+            && self.s.queued.is_empty()
+            && self.capabilities.is_none()
+            && !self.needs_attention()
+    }
+    pub(super) fn receive_draft(&mut self, text: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.s.suppress_autocomplete_once = true;
+        self.composer_input
+            .update(cx, |i, cx| i.set_value(text, w, cx));
+        self.s.banner_notice = Some("Handoff draft · review before sending.".into());
+        self.focus(w, cx);
+        cx.notify();
+    }
+    fn handoff(&mut self, cx: &mut Context<Self>) {
+        self.s.composer_menu = None;
+        let draft = self.composer_input.read(cx).value().to_string();
+        let text = if draft.trim().is_empty() {
+            self.s
+                .turns
+                .last()
+                .map(|t| t.assistant_text.clone())
+                .unwrap_or_default()
+        } else {
+            draft
+        };
+        if text.trim().is_empty() {
+            self.s.banner_notice = Some("Write a draft or wait for a reply to hand off.".into());
+        } else {
+            cx.emit(AgyPaneEvent::Handoff(text));
+        }
+        cx.notify();
+    }
+    fn open_capabilities(
+        &mut self,
+        page: crate::services::capabilities::Page,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::capabilities::{Choice, Sheet};
+        use crate::services::capabilities::{Action, Provider, Source};
+        self.s.composer_menu = None;
+        self.s.autocomplete = None;
+        self.s.popover = None;
+        let source = Source {
+            servers: self.servers.clone(),
+            provider: Provider::Agy,
+            cwd: self.workspace.clone(),
+            in_pane: true,
+            client: None,
+            commands: self
+                .s
+                .commands
+                .iter()
+                .map(|c| (c.name.clone(), c.description.clone()))
+                .collect(),
+        };
+        let sheet = cx.new(|cx| Sheet::new(source, page, w, cx));
+        let sub = cx.subscribe_in(&sheet, w, |v, _, choice: &Choice, w, cx| {
+            v.capabilities = None;
+            match choice {
+                Choice::Use(action @ (Action::PaneServer(..) | Action::Forget(_))) => {
+                    let mut servers = v.servers.clone();
+                    if let Action::PaneServer(name, target) = action {
+                        if let Ok(server) =
+                            crate::services::capabilities::Server::parse(name, target)
+                        {
+                            servers.retain(|s| s.name != *name);
+                            servers.push(server);
+                        }
+                    } else if let Action::Forget(name) = action {
+                        servers.retain(|s| s.name != *name);
+                    }
+
+                    v.servers = servers;
+                    v.s.banner_notice =
+                        Some("MCP changes apply when you start or resume a chat.".into());
+                }
+                Choice::Use(Action::Insert(token, _)) => {
+                    let draft = v.composer_input.read(cx).value().to_string();
+
+                    let next = format!("{token} {draft}");
+                    v.s.suppress_autocomplete_once = true;
+                    v.composer_input
+                        .update(cx, |i, cx| i.set_value(next, w, cx));
+                }
+                Choice::Use(Action::Agent(name)) => {
+                    if v.s.is_working() || v.s.loading_conversation || !v.s.queued.is_empty() {
+                        v.s.banner_notice =
+                            Some("Finish the current turn before switching agents.".into());
+                    } else {
+                        v.custom_agent = (!name.is_empty()).then(|| name.clone());
+                        v.restart_worker(w, cx);
+                    }
+                }
+                _ => {}
+            }
+            v.focus(w, cx);
+            cx.notify();
+        });
+        sheet.update(cx, |v, cx| v.focus(w, cx));
+        self.capabilities = Some((sheet, sub));
+        cx.notify();
+    }
     pub(super) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.composer_input.read(cx).value().to_string();
         let trimmed = raw.trim().to_owned();
@@ -1303,6 +1429,12 @@ impl AgyPane {
         }
         // Handle local pane slash commands directly.
         match trimmed.as_str() {
+            "/tools" => {
+                self.composer_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                self.open_capabilities(crate::services::capabilities::Page::Mcp, window, cx);
+                return;
+            }
             "/new" => {
                 self.composer_input
                     .update(cx, |inp, cx| inp.set_value("", window, cx));
@@ -1456,7 +1588,7 @@ impl AgyPane {
         self.s.loading_conversation = true;
         self.s.viewing_history = false;
         if let Some(worker) = &self.worker {
-            worker.load_session(session_id, &self.workspace);
+            worker.load_session(session_id, &self.workspace, &self.servers);
         }
         cx.emit(AgyPaneEvent::MetadataChanged);
         cx.notify();
@@ -2968,6 +3100,9 @@ impl Render for AgyPane {
             .child(self.render_composer(window, cx))
             .when_some(self.render_right_popover(window, cx), |root, pop| {
                 root.child(pop)
+            })
+            .when_some(self.capabilities.as_ref(), |root, (sheet, _)| {
+                root.child(sheet.clone())
             })
             .when_some(self.image_preview.as_ref(), |root, (label, image)| {
                 root.child(self.render_image_preview(label, image, cx))

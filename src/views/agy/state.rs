@@ -1351,6 +1351,10 @@ pub(crate) fn default_local_commands() -> Vec<SlashCommandInfo> {
             description: "Browse and search recent conversations.".into(),
         },
         SlashCommandInfo {
+            name: "tools".into(),
+            description: "Browse capabilities and skills.".into(),
+        },
+        SlashCommandInfo {
             name: "permissions".into(),
             description: "Manage execution mode, sandbox, and allow/ask/deny rules.".into(),
         },

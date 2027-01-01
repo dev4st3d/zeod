@@ -318,10 +318,25 @@ pub(crate) enum CodexEvent {
     Exited(String),
 }
 
+#[derive(Clone)]
+pub(crate) struct CatalogClient(SyncSender<Input>);
+
+impl CatalogClient {
+    // Catalog timeouts must not interrupt an in-flight conversation.
+    pub(crate) fn call(&self, method: &'static str, params: Value) -> Option<Value> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.0.try_send(Input::Catalog(method, params, tx)).ok()?;
+        rx.recv_timeout(Duration::from_secs(20)).ok().flatten()
+    }
+}
+
 enum Input {
+    Servers(Vec<super::capabilities::Server>),
+    Catalog(&'static str, Value, SyncSender<Option<Value>>),
     Prompt(
         String,
         Vec<CodexImageInput>,
+        Vec<Value>,
         CodexAccess,
         CodexApprovalPolicy,
         CodexSelection,
@@ -361,6 +376,16 @@ impl CodexWorker {
         Ok(Self { tx, rx })
     }
 
+    pub(crate) fn set_servers(
+        &self,
+        servers: Vec<super::capabilities::Server>,
+    ) -> Result<(), String> {
+        self.send(Input::Servers(servers))
+    }
+    pub(crate) fn catalog(&self) -> CatalogClient {
+        CatalogClient(self.tx.clone())
+    }
+
     pub(crate) fn events(&self) -> Receiver<CodexEvent> {
         self.rx.clone()
     }
@@ -369,6 +394,7 @@ impl CodexWorker {
         &self,
         text: String,
         images: Vec<CodexImageInput>,
+        references: Vec<Value>,
         access: CodexAccess,
         approval_policy: CodexApprovalPolicy,
         selection: CodexSelection,
@@ -382,6 +408,7 @@ impl CodexWorker {
         self.send(Input::Prompt(
             text,
             images,
+            references,
             access,
             approval_policy,
             selection,
@@ -448,7 +475,7 @@ impl Drop for CodexWorker {
     }
 }
 
-fn binary() -> Option<PathBuf> {
+pub(crate) fn binary() -> Option<PathBuf> {
     // Resolve a concrete executable before assigning the child's project cwd.
     #[cfg(windows)]
     let names = ["codex.exe", "codex.cmd"];
@@ -620,9 +647,27 @@ fn run(
                     "Codex returned invalid output. Update the CLI, then reconnect.".into(),
                 );
             }
-            Input::Prompt(text, images, access, approval_policy, selection) => {
+            Input::Prompt(text, images, references, access, approval_policy, selection) => {
+                session.references = references;
                 session.prompt_with_options(text, images, access, approval_policy, selection)?
             }
+            Input::Catalog(method, mut params, reply) => {
+                if session.ready && !session.demo {
+                    session
+                        .catalog_requests
+                        .retain(|_, (started, _)| started.elapsed() < Duration::from_secs(21));
+                    if matches!(method, "mcpServerStatus/list" | "app/list")
+                        && !session.thread_needs_resume
+                        && let Some(thread) = &session.thread
+                    {
+                        params["threadId"] = json!(thread);
+                    }
+                    let id = session.allocate_id();
+                    session.write(json!({"id":id,"method":method,"params":params}))?;
+                    session.catalog_requests.insert(id, (Instant::now(), reply));
+                }
+            }
+            Input::Servers(servers) => session.servers = servers,
             Input::ListModels => session.list_models()?,
             Input::ListThreads => session.list_threads()?,
             Input::OpenThread(id, access) => session.open_thread(id, access)?,
@@ -792,8 +837,11 @@ struct Session<'a, W> {
     writer: W,
     events: &'a Sender<CodexEvent>,
     workspace: PathBuf,
+    servers: Vec<super::capabilities::Server>,
+    references: Vec<Value>,
     next_id: u64,
     pending: HashMap<u64, (Request, Instant)>,
+    catalog_requests: HashMap<u64, (Instant, SyncSender<Option<Value>>)>,
     pending_server_requests: Vec<(Value, PendingServerKind)>,
     ready: bool,
     demo: bool,
@@ -814,8 +862,11 @@ impl<'a, W: Write> Session<'a, W> {
             writer,
             events,
             workspace,
+            servers: vec![],
+            references: Vec::new(),
             next_id: 0,
             pending: HashMap::new(),
+            catalog_requests: HashMap::new(),
             pending_server_requests: Vec::new(),
             ready: false,
             demo: false,
@@ -964,9 +1015,7 @@ impl<'a, W: Write> Session<'a, W> {
                     "sandbox":access.sandbox(), "approvalPolicy":policy.as_wire(), "ephemeral":false,
                     "approvalsReviewer":policy.reviewer(),
                     "model":selection.model,
-                    "config": {"sandbox_workspace_write": {
-                        "network_access":false, "exclude_tmpdir_env_var":true, "exclude_slash_tmp":true
-                    }},
+                    "config":self.thread_config(),
                 }),
                 Request::StartThread(sequence),
             )?;
@@ -974,6 +1023,13 @@ impl<'a, W: Write> Session<'a, W> {
         }
     }
 
+    fn thread_config(&self) -> Value {
+        let mut config = json!({"sandbox_workspace_write":{"network_access":false,"exclude_tmpdir_env_var":true,"exclude_slash_tmp":true}});
+        for server in &self.servers {
+            config["mcp_servers"][&server.name] = server.codex();
+        }
+        config
+    }
     fn start_turn(&mut self) -> Result<(), String> {
         let thread_id = self
             .thread
@@ -990,6 +1046,7 @@ impl<'a, W: Write> Session<'a, W> {
         if !text.is_empty() {
             input.push(json!({"type": "text", "text": text}));
         }
+        input.append(&mut self.references);
         for img in images {
             if let Some(path) = img.path {
                 input.push(json!({"type": "localImage", "path": path.to_string_lossy()}));
@@ -1194,9 +1251,7 @@ impl<'a, W: Write> Session<'a, W> {
             "approvalsReviewer":turn.approval_policy.reviewer(),
             "excludeTurns":true,
             "model":turn.selection.model,
-            "config": {"sandbox_workspace_write": {
-                "network_access":false, "exclude_tmpdir_env_var":true, "exclude_slash_tmp":true
-            }},
+            "config":self.thread_config(),
         });
         self.request("thread/resume", params, Request::ResumeThread(sequence))?;
         Ok(())
@@ -1443,6 +1498,10 @@ impl<'a, W: Write> Session<'a, W> {
         let Some(id) = frame["id"].as_u64() else {
             return Ok(());
         };
+        if let Some((_, reply)) = self.catalog_requests.remove(&id) {
+            let _ = reply.try_send(frame.get("result").cloned());
+            return Ok(());
+        }
         let Some((request, _)) = self.pending.remove(&id) else {
             return Ok(());
         };
@@ -2175,8 +2234,10 @@ fn parse_tool_info(id: &str, kind: &str, item: &Value, workspace: &Path) -> Opti
             } else {
                 name.to_owned()
             };
-            let output_preview =
-                extract_tool_call_output(item).and_then(|s| bound_output_preview(&s));
+            let output_preview = super::capabilities::tool_preview(
+                item.get("arguments"),
+                extract_tool_call_output(item).and_then(|s| bound_output_preview(&s)),
+            );
             Some(CodexToolInfo {
                 id: id.into(),
                 kind: tool_kind,
@@ -2223,12 +2284,12 @@ fn parse_tool_info(id: &str, kind: &str, item: &Value, workspace: &Path) -> Opti
 }
 
 fn extract_tool_call_output(item: &Value) -> Option<String> {
-    if let Some(err) = item["error"]
+    if let Some(_err) = item["error"]
         .as_str()
         .or_else(|| item["error"]["message"].as_str())
         .filter(|s| !s.trim().is_empty())
     {
-        return Some(err.to_owned());
+        return Some("Tool failed. Check server status and authentication.".into());
     }
     if let Some(s) = item["result"]
         .as_str()
@@ -2963,6 +3024,26 @@ mod tests {
         json!({"method":method,"params":params})
     }
 
+    #[test]
+    fn pane_tools_and_mentions_reach_the_provider_without_changing_access() {
+        let (tx, _rx) = async_channel::unbounded();
+        let mut session = ready(&tx);
+        session.servers.push(
+            super::super::capabilities::Server::parse("docs", "https://example.org/mcp").unwrap(),
+        );
+        session
+            .references
+            .push(json!({"type":"skill","name":"example","path":"example/SKILL.md"}));
+        begin(&mut session);
+        let frames = frames(&session);
+        assert_eq!(
+            frames[2]["params"]["config"]["mcp_servers"]["docs"]["url"],
+            "https://example.org/mcp"
+        );
+        assert_eq!(frames[2]["params"]["sandbox"], "read-only");
+        assert_eq!(frames[3]["params"]["input"][1]["type"], "skill");
+        assert!(session.references.is_empty());
+    }
     #[test]
     fn codex_streams_and_keeps_followups_in_the_same_read_only_thread() {
         let (tx, rx) = async_channel::unbounded();

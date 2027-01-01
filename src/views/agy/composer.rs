@@ -698,6 +698,22 @@ impl AgyPane {
                     }),
                 ))
                 .child(menu_action_row(
+                    "agy-ctx-capabilities",
+                    "icons/terminal.svg",
+                    "Capabilities…",
+                    Some("/tools"),
+                    cx.listener(|v, _, w, cx| {
+                        v.open_capabilities(crate::services::capabilities::Page::Mcp, w, cx)
+                    }),
+                ))
+                .child(menu_action_row(
+                    "agy-ctx-handoff",
+                    "icons/terminal.svg",
+                    "Draft in Codex…",
+                    None,
+                    cx.listener(|v, _, _, cx| v.handoff(cx)),
+                ))
+                .child(menu_action_row(
                     "agy-ctx-paste",
                     "icons/paperclip.svg",
                     "Paste clipboard image",

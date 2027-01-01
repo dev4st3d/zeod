@@ -18,6 +18,7 @@ const LOCAL_COMMANDS: &[(&str, &str)] = &[
     ("new", "Start a fresh Codex conversation"),
     ("history", "Browse and search project conversations"),
     ("access", "Switch between read-only and workspace write"),
+    ("tools", "Browse capabilities and skills"),
     ("refresh", "Refresh Codex models and project history"),
 ];
 
@@ -777,6 +778,22 @@ impl CodexPane {
                         v.composer_menu = None;
                         v.pick_context_files(true, w, cx);
                     }),
+                ))
+                .child(menu_action_row(
+                    "codex-ctx-capabilities",
+                    "icons/terminal.svg",
+                    "Capabilities…",
+                    Some("/tools"),
+                    cx.listener(|v, _, w, cx| {
+                        v.open_capabilities(crate::services::capabilities::Page::Mcp, w, cx)
+                    }),
+                ))
+                .child(menu_action_row(
+                    "codex-ctx-handoff",
+                    "icons/terminal.svg",
+                    "Draft in AGY…",
+                    None,
+                    cx.listener(|v, _, _, cx| v.handoff(cx)),
                 ))
                 .child(menu_action_row(
                     "codex-ctx-paste",

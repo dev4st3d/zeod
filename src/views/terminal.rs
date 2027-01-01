@@ -1112,6 +1112,7 @@ impl TerminalView {
         let pane = cx.new(|cx| AgyPane::new(ws, branch, w, cx));
         let sub = cx.subscribe_in(&pane, w, |v, _, ev: &AgyPaneEvent, w, cx| match ev {
             AgyPaneEvent::OpenFile(path) => v.open_file(path.clone(), w, cx),
+            AgyPaneEvent::Handoff(text) => v.handoff(text.clone(), true, w, cx),
             AgyPaneEvent::MetadataChanged => {
                 cx.emit(TerminalPanelEvent::ContentChanged);
                 cx.notify();
@@ -1126,12 +1127,88 @@ impl TerminalView {
         self.select_tab(id, w, cx);
     }
 
+    fn handoff(&mut self, text: String, to_codex: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let mut choices = Vec::new();
+        for tab in &self.tabs {
+            let title = match &tab.content {
+                TabContent::Codex(p) if to_codex && p.read(cx).can_receive_draft(cx) => {
+                    p.read(cx).title()
+                }
+                TabContent::Agy(p) if !to_codex && p.read(cx).can_receive_draft(cx) => {
+                    p.read(cx).title()
+                }
+                _ => continue,
+            };
+            choices.push((
+                tab.id,
+                format!(
+                    "#{} · {}",
+                    tab.id,
+                    title.chars().take(32).collect::<String>()
+                ),
+            ));
+        }
+        let mut labels = vec![
+            "Cancel",
+            if to_codex {
+                "New Codex pane"
+            } else {
+                "New AGY pane"
+            },
+        ];
+        labels.extend(choices.iter().map(|(_, title)| title.as_str()));
+        let answer = w.prompt(
+            gpui::PromptLevel::Info,
+            "Where should this draft go?",
+            Some("Copies your draft or the latest reply. Attachments stay here. Only idle panes with empty drafts appear."),
+            &labels,
+            cx,
+        );
+        let handle = w.window_handle();
+        cx.spawn(async move |view, cx| {
+            let Ok(index) = answer.await else { return };
+            if index == 0 {
+                return;
+            }
+            let _ = handle.update(cx, |_, w, cx| {
+                let _ = view.update(cx, |v, cx| {
+                    let id = if index == 1 {
+                        if to_codex {
+                            v.add_codex_tab(w, cx)
+                        } else {
+                            v.add_agy_tab(w, cx)
+                        }
+                        v.tabs[v.active].id
+                    } else if let Some((id, _)) = choices.get(index - 2) {
+                        *id
+                    } else {
+                        return;
+                    };
+                    let Some(tab) = v.tabs.iter().find(|t| t.id == id) else {
+                        return;
+                    };
+                    match &tab.content {
+                        TabContent::Codex(p) if p.read(cx).can_receive_draft(cx) => {
+                            p.update(cx, |p, cx| p.receive_draft(text, w, cx))
+                        }
+                        TabContent::Agy(p) if p.read(cx).can_receive_draft(cx) => {
+                            p.update(cx, |p, cx| p.receive_draft(text, w, cx))
+                        }
+                        _ => return,
+                    }
+                    v.select_tab(id, w, cx);
+                });
+            });
+        })
+        .detach();
+    }
     fn add_codex_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
         let branch = self.git_branch.clone();
         let pane = cx.new(|cx| CodexPane::new(workspace, branch, w, cx));
         let sub = cx.subscribe_in(&pane, w, |v, _, ev: &CodexPaneEvent, w, cx| match ev {
             CodexPaneEvent::OpenFile(path) => v.open_file(path.clone(), w, cx),
+            CodexPaneEvent::Handoff(text) => v.handoff(text.clone(), false, w, cx),
             CodexPaneEvent::MetadataChanged => {
                 cx.emit(TerminalPanelEvent::ContentChanged);
                 cx.notify();

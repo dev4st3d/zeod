@@ -50,6 +50,7 @@ pub(super) const ICON: &str = "icons/codex.svg";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CodexPaneEvent {
     OpenFile(PathBuf),
+    Handoff(String),
     MetadataChanged,
 }
 
@@ -160,6 +161,7 @@ impl Tool {
 }
 
 pub(super) struct QueuedPrompt {
+    references: Vec<serde_json::Value>,
     pub(super) text: String,
     pub(super) attachments: Vec<ContextAttachment>,
 }
@@ -350,6 +352,9 @@ impl Turn {
 }
 
 pub(super) struct CodexPane {
+    servers: Vec<crate::services::capabilities::Server>,
+    capabilities: super::capabilities::Overlay,
+    references: Vec<(String, serde_json::Value)>,
     workspace: PathBuf,
     git_branch: Option<SharedString>,
     focus_handle: FocusHandle,
@@ -446,7 +451,7 @@ impl PromptHost for CodexPane {
             InteractivePrompt::QuickQuestions(state) => match state.format_reply_text(cx) {
                 Ok(reply) => {
                     self.pending_prompts.remove(idx);
-                    self.dispatch_prompt(reply, Vec::new(), window, cx);
+                    self.dispatch_prompt(reply, Vec::new(), vec![], window, cx);
                 }
                 Err(msg) => {
                     if let Some(InteractivePrompt::QuickQuestions(st)) =
@@ -626,6 +631,9 @@ impl CodexPane {
             }
         });
         let mut pane = Self {
+            servers: vec![],
+            capabilities: None,
+            references: vec![],
             workspace,
             git_branch,
             focus_handle,
@@ -1037,6 +1045,11 @@ impl CodexPane {
                 self.error = Some(error.into());
             }
             Ok(worker) => {
+                if !self.servers.is_empty()
+                    && let Err(e) = worker.set_servers(self.servers.clone())
+                {
+                    self.banner_notice = Some(e.into());
+                }
                 let receiver = worker.events();
                 self.events = Some(cx.spawn(async move |pane, cx| {
                     while let Ok(event) = receiver.recv().await {
@@ -1306,7 +1319,7 @@ impl CodexPane {
                 self.refresh_history();
                 if completed && !self.queued.is_empty() {
                     let next = self.queued.remove(0);
-                    self.dispatch_prompt(next.text, next.attachments, window, cx);
+                    self.dispatch_prompt(next.text, next.attachments, next.references, window, cx);
                 } else {
                     self.update_composer_placeholder(window, cx);
                 }
@@ -1335,6 +1348,113 @@ impl CodexPane {
         }
     }
 
+    pub(super) fn can_receive_draft(&self, cx: &gpui::App) -> bool {
+        !self.is_working()
+            && self.input.read(cx).value().is_empty()
+            && self.attachments.is_empty()
+            && self.queued.is_empty()
+            && self.capabilities.is_none()
+            && !self.needs_attention()
+    }
+    pub(super) fn receive_draft(&mut self, text: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.suppress_autocomplete_once = true;
+        self.input.update(cx, |i, cx| i.set_value(text, w, cx));
+        self.banner_notice = Some("Handoff draft · review before sending.".into());
+        self.focus(w, cx);
+        cx.notify();
+    }
+    fn handoff(&mut self, cx: &mut Context<Self>) {
+        self.composer_menu = None;
+        let draft = self.input.read(cx).value().to_string();
+        let text = if draft.trim().is_empty() {
+            self.turns
+                .last()
+                .map(|t| t.answer.clone())
+                .unwrap_or_default()
+        } else {
+            draft
+        };
+        if text.trim().is_empty() {
+            self.banner_notice = Some("Write a draft or wait for a reply to hand off.".into());
+        } else {
+            cx.emit(CodexPaneEvent::Handoff(text));
+        }
+        cx.notify();
+    }
+    fn open_capabilities(
+        &mut self,
+        page: crate::services::capabilities::Page,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::capabilities::{Choice, Sheet};
+        use crate::services::capabilities::{Action, Provider, Source};
+        self.composer_menu = None;
+        self.autocomplete = None;
+        if self.demo {
+            self.banner_notice = Some("Capabilities are unavailable in the offline demo.".into());
+            cx.notify();
+            return;
+        }
+        let source = Source {
+            servers: self.servers.clone(),
+            provider: Provider::Codex,
+            cwd: self.workspace.clone(),
+            in_pane: true,
+            client: self.worker.as_ref().map(CodexWorker::catalog),
+            commands: vec![],
+        };
+        let sheet = cx.new(|cx| Sheet::new(source, page, w, cx));
+        let sub = cx.subscribe_in(&sheet, w, |v, _, choice: &Choice, w, cx| {
+            v.capabilities = None;
+            match choice {
+                Choice::Use(action @ (Action::PaneServer(..) | Action::Forget(_))) => {
+                    let mut servers = v.servers.clone();
+                    if let Action::PaneServer(name, target) = action {
+                        if let Ok(server) =
+                            crate::services::capabilities::Server::parse(name, target)
+                        {
+                            servers.retain(|s| s.name != *name);
+                            servers.push(server);
+                        }
+                    } else if let Action::Forget(name) = action {
+                        servers.retain(|s| s.name != *name);
+                    }
+                    if let Some(worker) = &v.worker
+                        && let Err(e) = worker.set_servers(servers.clone())
+                    {
+                        v.banner_notice = Some(e.into());
+                        cx.notify();
+                        return;
+                    }
+                    v.servers = servers;
+                    v.banner_notice =
+                        Some("MCP changes apply when you start or resume a chat.".into());
+                }
+                Choice::Use(Action::Insert(token, reference)) => {
+                    let draft = v.input.read(cx).value().to_string();
+                    if let Some(item) = reference {
+                        v.references.retain(|(t, _)| t != token);
+                        v.references.push((token.clone(), item.clone()));
+                    }
+                    let next = if draft.is_empty() || draft.ends_with(char::is_whitespace) {
+                        format!("{draft}{token} ")
+                    } else {
+                        format!("{draft} {token} ")
+                    };
+                    v.suppress_autocomplete_once = true;
+                    v.input.update(cx, |i, cx| i.set_value(next, w, cx));
+                }
+
+                _ => {}
+            }
+            v.focus(w, cx);
+            cx.notify();
+        });
+        sheet.update(cx, |v, cx| v.focus(w, cx));
+        self.capabilities = Some((sheet, sub));
+        cx.notify();
+    }
     pub(super) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.input.read(cx).value().to_string();
         let trimmed = raw.trim().to_owned();
@@ -1342,6 +1462,11 @@ impl CodexPane {
             return;
         }
         match trimmed.as_str() {
+            "/tools" => {
+                self.input.update(cx, |i, cx| i.set_value("", window, cx));
+                self.open_capabilities(crate::services::capabilities::Page::Mcp, window, cx);
+                return;
+            }
             "/new" => {
                 self.input
                     .update(cx, |inp, cx| inp.set_value("", window, cx));
@@ -1383,6 +1508,12 @@ impl CodexPane {
             return;
         }
 
+        let references = self
+            .references
+            .drain(..)
+            .filter(|(t, _)| trimmed.split_whitespace().any(|part| part == t))
+            .map(|(_, item)| item)
+            .collect();
         let attachments = std::mem::take(&mut self.attachments);
         self.suppress_autocomplete_once = true;
         self.input
@@ -1393,19 +1524,21 @@ impl CodexPane {
 
         if self.is_working() {
             self.queued.push(QueuedPrompt {
+                references,
                 text: trimmed,
                 attachments,
             });
             cx.notify();
             return;
         }
-        self.dispatch_prompt(trimmed, attachments, window, cx);
+        self.dispatch_prompt(trimmed, attachments, references, window, cx);
     }
 
     fn dispatch_prompt(
         &mut self,
         raw_text: String,
         attachments: Vec<ContextAttachment>,
+        references: Vec<serde_json::Value>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1452,6 +1585,7 @@ impl CodexPane {
         if let Err(error) = worker.send_prompt(
             prompt_text.clone(),
             images,
+            references,
             self.access,
             self.approval_policy,
             self.catalog.selection.clone(),
@@ -1517,6 +1651,7 @@ impl CodexPane {
         self.image_preview = None;
         self.turns.clear();
         self.queued.clear();
+        self.references.clear();
         self.table_sorts.clear();
         self.clear_session_overlays();
         self.new_history_state();
@@ -1765,6 +1900,16 @@ impl CodexPane {
             cx.notify();
             return;
         }
+        if text == "$" || text == "@apps" {
+            let page = if text == "$" {
+                crate::services::capabilities::Page::Skills
+            } else {
+                crate::services::capabilities::Page::Apps
+            };
+            self.input.update(cx, |i, cx| i.set_value("", _window, cx));
+            self.open_capabilities(page, _window, cx);
+            return;
+        }
         match detect_autocomplete_trigger(text) {
             Some(('@', start, query)) => self.trigger_file_search(start, query, cx),
             Some(('/', _, query)) => {
@@ -1894,6 +2039,9 @@ impl CodexPane {
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.composer_has_text = false;
         match command_name {
+            "tools" => {
+                self.open_capabilities(crate::services::capabilities::Page::Mcp, window, cx);
+            }
             "new" => self.new_chat(window, cx),
             "history" => self.open_history_view(cx),
             "access" => self.change_access(window, cx),
@@ -3518,6 +3666,9 @@ impl Render for CodexPane {
             })
             .child(self.render_composer(window, cx))
             .when_some(self.render_right_popover(cx), |root, pop| root.child(pop))
+            .when_some(self.capabilities.as_ref(), |root, (sheet, _)| {
+                root.child(sheet.clone())
+            })
             .when_some(self.image_preview.as_ref(), |root, (label, image)| {
                 root.child(self.render_image_preview(label, image, cx))
             })

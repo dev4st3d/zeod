@@ -22,6 +22,7 @@ use crate::services::elicitation::{self, ElicitationRequest, ElicitationResponse
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgyLaunchConfig {
+    pub(crate) agent: Option<String>,
     pub(crate) workspace: PathBuf,
     pub(crate) sandbox: bool,
     pub(crate) skip_permissions: bool,
@@ -134,24 +135,29 @@ impl AgyWorker {
         });
     }
 
-    pub(crate) fn new_session(&self, cwd: &Path) {
+    pub(crate) fn new_session(&self, cwd: &Path, servers: &[super::capabilities::Server]) {
         let _ = self.tx.send(WorkerCommand::SendRequest {
             method: "session/new",
             params: json!({
                 "cwd": cwd.to_string_lossy(),
-                "mcpServers": [],
+                "mcpServers": servers.iter().map(|s|s.acp()).collect::<Vec<_>>(),
             }),
             pending: PendingRequest::NewSession,
         });
     }
 
-    pub(crate) fn load_session(&self, session_id: String, cwd: &Path) {
+    pub(crate) fn load_session(
+        &self,
+        session_id: String,
+        cwd: &Path,
+        servers: &[super::capabilities::Server],
+    ) {
         let _ = self.tx.send(WorkerCommand::SendRequest {
             method: "session/load",
             params: json!({
                 "sessionId": session_id,
                 "cwd": cwd.to_string_lossy(),
-                "mcpServers": [],
+                "mcpServers": servers.iter().map(|s|s.acp()).collect::<Vec<_>>(),
             }),
             pending: PendingRequest::LoadSession { session_id },
         });
@@ -322,6 +328,9 @@ fn run_worker(
 
     let mut cmd = Command::new(&binary);
     cmd.arg("acp").arg("--stdio");
+    if let Some(agent) = &config.agent {
+        cmd.arg("--agent").arg(agent);
+    }
     if config.sandbox {
         cmd.arg("--sandbox");
     }

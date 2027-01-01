@@ -71,6 +71,78 @@ fn test_pane(window: &mut Window, cx: &mut Context<AgyPane>) -> AgyPane {
 }
 
 #[gpui::test]
+async fn handoff_keeps_the_message_as_a_draft_and_protects_it_from_replacement(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    let mut view = None;
+    let (_, vcx) = cx.add_window_view(|w, cx| {
+        let pane = cx.new(|cx| test_pane(w, cx));
+        view = Some(pane.clone());
+        gpui_component::Root::new(pane, w, cx)
+    });
+    let view = view.unwrap();
+    vcx.update_window_entity(&view, |v, w, cx| {
+        assert!(v.can_receive_draft(cx));
+        v.receive_draft("Inspect the layout".into(), w, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update_window_entity(&view, |v, _, cx| {
+        assert!(!v.can_receive_draft(cx));
+        assert_eq!(
+            v.composer_input.read(cx).value().as_ref(),
+            "Inspect the layout"
+        );
+        assert!(v.s.queued.is_empty() && v.s.turns.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn capabilities_fit_narrow_panes_without_moving_or_sending_the_draft(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    let mut view = None;
+    let (_, vcx) = cx.add_window_view(|w, cx| {
+        let pane = cx.new(|cx| test_pane(w, cx));
+        view = Some(pane.clone());
+        gpui_component::Root::new(pane, w, cx)
+    });
+    let view = view.unwrap();
+    vcx.simulate_resize(size(px(400.), px(540.)));
+    vcx.update_window_entity(&view, |v, w, cx| {
+        v.composer_input
+            .update(cx, |i, cx| i.set_value("keep me", w, cx));
+    });
+    vcx.run_until_parked();
+    let before = vcx.debug_bounds("agy-composer").unwrap();
+    vcx.update_window_entity(&view, |v, w, cx| {
+        v.open_capabilities(crate::services::capabilities::Page::Skills, w, cx)
+    });
+    vcx.run_until_parked();
+    let panel = vcx.debug_bounds("capabilities").unwrap();
+    assert!(panel.size.width <= px(400.));
+    assert_eq!(vcx.debug_bounds("agy-composer"), Some(before));
+    vcx.update_window_entity(&view, |v, _, cx| {
+        let sheet = v.capabilities.as_ref().unwrap().0.clone();
+        sheet.update(cx, |_, cx| {
+            cx.emit(crate::views::capabilities::Choice::Use(
+                crate::services::capabilities::Action::Insert("/example".into(), None),
+            ))
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update_window_entity(&view, |v, _, cx| {
+        assert!(v.capabilities.is_none());
+        assert_eq!(
+            v.composer_input.read(cx).value().as_ref(),
+            "/example keep me"
+        );
+        assert!(v.s.queued.is_empty());
+    });
+}
+
+#[gpui::test]
 async fn composer_popups_do_not_move_history_or_chat(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let (view, vcx) = cx.add_window_view(test_pane);

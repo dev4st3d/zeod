@@ -29,6 +29,15 @@ Your theme, font, shell, shortcuts, window position, and layout stay on your mac
 
 ![A project terminal on the Light theme](assets/screenshots/light.png)
 
+### Agent capabilities
+
+Open **+ → Capabilities** in a chat, type `/tools`, or use **Settings → Agentic → Capabilities** for the active project. Use `$` in an empty composer for skills and `@apps` in Codex for connectors. Choosing a skill or app prepares the draft for review. AGY lists commands advertised by the current session alongside local skill files.
+
+- **MCP** accepts HTTPS endpoints, localhost HTTP endpoints and JSON argument arrays such as `["node","my-server.js"]`. Use the CLI for credentials. Pane-only servers apply on new and resumed chats until that pane closes. Provider changes can affect other projects. Only enable trusted servers and plugins.
+- **Plugins** uses the native CLI. Codex can list available marketplace entries and refresh its Git marketplaces. AGY lists installed plugins and accepts `plugin@marketplace` for installation. On Windows management commands need a native executable. Reopen the pane after changing plugins.
+- **Hooks** shows discovered hooks and reveals configuration files for editing. AGY agent selection restarts its worker. Codex custom agent files support a draft mention.
+- **Draft in AGY / Codex** copies text from your draft, falling back to the latest reply, into an empty idle pane in the same project or a new pane. Review and send there. Attachments and credentials are not transferred automatically.
+
 ## Panes
 
 Drag a tab, or a pane's title, over the pane area and an overlay previews what releasing will do. Releasing outside the pane area cancels.

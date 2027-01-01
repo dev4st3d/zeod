@@ -693,6 +693,13 @@ impl TerminalManager {
         self.s.resume_create_after_settings = resume_create;
         self.s.project_root_updated_in_settings = false;
         let panel = cx.new(|cx| SettingsPanel::new(tab, cx));
+        panel.update(cx, |v, _| {
+            v.project = self
+                .workspace
+                .as_ref()
+                .and_then(|ws| ws.projects.get(ws.active))
+                .map(|p| p.path.clone())
+        });
         let sub = cx.subscribe_in(&panel, w, |v, _, e, w, cx| v.on_settings_event(e, w, cx));
         let focus = panel.read(cx).initial_focus().clone();
         self.settings = Some((panel, sub));

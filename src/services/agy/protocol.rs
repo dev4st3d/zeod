@@ -952,7 +952,11 @@ fn parse_tool_call(update: &Value, workspace: &Path) -> Option<ToolCallUpdate> {
     let args = update.get("args").or_else(|| update.get("rawInput"));
     let locations = extract_locations(update, args, workspace);
     let title = format_tool_title(&name, kind, &raw_title, &locations, args, workspace);
-    let output_preview = extract_output_preview(update);
+    let output_preview = if name.starts_with("mcp_") || name.starts_with("mcp.") {
+        crate::services::capabilities::tool_preview(args, extract_output_preview(update))
+    } else {
+        extract_output_preview(update)
+    };
     let subagent_conversation_id = if name.is_empty() || name == "invoke_subagent" {
         extract_subagent_conversation_id(update, output_preview.as_deref())
     } else {

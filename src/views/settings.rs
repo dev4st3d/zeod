@@ -114,6 +114,8 @@ struct StepSpec {
 }
 
 pub(crate) struct SettingsPanel {
+    pub(super) project: Option<std::path::PathBuf>,
+    capabilities: super::capabilities::Overlay,
     tab: SettingsTab,
     families: Cow<'static, [SharedString]>,
     family_hint: SharedString,
@@ -227,6 +229,8 @@ impl SettingsPanel {
             .position(|a| *a == theme::appearance())
             .unwrap_or(0);
         let mut panel = Self {
+            project: None,
+            capabilities: None,
             tab,
             families,
             family_hint,
@@ -831,6 +835,63 @@ impl SettingsPanel {
             )
     }
 
+    fn capability_buttons(&self, cx: &mut Context<Self>) -> Div {
+        use crate::services::capabilities::Provider;
+        let providers = [(Provider::Codex, "Codex"), (Provider::Agy, "AGY")];
+        div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(chrome::SMALL_GAP))
+            .child(div().flex_1().child(section_label("Capabilities")))
+            .children(
+                providers
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (provider, name))| {
+                        button(
+                            ("settings-caps", i),
+                            name,
+                            ButtonVariant::Secondary,
+                            26.,
+                            8.,
+                            self.project.is_some(),
+                        )
+                        .on_click(
+                            cx.listener(move |v, _, w, cx| v.show_capabilities(provider, w, cx)),
+                        )
+                    }),
+            )
+    }
+
+    fn show_capabilities(
+        &mut self,
+        provider: crate::services::capabilities::Provider,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::services::capabilities::{Page, Source};
+        let Some(cwd) = self.project.clone() else {
+            return;
+        };
+        let source = Source {
+            provider,
+            cwd,
+            servers: vec![],
+            client: None,
+            commands: vec![],
+            in_pane: false,
+        };
+        let sheet = cx.new(|cx| super::capabilities::Sheet::new(source, Page::Mcp, w, cx));
+        let sub = cx.subscribe_in(&sheet, w, |v, _, _, w, cx| {
+            v.capabilities = None;
+            v.initial_focus().focus(w);
+            cx.notify();
+        });
+        sheet.update(cx, |v, cx| v.focus(w, cx));
+        self.capabilities = Some((sheet, sub));
+        cx.notify();
+    }
     fn font_tab(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (family, size, lh, lh_px, shrink, grow, tighten, loosen) = {
             let f = Self::font(self.tab, cx);
@@ -917,6 +978,9 @@ impl SettingsPanel {
                             )),
                     )
                     .when(self.tab == SettingsTab::Terminal, |el| el.child(self.shell_picker(cx)))
+                    .when(self.tab == SettingsTab::Agentic, |el| {
+                        el.child(self.capability_buttons(cx))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -1714,6 +1778,9 @@ impl Render for SettingsPanel {
             )
             // Sibling rather than nested `deferred(...)`: SettingsPanel renders inside TerminalManager's
             // deferred layer, and GPUI 0.2.2 panics on nested `defer_draw`.
+            .when_some(self.capabilities.as_ref(), |el, (sheet, _)| {
+                el.child(sheet.clone())
+            })
             .when(open_shell_menu, |scrim| {
                 let menu_width = self
                     .shell_bounds
