@@ -90,6 +90,7 @@ pub(crate) struct CodexThread {
 pub(crate) enum CodexApprovalPolicy {
     #[default]
     OnRequest,
+    Auto,
     Untrusted,
     Never,
 }
@@ -97,15 +98,23 @@ pub(crate) enum CodexApprovalPolicy {
 impl CodexApprovalPolicy {
     pub(crate) const fn as_wire(self) -> &'static str {
         match self {
-            Self::OnRequest => "on-request",
+            Self::OnRequest | Self::Auto => "on-request",
             Self::Untrusted => "untrusted",
             Self::Never => "never",
+        }
+    }
+
+    fn reviewer(self) -> &'static str {
+        match self {
+            Self::Auto => "auto_review",
+            Self::OnRequest | Self::Untrusted | Self::Never => "user",
         }
     }
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::OnRequest => "Ask when needed",
+            Self::Auto => "Auto",
             Self::Untrusted => "Ask every time",
             Self::Never => "Never ask",
         }
@@ -953,6 +962,7 @@ impl<'a, W: Write> Session<'a, W> {
                 json!({
                     "cwd":self.workspace.to_string_lossy(),
                     "sandbox":access.sandbox(), "approvalPolicy":policy.as_wire(), "ephemeral":false,
+                    "approvalsReviewer":policy.reviewer(),
                     "model":selection.model,
                     "config": {"sandbox_workspace_write": {
                         "network_access":false, "exclude_tmpdir_env_var":true, "exclude_slash_tmp":true
@@ -993,6 +1003,7 @@ impl<'a, W: Write> Session<'a, W> {
         let params = json!({
             "threadId":thread_id, "input":input,
             "approvalPolicy":turn.approval_policy.as_wire(),
+            "approvalsReviewer":turn.approval_policy.reviewer(),
             "sandboxPolicy":turn.access.turn_policy(&self.workspace),
             "model":turn.selection.model, "effort":turn.selection.effort,
         });
@@ -1180,6 +1191,7 @@ impl<'a, W: Write> Session<'a, W> {
         let params = json!({
             "threadId":thread_id, "cwd":self.workspace.to_string_lossy(),
             "sandbox":turn.access.sandbox(), "approvalPolicy":turn.approval_policy.as_wire(),
+            "approvalsReviewer":turn.approval_policy.reviewer(),
             "excludeTurns":true,
             "model":turn.selection.model,
             "config": {"sandbox_workspace_write": {
@@ -3145,6 +3157,42 @@ mod tests {
     }
 
     #[test]
+    fn auto_review_preserves_access_and_can_be_disabled_on_followup() {
+        let (tx, _rx) = async_channel::unbounded();
+        let mut session = ready(&tx);
+        session
+            .prompt_with_options(
+                "Inspect".into(),
+                Vec::new(),
+                CodexAccess::ReadOnly,
+                CodexApprovalPolicy::Auto,
+                CodexSelection::default(),
+            )
+            .unwrap();
+        session
+            .receive(&json!({"id":2,"result":{"thread":{"id":"t"}}}))
+            .unwrap();
+        let f = frames(&session);
+        for frame in &f[2..=3] {
+            assert_eq!(frame["params"]["approvalsReviewer"], "auto_review");
+            assert_eq!(frame["params"]["approvalPolicy"], "on-request");
+        }
+        assert_eq!(f[2]["params"]["sandbox"], "read-only");
+        assert_eq!(f[3]["params"]["sandboxPolicy"]["type"], "readOnly");
+        session
+            .receive(&json!({"id":3,"result":{"turn":{"id":"u"}}}))
+            .unwrap();
+        session
+            .receive(&note(
+                "turn/completed",
+                json!({"threadId":"t","turn":{"id":"u","status":"completed"}}),
+            ))
+            .unwrap();
+        session.prompt("Continue".into()).unwrap();
+        assert_eq!(frames(&session)[4]["params"]["approvalsReviewer"], "user");
+    }
+
+    #[test]
     fn codex_workspace_mode_is_opt_in_and_bounded_for_each_turn() {
         let (tx, rx) = async_channel::unbounded();
         let mut session = ready(&tx);
@@ -3306,6 +3354,7 @@ mod tests {
         session.receive(&json!({"id":5,"result":{"thread":{"id":"mine","cwd":"example","status":{"type":"notLoaded"}}}})).unwrap();
         let f = frames(&session);
         assert_eq!(f[6]["method"], "thread/resume");
+        assert_eq!(f[6]["params"]["approvalsReviewer"], "user");
         assert_eq!(f[6]["params"]["sandbox"], "read-only");
         session.receive(&json!({"id":6,"result":{"thread":{"id":"mine","cwd":"example","status":{"type":"idle"}}}})).unwrap();
         assert_eq!(frames(&session)[7]["method"], "turn/start");

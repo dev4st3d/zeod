@@ -326,10 +326,11 @@ impl CodexPane {
                     match kind {
                         ComposerMenu::Access => (
                             "codex-access",
-                            if writable {
-                                "Workspace write".into()
-                            } else {
-                                "Read-only".into()
+                            match (writable, self.approval_policy == CodexApprovalPolicy::Auto) {
+                                (true, true) => "Workspace write · Auto".into(),
+                                (false, true) => "Read-only · Auto".into(),
+                                (true, false) => "Workspace write".into(),
+                                (false, false) => "Read-only".into(),
                             },
                             format!("Workspace access · {}", self.approval_policy.label()).into(),
                             true,
@@ -804,7 +805,7 @@ impl CodexPane {
                     (
                         CodexAccess::WorkspaceWrite,
                         "Workspace write",
-                        "Allow edits in this workspace for this chat. Escalations prompt per policy.",
+                        "Allow edits in this workspace for this chat.",
                     ),
                 ];
                 let approval_options = [
@@ -812,6 +813,11 @@ impl CodexPane {
                         CodexApprovalPolicy::OnRequest,
                         "Ask when needed",
                         "Prompt when a command, file edit, or network call needs approval.",
+                    ),
+                    (
+                        CodexApprovalPolicy::Auto,
+                        "Auto",
+                        "Codex can approve or deny requests automatically after reviewing risk.",
                     ),
                     (
                         CodexApprovalPolicy::Untrusted,
