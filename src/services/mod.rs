@@ -1,5 +1,6 @@
 pub(crate) mod accessibility;
 pub(crate) mod agent_bridge;
+pub(crate) mod agent_instructions;
 pub(crate) mod agy;
 pub(crate) mod app_update;
 pub(crate) mod appearance;

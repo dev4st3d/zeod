@@ -36,13 +36,14 @@ use super::{
 use crate::{
     fonts,
     services::{
+        agent_instructions::{self, AgentInstructions},
         app_update::{self, CheckOutcome, PrepareOutcome, ScheduleOutcome},
         appearance,
         keymap::{self, Keymap, Shortcut, ShortcutGroup},
         paths, project_files,
         project_git::{GitLineStats, GitStatus},
         project_root::{self, ProjectRoot},
-        terminal_font::{self, AgentFont, TerminalFont},
+        terminal_font::{self, AgentFont, TerminalFont, TypographyConfig},
         terminal_shell::{self, TerminalShell},
         terminal_workspace::TerminalWorkspace,
         window_state::{self, SavedWindow, WindowMode},
@@ -68,9 +69,9 @@ const PREF_META: [(&str, &str, &str); PREF_COUNT] = [
         "The saved theme could not be read. Choose a theme to save a new preference.",
     ),
     (
-        "terminal-font.json",
-        "Terminal font",
-        "The saved terminal font could not be read. Choose a font to save a new preference.",
+        terminal_font::TYPOGRAPHY_FILE_NAME,
+        "Typography",
+        "The saved font preferences could not be read. Choose a font to save a new preference.",
     ),
     (
         "terminal-shell.json",
@@ -88,9 +89,9 @@ const PREF_META: [(&str, &str, &str); PREF_COUNT] = [
         "The saved projects folder could not be read. Choose a folder in Settings to save a new preference.",
     ),
     (
-        "agent-font.json",
-        "Agent font",
-        "The saved agent font could not be read. Choose a font to save a new preference.",
+        agent_instructions::META_FILE_NAME,
+        "Agent instructions",
+        "The saved Zeod AGENTS.md instructions could not be read. Edit instructions in Settings to save a new copy.",
     ),
 ];
 
@@ -147,11 +148,11 @@ enum UpdateState {
 #[derive(Clone, Copy)]
 enum PrefSlot {
     Appearance,
-    Font,
+    Typography,
     Shell,
     Keymap,
     ProjectRoot,
-    AgentFont,
+    AgentInstructions,
 }
 
 type StatusGit = (
@@ -272,46 +273,50 @@ impl TerminalManager {
         let lp = storage_path.clone();
         let load = move || {
             let p = |slot: PrefSlot| lp.with_file_name(PREF_META[slot as usize].0);
+            let config_dir = agent_instructions::config_dir_from_storage(&lp);
             (
                 TerminalWorkspace::load(&lp, &initial),
                 appearance::load(&p(PrefSlot::Appearance)),
-                terminal_font::load(&p(PrefSlot::Font)),
+                terminal_font::load_typography(&config_dir),
                 terminal_shell::load(&p(PrefSlot::Shell)),
                 keymap::load(&p(PrefSlot::Keymap)),
                 project_root::load(&p(PrefSlot::ProjectRoot)),
-                AgentFont::load(&p(PrefSlot::AgentFont)),
+                agent_instructions::load(&config_dir),
             )
         };
         Self::spawn_bg(
             window,
             cx,
             load,
-            move |v, ((mut ws, warn), app, font, sh, km, pr, agent), w, cx| {
+            move |v, ((mut ws, warn), app, typography, sh, km, pr, instructions), w, cx| {
                 if let Some(a) = v.check_pref(PrefSlot::Appearance, app) {
                     theme::set_appearance(a);
                     FileEditor::apply_appearance(cx);
                 }
-                if let Some(mut f) = v.check_pref(PrefSlot::Font, font) {
-                    if !fonts::is_installed(cx, &f.family) {
+                if let Some(mut typo) = v.check_pref(PrefSlot::Typography, typography) {
+                    if !fonts::is_installed(cx, &typo.terminal.family) {
                         v.add_notice(&format!(
                             "The terminal font “{}” is not installed, so terminals use {}.",
-                            f.family,
+                            typo.terminal.family,
                             terminal_font::DEFAULT_FAMILY
                         ));
-                        f = f.with_family(terminal_font::DEFAULT_FAMILY.into());
+                        typo.terminal = typo
+                            .terminal
+                            .with_family(terminal_font::DEFAULT_FAMILY.into());
                     }
-                    v.apply_font(f, cx);
-                }
-                if let Some(AgentFont(mut font)) = v.check_pref(PrefSlot::AgentFont, agent) {
-                    if font.family != terminal_font::AGENT_FAMILY
-                        && !fonts::is_installed(cx, &font.family)
+                    v.apply_font(typo.terminal, cx);
+                    if typo.agent.family != terminal_font::AGENT_FAMILY
+                        && !fonts::is_installed(cx, &typo.agent.family)
                     {
                         v.add_notice(
                             "The selected agent font is unavailable. Using the default family.",
                         );
-                        font.family = terminal_font::AGENT_FAMILY.into();
+                        typo.agent.family = terminal_font::AGENT_FAMILY.into();
                     }
-                    cx.set_global(AgentFont(font));
+                    cx.set_global(AgentFont(typo.agent));
+                }
+                if let Some(inst) = v.check_pref(PrefSlot::AgentInstructions, instructions) {
+                    cx.set_global(inst);
                 }
                 if let Some(mut s) = v.check_pref(PrefSlot::Shell, sh) {
                     if !terminal_shell::is_available(&s) {
@@ -619,21 +624,26 @@ impl TerminalManager {
         let revs = self.s.pref_revs;
         let dirty = |s: PrefSlot| self.s.pref_revs[s as usize] != self.s.pref_saved[s as usize];
         let app_v = dirty(PrefSlot::Appearance).then(theme::appearance);
-        let agent_v = dirty(PrefSlot::AgentFont).then(|| AgentFont::global(cx).clone());
-        let font_v = dirty(PrefSlot::Font).then(|| TerminalFont::global(cx).clone());
+        let typo_v = dirty(PrefSlot::Typography).then(|| TypographyConfig {
+            terminal: TerminalFont::global(cx).clone(),
+            agent: AgentFont::global(cx).clone(),
+        });
         let shell_v = dirty(PrefSlot::Shell).then(|| TerminalShell::global(cx).clone());
         let km_v = dirty(PrefSlot::Keymap).then(|| Keymap::global(cx).clone());
         let root_v = dirty(PrefSlot::ProjectRoot).then(|| ProjectRoot::global(cx).clone());
+        let inst_v =
+            dirty(PrefSlot::AgentInstructions).then(|| AgentInstructions::global(cx).clone());
         let base = self.storage_path.clone();
         let work = move || -> [Option<io::Result<()>>; PREF_COUNT] {
             let f = |s: PrefSlot| base.with_file_name(PREF_META[s as usize].0);
+            let config_dir = agent_instructions::config_dir_from_storage(&base);
             [
                 app_v.map(|v| appearance::save(&f(PrefSlot::Appearance), v)),
-                font_v.map(|v| terminal_font::save(&f(PrefSlot::Font), &v)),
+                typo_v.map(|v| terminal_font::save_typography(&config_dir, &v)),
                 shell_v.map(|v| terminal_shell::save(&f(PrefSlot::Shell), &v)),
                 km_v.map(|v| keymap::save(&f(PrefSlot::Keymap), &v)),
                 root_v.map(|v| project_root::save(&f(PrefSlot::ProjectRoot), &v)),
-                agent_v.map(|v| terminal_font::save(&f(PrefSlot::AgentFont), &v)),
+                inst_v.map(|v| agent_instructions::save(&config_dir, &v)),
             ]
         };
         Self::spawn_bg(w, cx, work, move |v, results, w, cx| {
@@ -675,8 +685,34 @@ impl TerminalManager {
         });
     }
 
+    fn reload_agent_instructions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let slot = PrefSlot::AgentInstructions as usize;
+        if self.s.pref_revs[slot] != self.s.pref_saved[slot] {
+            return;
+        }
+        let rev = self.s.pref_revs[slot];
+        let config_dir = agent_instructions::config_dir_from_storage(&self.storage_path);
+        Self::spawn_bg(
+            w,
+            cx,
+            move || agent_instructions::load(&config_dir),
+            move |v, res, w, cx| {
+                if v.s.pref_revs[slot] != rev {
+                    return;
+                }
+                if let Ok(loaded) = res {
+                    cx.set_global(loaded);
+                    if let Some((panel, _)) = &v.settings {
+                        panel.update(cx, |p, cx| p.sync_instructions_from_global(w, cx));
+                    }
+                    cx.notify();
+                }
+            },
+        );
+    }
+
     fn open_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings_on(SettingsTab::Terminal, false, w, cx);
+        self.open_settings_on(SettingsTab::Appearance, false, w, cx);
     }
 
     fn open_settings_on(
@@ -692,17 +728,17 @@ impl TerminalManager {
         self.s.selector_open = false;
         self.s.resume_create_after_settings = resume_create;
         self.s.project_root_updated_in_settings = false;
-        let panel = cx.new(|cx| SettingsPanel::new(tab, cx));
-        panel.update(cx, |v, _| {
-            v.project = self
-                .workspace
-                .as_ref()
-                .and_then(|ws| ws.projects.get(ws.active))
-                .map(|p| p.path.clone())
-        });
+        let active_project = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.projects.get(ws.active))
+            .map(|p| p.path.clone());
+        let config_dir = agent_instructions::config_dir_from_storage(&self.storage_path);
+        let panel = cx.new(|cx| SettingsPanel::new(tab, active_project, config_dir, w, cx));
         let sub = cx.subscribe_in(&panel, w, |v, _, e, w, cx| v.on_settings_event(e, w, cx));
         let focus = panel.read(cx).initial_focus().clone();
         self.settings = Some((panel, sub));
+        self.reload_agent_instructions(w, cx);
         w.focus(&focus);
         cx.notify();
     }
@@ -725,11 +761,64 @@ impl TerminalManager {
             SettingsEvent::AgentFontChanged(font) => {
                 cx.set_global(AgentFont(font.clone()));
                 cx.refresh_windows();
-                self.bump_pref(PrefSlot::AgentFont, w, cx);
+                self.bump_pref(PrefSlot::Typography, w, cx);
             }
             SettingsEvent::FontChanged(font) => {
                 self.apply_font(font.clone(), cx);
-                self.bump_pref(PrefSlot::Font, w, cx);
+                self.bump_pref(PrefSlot::Typography, w, cx);
+            }
+            SettingsEvent::InstructionsChanged(instructions) => {
+                cx.set_global(instructions.clone());
+                self.bump_pref(PrefSlot::AgentInstructions, w, cx);
+            }
+            SettingsEvent::OpenInstructionFile(path) => {
+                let target = path.clone();
+                let current_text = {
+                    let config_dir =
+                        agent_instructions::config_dir_from_storage(&self.storage_path);
+                    let instructions = AgentInstructions::global(cx);
+                    if paths::same_path(&target, &agent_instructions::global_file_path(&config_dir))
+                    {
+                        instructions.global_text.clone()
+                    } else if let Some(proj) = self
+                        .workspace
+                        .as_ref()
+                        .and_then(|ws| ws.projects.get(ws.active))
+                    {
+                        instructions.project_text(&proj.path).to_owned()
+                    } else {
+                        String::new()
+                    }
+                };
+                self.settings = None;
+                self.s.resume_create_after_settings = false;
+                self.s.project_root_updated_in_settings = false;
+                Self::spawn_bg(
+                    w,
+                    cx,
+                    move || {
+                        agent_instructions::ensure_file_exists(&target, &current_text)
+                            .map(|()| target)
+                    },
+                    move |v, res, w, cx| {
+                        match res {
+                            Ok(file) => {
+                                if let Some(idx) = v.workspace.as_ref().map(|ws| ws.active)
+                                    && let Some(proj) = v.projects.get(idx)
+                                {
+                                    proj.terminal
+                                        .update(cx, |term, cx| term.open_file(file, w, cx));
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("Could not open Zeod AGENTS.md file: {err}");
+                                v.add_notice("Could not open the Zeod AGENTS.md file.");
+                            }
+                        }
+                        cx.notify();
+                    },
+                );
+                cx.notify();
             }
             SettingsEvent::ShellChanged(shell) => {
                 cx.set_global(shell.clone());
@@ -811,6 +900,7 @@ impl TerminalManager {
                 if let Some(p) = v.project_for(term.entity_id()) {
                     p.git.update(cx, |g, cx| g.refresh(cx));
                 }
+                v.reload_agent_instructions(w, cx);
             }
             TerminalPanelEvent::ContentChanged => {
                 v.on_content_changed(w, cx);
@@ -1123,7 +1213,7 @@ impl TerminalManager {
                     cx,
                     |v, choice, w, cx| {
                         if choice == 1 {
-                            v.open_settings_on(SettingsTab::Projects, true, w, cx);
+                            v.open_settings_on(SettingsTab::Workspace, true, w, cx);
                         } else {
                             v.focus_active(w, cx);
                         }
@@ -1163,7 +1253,7 @@ impl TerminalManager {
                 cx.notify();
             }
             CreateProjectEvent::OpenSettings if self.create_project.take().is_some() => {
-                self.open_settings_on(SettingsTab::Projects, true, w, cx);
+                self.open_settings_on(SettingsTab::Workspace, true, w, cx);
             }
             CreateProjectEvent::Closed if self.create_project.take().is_some() => {
                 self.focus_active(w, cx);

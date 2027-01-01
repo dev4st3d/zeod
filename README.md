@@ -21,13 +21,17 @@ Installed builds check GitHub Releases for updates, and restart only after you c
 - **Antigravity.** With the AGY CLI installed, open an Antigravity tab to chat about your project. Paste screenshots with `Ctrl+V`, click a thumbnail to inspect it, and press `Esc` to return to your draft. Use `Shift+Enter` for a new line. Expand reasoning and tool calls to scroll through activity separately. Expand completed edits for short before-and-after excerpts from AGY. Open Git for the full workspace diff. Use `/settings` for session controls or `/permissions` to review rules.
 - **Codex.** Install the [Codex CLI](https://developers.openai.com/codex/cli), make it available on PATH, and run `codex login` in your terminal. In Zeod, choose **+ → Codex** for a native project chat. Reference files with `@`, run `/` commands, paste screenshots with `Ctrl+V`, or queue follow-ups while a turn is running. Responses stream with full Markdown, syntax-highlighted code blocks, sortable tables, and expandable reasoning and tool activity. Model and reasoning controls use the installed CLI's reported catalog. Browse or press `Ctrl+K` to search project-scoped conversations; saved chats are shown directly from the CLI and resume read-only when you send another message. Press `Esc` or click **Stop** to interrupt a turn, and use **New chat** to start over. New chats are read-only by default; before sending a first message, use the access control to explicitly allow edits in this workspace for that chat. Choose **Auto** in the same menu to let Codex review and approve or deny elevated requests automatically. This keeps your selected workspace access level. Switch back to **Ask when needed** for manual approval.
 - **Panes.** Show one to four at once and rearrange them by dragging.
-- **Eleven themes**, separate terminal and Agentic font settings, shell preferences, and shortcuts you can change in Settings.
+- **Eleven themes**, unified terminal and Agentic font settings, Zeod-managed global and per-project `AGENTS.md` instructions, shell preferences, and searchable shortcuts in Settings.
 
-Your theme, font, shell, shortcuts, window position, and layout stay on your machine. Zeod has no telemetry or analytics.
+Your theme, font, instructions, shell, shortcuts, window position, and layout stay on your machine. Zeod has no telemetry or analytics.
 
 ![Git history and a split diff on the Flint theme](assets/screenshots/flint.png)
 
 ![A project terminal on the Light theme](assets/screenshots/light.png)
+
+### Zeod Instructions (`AGENTS.md`)
+
+Open **Settings → Agentic** to maintain **Global** and **Per-Project** Zeod `AGENTS.md` instructions. Files are stored inside Zeod's own config directory so per-project tuning never dirties a repository's Git status, can be toggled on or paused independently, or opened directly in a Zeod editor tab. Enabled instructions are injected automatically into every Codex and Antigravity pane (including spawned workers) at lower precedence than repository `AGENTS.md` files.
 
 ### Agent capabilities
 

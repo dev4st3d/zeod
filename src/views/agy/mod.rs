@@ -56,6 +56,7 @@ pub(crate) struct AgyPane {
     bridge_server: Option<crate::services::capabilities::Server>,
     chat_generation: u64,
     delegated: bool,
+    injected_instructions: Option<String>,
     pub(super) model_setup: ModelSetup,
     pending_worker_option: Option<(String, String)>,
     session_start_error: bool,
@@ -307,6 +308,7 @@ impl AgyPane {
             bridge_server: None,
             chat_generation: 0,
             delegated: false,
+            injected_instructions: None,
             model_setup: ModelSetup::Ready,
             pending_worker_option: None,
             session_start_error: false,
@@ -410,6 +412,7 @@ impl AgyPane {
             worker.close_session(&old_id);
         }
         self.chat_generation = self.chat_generation.wrapping_add(1);
+        self.injected_instructions = None;
         self.session_start_error = false;
         self.outside_project = false;
         self.s.reset_conversation();
@@ -450,6 +453,7 @@ impl AgyPane {
         self.reset_worker_model();
         self.cancel_pending_interactive_requests();
         self.chat_generation = self.chat_generation.wrapping_add(1);
+        self.injected_instructions = None;
         self.session_start_error = false;
         self.outside_project = false;
         self.s.reset_conversation();
@@ -769,12 +773,13 @@ impl AgyPane {
                 )));
         match update {
             SessionUpdate::UserMessageChunk(text) => {
+                let clean_text = crate::services::agent_instructions::strip_prompt_envelope(&text);
                 self.s
-                    .reconcile_subagent_message(&text, self.s.loading_conversation);
+                    .reconcile_subagent_message(&clean_text, self.s.loading_conversation);
                 if !self.s.loading_conversation {
                     self.sync_tick_timer(cx);
                 }
-                if self.s.loading_conversation {
+                if self.s.loading_conversation && !clean_text.trim().is_empty() {
                     let id = self.s.next_turn_id;
                     self.s.next_turn_id += 1;
                     if let Some(prev) = self.s.turns.last_mut()
@@ -784,7 +789,7 @@ impl AgyPane {
                     }
                     self.s
                         .turns
-                        .push(ConversationTurn::new(id, text, Vec::new()));
+                        .push(ConversationTurn::new(id, clean_text, Vec::new()));
                 }
             }
             SessionUpdate::AgentThoughtChunk(chunk) => {
@@ -1831,7 +1836,7 @@ impl AgyPane {
             return;
         };
 
-        let blocks = match context::build_prompt_blocks(&self.workspace, &text, &attachments) {
+        let mut blocks = match context::build_prompt_blocks(&self.workspace, &text, &attachments) {
             Ok(b) => b,
             Err(e) => {
                 self.s.banner_notice = Some(e);
@@ -1840,12 +1845,29 @@ impl AgyPane {
             }
         };
 
+        let composed_instructions =
+            crate::services::agent_instructions::AgentInstructions::global(cx)
+                .compose_for_workspace(&self.workspace);
+        if let Some(composed) = composed_instructions.as_deref()
+            && self.injected_instructions.as_deref() != Some(composed)
+        {
+            blocks.insert(
+                0,
+                crate::services::agy::protocol::PromptBlock::Text(
+                    crate::services::agent_instructions::format_prompt_envelope(composed),
+                ),
+            );
+        }
+
         let turn_id = self.s.next_turn_id;
         if !worker.send_prompt(&sid, turn_id, blocks) {
             self.s.banner_notice =
                 Some("Antigravity disconnected. Reconnect and try again.".into());
             cx.notify();
             return;
+        }
+        if composed_instructions.is_some() {
+            self.injected_instructions = composed_instructions;
         }
         self.s.next_turn_id += 1;
         self.s.viewing_history = false;
@@ -1912,6 +1934,7 @@ impl AgyPane {
         }
         self.reset_worker_model();
         self.chat_generation = self.chat_generation.wrapping_add(1);
+        self.injected_instructions = None;
         self.session_start_error = false;
         let sessions = if self.s.show_all_conversations {
             &self.s.all_sessions

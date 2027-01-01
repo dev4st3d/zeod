@@ -86,11 +86,10 @@ pub(crate) const TOOLTIP_MAX_WIDTH: f32 = 480.0;
 pub(crate) const TOOLTIP_EXTRA_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
 
 // Modal settings dialog.
-pub(crate) const DIALOG_WIDTH: f32 = 720.0;
-pub(crate) const DIALOG_HEIGHT: f32 = 560.0;
-pub(crate) const DIALOG_MARGIN: f32 = 48.0;
-pub(crate) const DIALOG_HEADING_SIZE: f32 = 23.0;
-pub(crate) const FONT_LIST_WIDTH: f32 = 252.0;
+pub(crate) const DIALOG_WIDTH: f32 = 880.0;
+pub(crate) const DIALOG_HEIGHT: f32 = 640.0;
+pub(crate) const DIALOG_MARGIN: f32 = 40.0;
+pub(crate) const DIALOG_HEADING_SIZE: f32 = 24.0;
 pub(crate) const FONT_ROW_HEIGHT: f32 = 32.0;
 pub(crate) const SHORTCUT_ROW_HEIGHT: f32 = 36.0;
 pub(crate) const STEPPER_BUTTON: f32 = 28.0;

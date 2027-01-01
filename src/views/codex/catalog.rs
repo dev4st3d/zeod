@@ -204,6 +204,7 @@ impl CodexPane {
         let Some((id, title)) = self.catalog.pending.take() else {
             return;
         };
+        self.injected_instructions = None;
         self.turns.clear();
         self.queued.clear();
         self.table_sorts.clear();

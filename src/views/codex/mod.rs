@@ -357,6 +357,7 @@ pub(super) struct CodexPane {
     bridge_server: Option<crate::services::capabilities::Server>,
     chat_generation: u64,
     delegated: bool,
+    injected_instructions: Option<String>,
     pub(super) model_setup: ModelSetup,
     servers: Vec<crate::services::capabilities::Server>,
     capabilities: super::capabilities::Overlay,
@@ -684,6 +685,7 @@ impl CodexPane {
             bridge_server: None,
             chat_generation: 0,
             delegated: false,
+            injected_instructions: None,
             model_setup: ModelSetup::Ready,
             servers: vec![],
             capabilities: None,
@@ -1085,6 +1087,7 @@ impl CodexPane {
         self.worker = None;
         self.tick_task = None;
         self.connection = Connection::Starting;
+        self.injected_instructions = None;
         self.reset_catalog();
         self.clear_session_overlays();
         self.restarted = !self.turns.is_empty();
@@ -1842,8 +1845,24 @@ impl CodexPane {
             };
         }
 
+        let composed_instructions =
+            crate::services::agent_instructions::AgentInstructions::global(cx)
+                .compose_for_workspace(&self.workspace);
+        let wire_prompt = match composed_instructions.as_deref() {
+            Some(composed) if self.injected_instructions.as_deref() != Some(composed) => {
+                let envelope =
+                    crate::services::agent_instructions::format_prompt_envelope(composed);
+                if prompt_text.is_empty() {
+                    envelope
+                } else {
+                    format!("{envelope}\n\n{prompt_text}")
+                }
+            }
+            _ => prompt_text.clone(),
+        };
+
         if let Err(error) = worker.send_prompt(
-            prompt_text.clone(),
+            wire_prompt,
             images,
             references,
             self.access,
@@ -1853,6 +1872,9 @@ impl CodexPane {
             self.banner_notice = Some(error.into());
             cx.notify();
             return;
+        }
+        if composed_instructions.is_some() {
+            self.injected_instructions = composed_instructions;
         }
 
         self.error = None;
@@ -1909,6 +1931,7 @@ impl CodexPane {
             return;
         }
         self.image_preview = None;
+        self.injected_instructions = None;
         self.turns.clear();
         self.queued.clear();
         self.references.clear();

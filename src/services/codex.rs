@@ -1988,7 +1988,7 @@ fn history_entries<'a>(
                     (role, item["text"].as_str().unwrap_or_default().to_owned())
                 }
                 Some("userMessage") => {
-                    let text = item["content"]
+                    let raw = item["content"]
                         .as_array()
                         .into_iter()
                         .flatten()
@@ -1999,6 +1999,7 @@ fn history_entries<'a>(
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
+                    let text = super::agent_instructions::strip_prompt_envelope(&raw);
                     (CodexRole::User, text)
                 }
                 _ => continue,

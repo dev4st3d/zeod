@@ -1,4 +1,4 @@
-//! Independent terminal and agent font preferences with shared sizing and storage.
+//! Unified terminal and agent typography preferences with shared sizing and storage.
 
 use std::io;
 use std::path::Path;
@@ -8,6 +8,10 @@ use gpui::{App, Global, SharedString};
 use serde::{Deserialize, Serialize};
 
 use super::atomic_file::{invalid_data, load_versioned_json, save_versioned_json};
+
+pub(crate) const TYPOGRAPHY_FILE_NAME: &str = "typography.json";
+const LEGACY_TERMINAL_FILE_NAME: &str = "terminal-font.json";
+const LEGACY_AGENT_FILE_NAME: &str = "agent-font.json";
 
 pub(crate) const DEFAULT_FAMILY: &str = "IBM Plex Mono";
 pub(crate) const DEFAULT_SIZE: f32 = crate::theme::T_MONO;
@@ -62,10 +66,6 @@ impl AgentFont {
     pub(crate) fn defaults() -> &'static TerminalFont {
         &DEFAULT_AGENT
     }
-
-    pub(crate) fn load(path: &Path) -> io::Result<Self> {
-        load_or_default(path, &DEFAULT_AGENT).map(Self)
-    }
 }
 
 impl TerminalFont {
@@ -109,6 +109,21 @@ impl TerminalFont {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TypographyConfig {
+    pub(crate) terminal: TerminalFont,
+    pub(crate) agent: TerminalFont,
+}
+
+impl Default for TypographyConfig {
+    fn default() -> Self {
+        Self {
+            terminal: TerminalFont::default(),
+            agent: AgentFont::defaults().clone(),
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct StoredFont {
     family: String,
@@ -116,15 +131,13 @@ struct StoredFont {
     line_height: f32,
 }
 
-pub(crate) fn load(path: &Path) -> io::Result<TerminalFont> {
-    load_or_default(path, &DEFAULT_FONT)
+#[derive(Deserialize, Serialize)]
+struct StoredTypography {
+    terminal: StoredFont,
+    agent: StoredFont,
 }
 
-fn load_or_default(path: &Path, default: &TerminalFont) -> io::Result<TerminalFont> {
-    let Some(stored) = load_versioned_json::<StoredFont>(path, 1, "Unsupported font version")?
-    else {
-        return Ok(default.clone());
-    };
+fn validate_stored_font(stored: StoredFont) -> io::Result<TerminalFont> {
     let family = stored.family.trim();
     if family.is_empty()
         || family.chars().count() > MAX_FAMILY_LEN
@@ -144,14 +157,101 @@ fn load_or_default(path: &Path, default: &TerminalFont) -> io::Result<TerminalFo
     })
 }
 
-pub(crate) fn save(path: &Path, font: &TerminalFont) -> io::Result<()> {
+fn to_stored_font(font: &TerminalFont) -> StoredFont {
+    StoredFont {
+        family: font.family.to_string(),
+        size: font.size,
+        line_height: font.line_height,
+    }
+}
+
+pub(crate) fn load_typography(config_dir: &Path) -> io::Result<TypographyConfig> {
+    let unified = config_dir.join(TYPOGRAPHY_FILE_NAME);
+    if let Some(stored) =
+        load_versioned_json::<StoredTypography>(&unified, 1, "Unsupported typography version")?
+    {
+        return Ok(TypographyConfig {
+            terminal: validate_stored_font(stored.terminal)?,
+            agent: validate_stored_font(stored.agent)?,
+        });
+    }
+
+    let legacy_terminal = config_dir.join(LEGACY_TERMINAL_FILE_NAME);
+    let legacy_agent = config_dir.join(LEGACY_AGENT_FILE_NAME);
+    let terminal = load_or_default(&legacy_terminal, &DEFAULT_FONT)?;
+    let agent = load_or_default(&legacy_agent, &DEFAULT_AGENT)?;
+    Ok(TypographyConfig { terminal, agent })
+}
+
+pub(crate) fn save_typography(config_dir: &Path, config: &TypographyConfig) -> io::Result<()> {
+    let unified = config_dir.join(TYPOGRAPHY_FILE_NAME);
     save_versioned_json(
-        path,
+        &unified,
         1,
-        &StoredFont {
-            family: font.family.to_string(),
-            size: font.size,
-            line_height: font.line_height,
+        &StoredTypography {
+            terminal: to_stored_font(&config.terminal),
+            agent: to_stored_font(&config.agent),
         },
     )
+}
+
+fn load_or_default(path: &Path, default: &TerminalFont) -> io::Result<TerminalFont> {
+    let Some(stored) = load_versioned_json::<StoredFont>(path, 1, "Unsupported font version")?
+    else {
+        return Ok(default.clone());
+    };
+    validate_stored_font(stored)
+}
+
+#[cfg(test)]
+fn save_legacy(path: &Path, font: &TerminalFont) -> io::Result<()> {
+    save_versioned_json(path, 1, &to_stored_font(font))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::test_support::TestDir;
+
+    #[test]
+    fn typography_saves_and_loads_both_fonts_together() {
+        let dir = TestDir::new("typography-unified");
+        let config = TypographyConfig {
+            terminal: TerminalFont {
+                family: "Cascadia Mono".into(),
+                size: 15.0,
+                line_height: 1.5,
+            },
+            agent: TerminalFont {
+                family: "Segoe UI".into(),
+                size: 16.0,
+                line_height: 1.7,
+            },
+        };
+        save_typography(&dir.0, &config).unwrap();
+        assert!(dir.join(TYPOGRAPHY_FILE_NAME).is_file());
+        let loaded = load_typography(&dir.0).unwrap();
+        assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn typography_migrates_from_legacy_split_files() {
+        let dir = TestDir::new("typography-legacy");
+        let term = TerminalFont {
+            family: "JetBrains Mono".into(),
+            size: 14.0,
+            line_height: 1.3,
+        };
+        let agent = TerminalFont {
+            family: "DM Sans 9pt".into(),
+            size: 15.0,
+            line_height: 1.5,
+        };
+        save_legacy(&dir.join(LEGACY_TERMINAL_FILE_NAME), &term).unwrap();
+        save_legacy(&dir.join(LEGACY_AGENT_FILE_NAME), &agent).unwrap();
+
+        let loaded = load_typography(&dir.0).unwrap();
+        assert_eq!(loaded.terminal, term);
+        assert_eq!(loaded.agent, agent);
+    }
 }
