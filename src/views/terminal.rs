@@ -41,6 +41,7 @@ use crate::services::{
 };
 use crate::theme::{self, terminal_manager as chrome};
 
+mod agent_bridge;
 mod diff;
 mod element;
 mod grid;
@@ -528,6 +529,7 @@ pub(crate) struct TerminalView {
     active: usize,
     last_terminal_id: Option<u64>,
     next_id: u64,
+    agent_bridge: agent_bridge::AgentCoordinator,
     fallback_focus: FocusHandle,
     close_pending: bool,
     files_locked: bool,
@@ -615,6 +617,7 @@ impl TerminalView {
             active: 0,
             last_terminal_id: Some(1),
             next_id: 2,
+            agent_bridge: agent_bridge::AgentCoordinator::default(),
             fallback_focus: cx.focus_handle(),
             close_pending: false,
             files_locked: false,
@@ -1107,120 +1110,89 @@ impl TerminalView {
     }
 
     pub(crate) fn add_agy_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let id = self.spawn_agy_tab(w, cx);
+        self.select_tab(id, w, cx);
+    }
+
+    fn spawn_agy_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) -> u64 {
+        let id = self.next_tab_id();
+        let bridge_server = self.register_agent_bridge(
+            id,
+            crate::services::agent_bridge::AgentProvider::Agy,
+            w,
+            cx,
+        );
         let ws = self.workspace.clone();
         let branch = self.git_branch.clone();
-        let pane = cx.new(|cx| AgyPane::new(ws, branch, w, cx));
-        let sub = cx.subscribe_in(&pane, w, |v, _, ev: &AgyPaneEvent, w, cx| match ev {
+        let pane = cx.new(|cx| AgyPane::new(ws, branch, bridge_server, false, w, cx));
+        self.attach_agy_tab(Some(id), pane, w, cx)
+    }
+
+    fn attach_agy_tab(
+        &mut self,
+        reserved_id: Option<u64>,
+        pane: Entity<AgyPane>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = reserved_id.unwrap_or_else(|| self.next_tab_id());
+        let sub = cx.subscribe_in(&pane, w, move |v, _, ev: &AgyPaneEvent, w, cx| match ev {
             AgyPaneEvent::OpenFile(path) => v.open_file(path.clone(), w, cx),
-            AgyPaneEvent::Handoff(text) => v.handoff(text.clone(), true, w, cx),
             AgyPaneEvent::MetadataChanged => {
+                v.poll_agent_bridge(w, cx);
                 cx.emit(TerminalPanelEvent::ContentChanged);
                 cx.notify();
             }
         });
-        let id = self.next_tab_id();
         self.tabs.push(WorkspaceTab {
             id,
             content: TabContent::Agy(pane),
             _sub: sub,
         });
+        id
+    }
+
+    fn add_codex_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let id = self.spawn_codex_tab(w, cx);
         self.select_tab(id, w, cx);
     }
 
-    fn handoff(&mut self, text: String, to_codex: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let mut choices = Vec::new();
-        for tab in &self.tabs {
-            let title = match &tab.content {
-                TabContent::Codex(p) if to_codex && p.read(cx).can_receive_draft(cx) => {
-                    p.read(cx).title()
-                }
-                TabContent::Agy(p) if !to_codex && p.read(cx).can_receive_draft(cx) => {
-                    p.read(cx).title()
-                }
-                _ => continue,
-            };
-            choices.push((
-                tab.id,
-                format!(
-                    "#{} · {}",
-                    tab.id,
-                    title.chars().take(32).collect::<String>()
-                ),
-            ));
-        }
-        let mut labels = vec![
-            "Cancel",
-            if to_codex {
-                "New Codex pane"
-            } else {
-                "New AGY pane"
-            },
-        ];
-        labels.extend(choices.iter().map(|(_, title)| title.as_str()));
-        let answer = w.prompt(
-            gpui::PromptLevel::Info,
-            "Where should this draft go?",
-            Some("Copies your draft or the latest reply. Attachments stay here. Only idle panes with empty drafts appear."),
-            &labels,
+    fn spawn_codex_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) -> u64 {
+        let id = self.next_tab_id();
+        let bridge_server = self.register_agent_bridge(
+            id,
+            crate::services::agent_bridge::AgentProvider::Codex,
+            w,
             cx,
         );
-        let handle = w.window_handle();
-        cx.spawn(async move |view, cx| {
-            let Ok(index) = answer.await else { return };
-            if index == 0 {
-                return;
-            }
-            let _ = handle.update(cx, |_, w, cx| {
-                let _ = view.update(cx, |v, cx| {
-                    let id = if index == 1 {
-                        if to_codex {
-                            v.add_codex_tab(w, cx)
-                        } else {
-                            v.add_agy_tab(w, cx)
-                        }
-                        v.tabs[v.active].id
-                    } else if let Some((id, _)) = choices.get(index - 2) {
-                        *id
-                    } else {
-                        return;
-                    };
-                    let Some(tab) = v.tabs.iter().find(|t| t.id == id) else {
-                        return;
-                    };
-                    match &tab.content {
-                        TabContent::Codex(p) if p.read(cx).can_receive_draft(cx) => {
-                            p.update(cx, |p, cx| p.receive_draft(text, w, cx))
-                        }
-                        TabContent::Agy(p) if p.read(cx).can_receive_draft(cx) => {
-                            p.update(cx, |p, cx| p.receive_draft(text, w, cx))
-                        }
-                        _ => return,
-                    }
-                    v.select_tab(id, w, cx);
-                });
-            });
-        })
-        .detach();
-    }
-    fn add_codex_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
         let branch = self.git_branch.clone();
-        let pane = cx.new(|cx| CodexPane::new(workspace, branch, w, cx));
-        let sub = cx.subscribe_in(&pane, w, |v, _, ev: &CodexPaneEvent, w, cx| match ev {
+        let pane = cx.new(|cx| CodexPane::new(workspace, branch, bridge_server, None, w, cx));
+        self.attach_codex_tab(Some(id), pane, w, cx)
+    }
+
+    fn attach_codex_tab(
+        &mut self,
+        reserved_id: Option<u64>,
+        pane: Entity<CodexPane>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = reserved_id.unwrap_or_else(|| self.next_tab_id());
+        let sub = cx.subscribe_in(&pane, w, move |v, _, ev: &CodexPaneEvent, w, cx| match ev {
             CodexPaneEvent::OpenFile(path) => v.open_file(path.clone(), w, cx),
-            CodexPaneEvent::Handoff(text) => v.handoff(text.clone(), false, w, cx),
             CodexPaneEvent::MetadataChanged => {
+                v.poll_agent_bridge(w, cx);
                 cx.emit(TerminalPanelEvent::ContentChanged);
                 cx.notify();
             }
         });
-        let id = self.next_tab_id();
         self.tabs.push(WorkspaceTab {
             id,
             content: TabContent::Codex(pane),
             _sub: sub,
         });
-        self.select_tab(id, w, cx);
+        id
     }
 
     fn select_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1359,6 +1331,7 @@ impl TerminalView {
         };
         let vacated = self.cells.iter().position(|c| *c == Some(id));
         self.tabs.remove(idx);
+        self.on_agent_tab_closed(id, w, cx);
         if self.last_terminal_id == Some(id) {
             let next = self.terminals().next().map(|(id, _)| id);
             self.last_terminal_id = next;
@@ -1496,6 +1469,7 @@ impl TerminalView {
         }
         self.tabs
             .retain(|t| t.id == keep_id || Self::is_protected_editor(t, cx));
+        self.on_other_tabs_closed(keep_id, w, cx);
         self.active = self.tabs.iter().position(|t| t.id == keep_id).unwrap_or(0);
         let next = self
             .terminals()

@@ -36,7 +36,13 @@ Open **+ → Capabilities** in a chat, type `/tools`, or use **Settings → Agen
 - **MCP** accepts HTTPS endpoints, localhost HTTP endpoints and JSON argument arrays such as `["node","my-server.js"]`. Use the CLI for credentials. Pane-only servers apply on new and resumed chats until that pane closes. Provider changes can affect other projects. Only enable trusted servers and plugins.
 - **Plugins** uses the native CLI. Codex can list available marketplace entries and refresh its Git marketplaces. AGY lists installed plugins and accepts `plugin@marketplace` for installation. On Windows management commands need a native executable. Reopen the pane after changing plugins.
 - **Hooks** shows discovered hooks and reveals configuration files for editing. AGY agent selection restarts its worker. Codex custom agent files support a draft mention.
-- **Draft in AGY / Codex** copies text from your draft, falling back to the latest reply, into an empty idle pane in the same project or a new pane. Review and send there. Attachments and credentials are not transferred automatically.
+
+### Agent-to-agent orchestration (MCP)
+
+Every top-level AGY and Codex tab in a project automatically connects to Zeod's built-in local `zeod` MCP server (bound strictly to `127.0.0.1` with a per-tab token revoked on close). Ask either model directly—no slash commands or manual forwarding—to collaborate with the other agent, spawn fresh workers, hold multi-turn reviews, or dispatch parallel tasks across tabs in the same project.
+
+- **Tools exposed to the master agent:** `list_agents`, `spawn_agent`, `send_message` (`wait=true` for back-and-forth conversation, `wait=false` for parallel work), `wait_for_agent`, `read_agent`, and `stop_agent`.
+- **Autonomy and boundaries:** Spawned worker tabs appear as normal project tabs so you can watch live output or step in anytime. Spawned Codex workers default to workspace-write with Auto approval, and spawned AGY workers launch in auto mode. Workers stay scoped to the same project and do not receive the bridge server themselves, preventing recursive spawning. Only worker tabs spawned by that master can be closed automatically.
 
 ## Panes
 

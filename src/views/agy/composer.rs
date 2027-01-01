@@ -707,13 +707,6 @@ impl AgyPane {
                     }),
                 ))
                 .child(menu_action_row(
-                    "agy-ctx-handoff",
-                    "icons/terminal.svg",
-                    "Draft in Codex…",
-                    None,
-                    cx.listener(|v, _, _, cx| v.handoff(cx)),
-                ))
-                .child(menu_action_row(
                     "agy-ctx-paste",
                     "icons/paperclip.svg",
                     "Paste clipboard image",

@@ -16,6 +16,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
+use crate::services::agent_bridge::{AgentStatus, TurnSnapshot, TurnState};
 use crate::services::agy::context::{self, ContextAttachment};
 use crate::services::agy::protocol::{
     PlanEntry, PlanStatus, SubagentStatus, parse_subagent_model_and_reasoning,
@@ -50,7 +51,6 @@ pub(super) const ICON: &str = "icons/codex.svg";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CodexPaneEvent {
     OpenFile(PathBuf),
-    Handoff(String),
     MetadataChanged,
 }
 
@@ -352,6 +352,8 @@ impl Turn {
 }
 
 pub(super) struct CodexPane {
+    bridge_server: Option<crate::services::capabilities::Server>,
+    chat_generation: u64,
     servers: Vec<crate::services::capabilities::Server>,
     capabilities: super::capabilities::Overlay,
     references: Vec<(String, serde_json::Value)>,
@@ -605,6 +607,46 @@ impl CodexPane {
     pub(super) fn new(
         workspace: PathBuf,
         git_branch: Option<SharedString>,
+        bridge_server: Option<crate::services::capabilities::Server>,
+        worker_access: Option<CodexAccess>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut pane = Self::disconnected(workspace, git_branch, window, cx);
+        pane.bridge_server = if worker_access.is_some() {
+            None
+        } else {
+            bridge_server
+        };
+        pane.connect(window, cx);
+        if let Some(access) = worker_access {
+            pane.access = access;
+            pane.approval_policy = CodexApprovalPolicy::Auto;
+        }
+        pane
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_bridge_test(
+        worker: CodexWorker,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut pane = Self::disconnected("test-project".into(), None, window, cx);
+        pane.demo = false;
+        pane.worker = Some(worker);
+        pane.connection = Connection::Ready;
+        pane
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_starting_for_test(&mut self) {
+        self.connection = Connection::Starting;
+    }
+
+    fn disconnected(
+        workspace: PathBuf,
+        git_branch: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -630,7 +672,9 @@ impl CodexPane {
                 cx.notify();
             }
         });
-        let mut pane = Self {
+        Self {
+            bridge_server: None,
+            chat_generation: 0,
             servers: vec![],
             capabilities: None,
             references: vec![],
@@ -687,9 +731,7 @@ impl CodexPane {
             pending_approvals: Vec::new(),
             pending_prompts: Vec::new(),
             _subscriptions: [subscription, history_subscription],
-        };
-        pane.connect(window, cx);
-        pane
+        }
     }
 
     pub(super) fn title(&self) -> SharedString {
@@ -933,6 +975,7 @@ impl CodexPane {
     }
 
     pub(super) fn clear_session_overlays(&mut self) {
+        self.chat_generation = self.chat_generation.wrapping_add(1);
         self.plan.clear();
         self.plan_explanation = None;
         self.subagents.clear();
@@ -1045,8 +1088,9 @@ impl CodexPane {
                 self.error = Some(error.into());
             }
             Ok(worker) => {
-                if !self.servers.is_empty()
-                    && let Err(e) = worker.set_servers(self.servers.clone())
+                let servers = self.all_mcp_servers();
+                if !servers.is_empty()
+                    && let Err(e) = worker.set_servers(servers)
                 {
                     self.banner_notice = Some(e.into());
                 }
@@ -1116,7 +1160,12 @@ impl CodexPane {
         self.changed(cx);
     }
 
-    fn on_event(&mut self, event: CodexEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_event(
+        &mut self,
+        event: CodexEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let follow = self.stream_scroll.max_offset().height + self.stream_scroll.offset().y
             <= px(2.0)
             && matches!(
@@ -1135,6 +1184,7 @@ impl CodexPane {
         match event {
             CodexEvent::Ready => {
                 self.connection = Connection::Ready;
+                metadata = true;
                 self.error = None;
             }
             CodexEvent::ThreadOpened => {}
@@ -1348,38 +1398,111 @@ impl CodexPane {
         }
     }
 
-    pub(super) fn can_receive_draft(&self, cx: &gpui::App) -> bool {
-        !self.is_working()
-            && self.input.read(cx).value().is_empty()
-            && self.attachments.is_empty()
-            && self.queued.is_empty()
-            && self.capabilities.is_none()
-            && !self.needs_attention()
-    }
-    pub(super) fn receive_draft(&mut self, text: String, w: &mut Window, cx: &mut Context<Self>) {
-        self.suppress_autocomplete_once = true;
-        self.input.update(cx, |i, cx| i.set_value(text, w, cx));
-        self.banner_notice = Some("Handoff draft · review before sending.".into());
-        self.focus(w, cx);
-        cx.notify();
-    }
-    fn handoff(&mut self, cx: &mut Context<Self>) {
-        self.composer_menu = None;
-        let draft = self.input.read(cx).value().to_string();
-        let text = if draft.trim().is_empty() {
-            self.turns
-                .last()
-                .map(|t| t.answer.clone())
-                .unwrap_or_default()
-        } else {
-            draft
-        };
-        if text.trim().is_empty() {
-            self.banner_notice = Some("Write a draft or wait for a reply to hand off.".into());
-        } else {
-            cx.emit(CodexPaneEvent::Handoff(text));
+    fn all_mcp_servers(&self) -> Vec<crate::services::capabilities::Server> {
+        let mut servers =
+            Vec::with_capacity(self.servers.len() + usize::from(self.bridge_server.is_some()));
+        if let Some(bridge) = &self.bridge_server {
+            servers.push(bridge.clone());
         }
-        cx.notify();
+        servers.extend(
+            self.servers
+                .iter()
+                .filter(|s| s.name != crate::services::agent_bridge::BRIDGE_SERVER_NAME)
+                .cloned(),
+        );
+        servers
+    }
+
+    pub(super) fn bridge_generation(&self) -> u64 {
+        self.chat_generation
+    }
+
+    pub(super) fn bridge_status(&self) -> AgentStatus {
+        if self.demo || self.connection == Connection::Disconnected {
+            return AgentStatus::Offline;
+        }
+        if self.connection == Connection::Starting {
+            return AgentStatus::Starting;
+        }
+        if self.worker.is_none() || self.catalog.pending.is_some() || !self.catalog.can_send() {
+            return AgentStatus::Offline;
+        }
+        if self.needs_attention() {
+            return AgentStatus::NeedsInput;
+        }
+        if self.is_working() || !self.queued.is_empty() {
+            return AgentStatus::Working;
+        }
+        AgentStatus::Idle
+    }
+
+    pub(super) fn bridge_send(
+        &mut self,
+        message: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<u64, &'static str> {
+        if self.bridge_status() != AgentStatus::Idle {
+            return Err("Codex tab is not idle.");
+        }
+        self.dispatch_prompt(message, vec![], vec![], w, cx);
+        self.is_working()
+            .then_some(self.next_turn)
+            .ok_or("Could not send message to Codex.")
+    }
+
+    pub(super) fn bridge_active_turn_id(&self) -> Option<u64> {
+        self.is_working()
+            .then(|| self.turns.last().map(|t| t.id))
+            .flatten()
+    }
+
+    fn turn_snapshot(turn: &Turn) -> TurnSnapshot {
+        let status = match turn.status {
+            Status::Working | Status::Stopping => TurnState::Working,
+            Status::NeedsApproval | Status::NeedsInput => TurnState::NeedsInput,
+            Status::Complete => TurnState::Completed,
+            Status::Stopped => TurnState::Stopped,
+            Status::Failed => TurnState::Failed,
+        };
+        TurnSnapshot {
+            id: turn.id,
+            status,
+            prompt: turn.prompt.to_string(),
+            reply: turn.answer.clone(),
+            error: turn.error.as_ref().map(|e| e.to_string()),
+        }
+    }
+
+    pub(super) fn bridge_turn(&self, turn_id: u64) -> Option<TurnSnapshot> {
+        self.turns
+            .iter()
+            .find(|t| t.id == turn_id)
+            .map(Self::turn_snapshot)
+    }
+
+    pub(super) fn bridge_last_turn(&self) -> Option<TurnSnapshot> {
+        self.turns.last().map(Self::turn_snapshot)
+    }
+
+    pub(super) fn bridge_recent_turns(&self, limit: usize) -> Vec<TurnSnapshot> {
+        let start = self.turns.len().saturating_sub(limit);
+        self.turns[start..]
+            .iter()
+            .map(Self::turn_snapshot)
+            .collect()
+    }
+
+    pub(super) fn bridge_turn_count(&self) -> usize {
+        self.turns.len()
+    }
+
+    pub(super) fn bridge_stop(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.is_working() {
+            return false;
+        }
+        self.interrupt(cx);
+        true
     }
     fn open_capabilities(
         &mut self,
@@ -1420,14 +1543,16 @@ impl CodexPane {
                     } else if let Action::Forget(name) = action {
                         servers.retain(|s| s.name != *name);
                     }
+                    let prev = std::mem::replace(&mut v.servers, servers);
+                    let combined = v.all_mcp_servers();
                     if let Some(worker) = &v.worker
-                        && let Err(e) = worker.set_servers(servers.clone())
+                        && let Err(e) = worker.set_servers(combined)
                     {
+                        v.servers = prev;
                         v.banner_notice = Some(e.into());
                         cx.notify();
                         return;
                     }
-                    v.servers = servers;
                     v.banner_notice =
                         Some("MCP changes apply when you start or resume a chat.".into());
                 }

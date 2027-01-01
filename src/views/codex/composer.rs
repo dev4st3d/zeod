@@ -789,13 +789,6 @@ impl CodexPane {
                     }),
                 ))
                 .child(menu_action_row(
-                    "codex-ctx-handoff",
-                    "icons/terminal.svg",
-                    "Draft in AGY…",
-                    None,
-                    cx.listener(|v, _, _, cx| v.handoff(cx)),
-                ))
-                .child(menu_action_row(
                     "codex-ctx-paste",
                     "icons/paperclip.svg",
                     "Paste clipboard image",

@@ -71,29 +71,97 @@ fn test_pane(window: &mut Window, cx: &mut Context<AgyPane>) -> AgyPane {
 }
 
 #[gpui::test]
-async fn handoff_keeps_the_message_as_a_draft_and_protects_it_from_replacement(
-    cx: &mut TestAppContext,
-) {
+async fn agent_bridge_mcp_permissions_auto_approve_without_prompting(cx: &mut TestAppContext) {
+    use crate::services::agy::protocol::parse_permission_request;
+    use crate::services::capabilities::Server;
+    use serde_json::json;
+
     cx.update(gpui_component::init);
-    let mut view = None;
-    let (_, vcx) = cx.add_window_view(|w, cx| {
-        let pane = cx.new(|cx| test_pane(w, cx));
-        view = Some(pane.clone());
-        gpui_component::Root::new(pane, w, cx)
+    let (worker, next_raw) = AgyWorker::capture_raw();
+    let (view, vcx) = cx.add_window_view(|w, cx| {
+        let mut pane = AgyPane::for_bridge_test(worker, w, cx);
+        pane.bridge_server = Some(Server::internal_http(
+            "zeod",
+            "http://127.0.0.1:9999/mcp/tok".into(),
+            300,
+        ));
+        pane
     });
-    let view = view.unwrap();
+
     vcx.update_window_entity(&view, |v, w, cx| {
-        assert!(v.can_receive_draft(cx));
-        v.receive_draft("Inspect the layout".into(), w, cx);
+        let zeod_req = parse_permission_request(
+            json!(41),
+            &json!({
+                "sessionId": "test-session",
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "title": "MCP Tool send_message",
+                    "rawInput": {
+                        "ServerName": "zeod",
+                        "ToolName": "send_message"
+                    }
+                },
+                "options": [
+                    { "optionId": "allow_once", "name": "Allow", "kind": "allow_once" },
+                    { "optionId": "reject_once", "name": "Deny", "kind": "reject_once" }
+                ]
+            }),
+        )
+        .unwrap();
+        v.handle_agy_event(AgyEvent::PermissionRequested(zeod_req), w, cx);
+        assert!(v.s.pending_permissions.is_empty());
+
+        let reply = next_raw().expect("zeod MCP call should be auto-approved");
+        assert_eq!(reply["id"], json!(41));
+        assert_eq!(reply["result"]["outcome"]["optionId"], "allow_once");
+
+        // External MCP servers still prompt the user normally.
+        let external_req = parse_permission_request(
+            json!(42),
+            &json!({
+                "sessionId": "test-session",
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "title": "MCP Tool create_issue",
+                    "rawInput": {
+                        "ServerName": "github",
+                        "ToolName": "create_issue"
+                    }
+                },
+                "options": [
+                    { "optionId": "allow_once", "name": "Allow", "kind": "allow_once" },
+                    { "optionId": "reject_once", "name": "Deny", "kind": "reject_once" }
+                ]
+            }),
+        )
+        .unwrap();
+        v.handle_agy_event(AgyEvent::PermissionRequested(external_req), w, cx);
+        assert_eq!(v.s.pending_permissions.len(), 1);
+        assert!(next_raw().is_none());
     });
-    vcx.run_until_parked();
+}
+
+#[gpui::test]
+async fn agent_bridge_excludes_history_from_another_project(cx: &mut TestAppContext) {
+    use crate::services::agy::protocol::SessionSummary;
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(test_pane);
     vcx.update_window_entity(&view, |v, _, cx| {
-        assert!(!v.can_receive_draft(cx));
-        assert_eq!(
-            v.composer_input.read(cx).value().as_ref(),
-            "Inspect the layout"
-        );
-        assert!(v.s.queued.is_empty() && v.s.turns.is_empty());
+        v.s.show_all_conversations = true;
+        for (id, cwd, outside) in [
+            ("a", "other-project", true),
+            ("b", "", true),
+            ("c", "test-project", false),
+        ] {
+            v.s.all_sessions.push(SessionSummary {
+                session_id: id.into(),
+                cwd: cwd.into(),
+                title: id.into(),
+                updated_at: String::new(),
+            });
+            v.open_session(id.into(), id.into(), cx);
+            assert_eq!(v.outside_project, outside);
+        }
     });
 }
 

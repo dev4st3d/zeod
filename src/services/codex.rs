@@ -361,6 +361,22 @@ pub(crate) struct CodexWorker {
 }
 
 impl CodexWorker {
+    #[cfg(test)]
+    pub(crate) fn capture_prompts() -> (Self, impl Fn() -> Option<String>) {
+        let (tx, commands) = mpsc::sync_channel(16);
+        let (_, rx) = async_channel::bounded(1);
+        (Self { tx, rx }, move || {
+            commands.try_iter().find_map(|command| match command {
+                Input::Prompt(text, images, references, ..)
+                    if images.is_empty() && references.is_empty() =>
+                {
+                    Some(text)
+                }
+                _ => None,
+            })
+        })
+    }
+
     pub(crate) fn spawn(workspace: PathBuf) -> Result<Self, String> {
         let (tx, commands) = mpsc::sync_channel(64);
         let (events, rx) = async_channel::bounded(256);

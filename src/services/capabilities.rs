@@ -90,6 +90,7 @@ pub(crate) struct Server {
     pub name: String,
     command: Option<Vec<String>>,
     url: Option<String>,
+    tool_timeout_sec: Option<u64>,
 }
 impl Server {
     pub(crate) fn parse(name: &str, target: &str) -> Result<Self> {
@@ -99,7 +100,16 @@ impl Server {
             name: name.into(),
             url: command.is_none().then(|| target.into()),
             command,
+            tool_timeout_sec: None,
         })
+    }
+    pub(crate) fn internal_http(name: &str, url: String, tool_timeout_sec: u64) -> Self {
+        Self {
+            name: name.into(),
+            command: None,
+            url: Some(url),
+            tool_timeout_sec: Some(tool_timeout_sec),
+        }
     }
     pub(crate) fn acp(&self) -> Value {
         if let Some(args) = &self.command {
@@ -111,6 +121,8 @@ impl Server {
     pub(crate) fn codex(&self) -> Value {
         if let Some(args) = &self.command {
             json!({"command":args[0],"args":args[1..]})
+        } else if let Some(timeout) = self.tool_timeout_sec {
+            json!({"url":self.url,"tool_timeout_sec":timeout})
         } else {
             json!({"url":self.url})
         }

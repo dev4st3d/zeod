@@ -322,9 +322,34 @@ pub(crate) struct PermissionRequest {
     pub(crate) session_id: String,
     pub(crate) tool_call_id: Option<String>,
     pub(crate) tool_name: String,
+    pub(crate) mcp_server: Option<String>,
     pub(crate) title: String,
     pub(crate) detail: Option<String>,
     pub(crate) options: Vec<PermissionOption>,
+}
+
+impl PermissionRequest {
+    pub(crate) fn allow_option_id(&self) -> Option<&str> {
+        self.options
+            .iter()
+            .find(|o| o.kind == PermissionOptionKind::AllowAlways)
+            .or_else(|| {
+                self.options
+                    .iter()
+                    .find(|o| o.kind == PermissionOptionKind::AllowOnce)
+            })
+            .or_else(|| {
+                self.options.iter().find(|o| {
+                    let id = o.option_id.to_ascii_lowercase();
+                    let name = o.name.to_ascii_lowercase();
+                    id.starts_with("allow")
+                        || id.starts_with("approve")
+                        || name.starts_with("allow")
+                        || name.starts_with("approve")
+                })
+            })
+            .map(|o| o.option_id.as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -708,6 +733,7 @@ pub(crate) fn parse_permission_request(id: Value, params: &Value) -> Option<Perm
         .and_then(Value::as_str)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("Approve {tool_name}"));
+    let mcp_server = tc.and_then(extract_mcp_server);
     let detail = tc.and_then(extract_tool_detail);
     let options = params
         .get("options")
@@ -740,10 +766,34 @@ pub(crate) fn parse_permission_request(id: Value, params: &Value) -> Option<Perm
         session_id,
         tool_call_id,
         tool_name,
+        mcp_server,
         title,
         detail,
         options,
     })
+}
+
+fn extract_mcp_server(tc: &Value) -> Option<String> {
+    for container in [tc.get("rawInput"), tc.get("args")].into_iter().flatten() {
+        for key in ["ServerName", "serverName", "server_name", "server"] {
+            if let Some(name) = container
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    if let Some(name) = tc.get("name").and_then(Value::as_str)
+        && let Some(rest) = name.strip_prefix("mcp__")
+        && let Some((server, _)) = rest.split_once("__")
+        && !server.is_empty()
+    {
+        return Some(server.to_owned());
+    }
+    None
 }
 
 pub(crate) fn parse_session_update(

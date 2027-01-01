@@ -19,6 +19,7 @@ use self::state::{
     QueuedPrompt, RightPopover, RuleBucket, TurnStatus, detect_autocomplete_trigger,
     format_duration, format_relative_time,
 };
+use crate::services::agent_bridge::{AgentStatus, TurnSnapshot, TurnState};
 use crate::services::agy::{
     AgyEvent, AgyLaunchConfig, AgyWorker,
     context::{self, ContextAttachment},
@@ -46,14 +47,17 @@ mod tests;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AgyPaneEvent {
     OpenFile(PathBuf),
-    Handoff(String),
     MetadataChanged,
 }
 
 pub(crate) struct AgyPane {
+    bridge_server: Option<crate::services::capabilities::Server>,
+    chat_generation: u64,
+    session_start_error: bool,
     servers: Vec<crate::services::capabilities::Server>,
     capabilities: super::capabilities::Overlay,
     custom_agent: Option<String>,
+    outside_project: bool,
     pub(super) workspace: PathBuf,
     pub(super) git_branch: Option<SharedString>,
     focus_handle: FocusHandle,
@@ -210,12 +214,34 @@ impl AgyPane {
     pub(crate) fn new(
         workspace: PathBuf,
         git_branch: Option<SharedString>,
+        bridge_server: Option<crate::services::capabilities::Server>,
+        auto_worker: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let settings = agy_settings::load(&workspace).unwrap_or_default();
+        let mut settings = agy_settings::load(&workspace).unwrap_or_default();
+        if auto_worker {
+            settings.default_mode = "auto".into();
+            settings.skip_permissions = true;
+        }
         let mut pane = Self::with_settings(workspace, git_branch, settings, window, cx);
+        pane.bridge_server = if auto_worker { None } else { bridge_server };
         pane.start_worker(window, cx);
+        pane
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_bridge_test(
+        worker: AgyWorker,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut pane =
+            Self::with_settings("test-project".into(), None, Default::default(), window, cx);
+        pane.worker = Some(worker);
+        pane.s.connection = ConnectionState::Ready;
+        pane.s.session_id = Some("test-session".into());
+        pane.s.viewing_history = false;
         pane
     }
 
@@ -269,9 +295,13 @@ impl AgyPane {
         };
 
         Self {
+            bridge_server: None,
+            chat_generation: 0,
+            session_start_error: false,
             servers: vec![],
             capabilities: None,
             custom_agent: None,
+            outside_project: false,
             workspace,
             git_branch,
             focus_handle,
@@ -366,14 +396,18 @@ impl AgyPane {
         {
             worker.close_session(&old_id);
         }
+        self.chat_generation = self.chat_generation.wrapping_add(1);
+        self.session_start_error = false;
+        self.outside_project = false;
         self.s.reset_conversation();
         self.tick_task = None;
         self.s.viewing_history = false;
         self.s.loading_conversation = false;
         self.update_composer_placeholder(window, cx);
+        let servers = self.all_mcp_servers();
         if let Some(worker) = &self.worker {
             worker.list_sessions(Some(self.workspace.as_path()));
-            worker.new_session(&self.workspace, &self.servers);
+            worker.new_session(&self.workspace, &servers);
         }
         self.focus(window, cx);
         cx.emit(AgyPaneEvent::MetadataChanged);
@@ -401,12 +435,16 @@ impl AgyPane {
 
     pub(super) fn restart_worker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_pending_interactive_requests();
+        self.chat_generation = self.chat_generation.wrapping_add(1);
+        self.session_start_error = false;
+        self.outside_project = false;
         self.s.reset_conversation();
         self.tick_task = None;
         self.s.session_id = None;
         self.s.viewing_history = true;
         self.s.popover = None;
         self.start_worker(window, cx);
+        cx.emit(AgyPaneEvent::MetadataChanged);
     }
 
     fn start_worker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -456,18 +494,26 @@ impl AgyPane {
         cx.notify();
     }
 
-    fn handle_agy_event(&mut self, event: AgyEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn handle_agy_event(
+        &mut self,
+        event: AgyEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             AgyEvent::Connected(info) => {
                 self.s.agent_info = info;
                 self.s.connection = ConnectionState::Ready;
+                self.session_start_error = false;
+                let servers = self.all_mcp_servers();
                 if let Some(worker) = &self.worker {
                     worker.list_sessions(Some(&self.workspace));
-                    worker.new_session(&self.workspace, &self.servers);
+                    worker.new_session(&self.workspace, &servers);
                 }
             }
             AgyEvent::AuthRequired { message } => {
                 self.s.connection = ConnectionState::AuthRequired(message);
+                cx.emit(AgyPaneEvent::MetadataChanged);
                 self.s.loading_sessions = false;
                 self.s.loading_conversation = false;
             }
@@ -483,6 +529,7 @@ impl AgyPane {
                 }
             }
             AgyEvent::SessionOpened { replayed, opened } => {
+                self.session_start_error = false;
                 self.s.session_id = Some(opened.session_id);
                 if !opened.config_options.is_empty() {
                     self.s.config_options = opened.config_options;
@@ -534,6 +581,18 @@ impl AgyPane {
                 }
             }
             AgyEvent::PermissionRequested(req) => {
+                if self.bridge_server.is_some()
+                    && req.mcp_server.as_deref()
+                        == Some(crate::services::agent_bridge::BRIDGE_SERVER_NAME)
+                    && let Some(option_id) = req.allow_option_id()
+                    && let Some(worker) = &self.worker
+                {
+                    worker.respond_permission(
+                        &req.request_id,
+                        &PermissionOutcome::Selected(option_id.to_owned()),
+                    );
+                    return;
+                }
                 self.s.pending_permissions.push(req);
                 self.sync_turn_attention_status();
                 cx.emit(AgyPaneEvent::MetadataChanged);
@@ -615,7 +674,12 @@ impl AgyPane {
                 self.s.loading_sessions = false;
                 if self.s.loading_conversation {
                     self.s.loading_conversation = false;
+                    self.outside_project = true;
                     self.s.settle_replayed_subagents();
+                }
+                if context == "Start session" {
+                    self.session_start_error = true;
+                    cx.emit(AgyPaneEvent::MetadataChanged);
                 }
                 self.s.banner_notice = Some(format!("{context}: {message}"));
             }
@@ -1315,40 +1379,118 @@ impl AgyPane {
         }
     }
 
-    pub(super) fn can_receive_draft(&self, cx: &gpui::App) -> bool {
-        !self.is_working()
-            && self.composer_input.read(cx).value().is_empty()
-            && self.s.attachments.is_empty()
-            && self.s.queued.is_empty()
-            && self.capabilities.is_none()
-            && !self.needs_attention()
-    }
-    pub(super) fn receive_draft(&mut self, text: String, w: &mut Window, cx: &mut Context<Self>) {
-        self.s.suppress_autocomplete_once = true;
-        self.composer_input
-            .update(cx, |i, cx| i.set_value(text, w, cx));
-        self.s.banner_notice = Some("Handoff draft · review before sending.".into());
-        self.focus(w, cx);
-        cx.notify();
-    }
-    fn handoff(&mut self, cx: &mut Context<Self>) {
-        self.s.composer_menu = None;
-        let draft = self.composer_input.read(cx).value().to_string();
-        let text = if draft.trim().is_empty() {
-            self.s
-                .turns
-                .last()
-                .map(|t| t.assistant_text.clone())
-                .unwrap_or_default()
-        } else {
-            draft
-        };
-        if text.trim().is_empty() {
-            self.s.banner_notice = Some("Write a draft or wait for a reply to hand off.".into());
-        } else {
-            cx.emit(AgyPaneEvent::Handoff(text));
+    fn all_mcp_servers(&self) -> Vec<crate::services::capabilities::Server> {
+        let mut servers =
+            Vec::with_capacity(self.servers.len() + usize::from(self.bridge_server.is_some()));
+        if let Some(bridge) = &self.bridge_server {
+            servers.push(bridge.clone());
         }
-        cx.notify();
+        servers.extend(
+            self.servers
+                .iter()
+                .filter(|s| s.name != crate::services::agent_bridge::BRIDGE_SERVER_NAME)
+                .cloned(),
+        );
+        servers
+    }
+
+    pub(super) fn bridge_generation(&self) -> u64 {
+        self.chat_generation
+    }
+
+    pub(super) fn bridge_status(&self) -> AgentStatus {
+        match self.s.connection {
+            ConnectionState::Connecting => return AgentStatus::Starting,
+            ConnectionState::AuthRequired(_) | ConnectionState::Disconnected(_) => {
+                return AgentStatus::Offline;
+            }
+            ConnectionState::Ready => {}
+        }
+        if self.session_start_error
+            || self.worker.is_none()
+            || self.s.loading_conversation
+            || self.outside_project
+        {
+            return AgentStatus::Offline;
+        }
+        if self.s.session_id.is_none() {
+            return AgentStatus::Starting;
+        }
+        if self.needs_attention() {
+            return AgentStatus::NeedsInput;
+        }
+        if self.is_working() || !self.s.queued.is_empty() {
+            return AgentStatus::Working;
+        }
+        AgentStatus::Idle
+    }
+
+    pub(super) fn bridge_send(
+        &mut self,
+        message: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<u64, &'static str> {
+        if self.bridge_status() != AgentStatus::Idle {
+            return Err("AGY tab is not idle.");
+        }
+        self.dispatch_prompt(message, vec![], w, cx);
+        self.s
+            .active_turn_id
+            .ok_or("Could not send message to AGY.")
+    }
+
+    pub(super) fn bridge_active_turn_id(&self) -> Option<u64> {
+        self.s.active_turn_id
+    }
+
+    fn turn_snapshot(turn: &ConversationTurn) -> TurnSnapshot {
+        let (status, error) = match &turn.status {
+            TurnStatus::Working => (TurnState::Working, None),
+            TurnStatus::NeedsApproval | TurnStatus::NeedsInput => (TurnState::NeedsInput, None),
+            TurnStatus::Completed => (TurnState::Completed, None),
+            TurnStatus::Paused => (TurnState::Stopped, None),
+            TurnStatus::Failed(msg) => (TurnState::Failed, Some(msg.clone())),
+        };
+        TurnSnapshot {
+            id: turn.id,
+            status,
+            prompt: turn.user_text.clone(),
+            reply: turn.assistant_text.clone(),
+            error,
+        }
+    }
+
+    pub(super) fn bridge_turn(&self, turn_id: u64) -> Option<TurnSnapshot> {
+        self.s
+            .turns
+            .iter()
+            .find(|t| t.id == turn_id)
+            .map(Self::turn_snapshot)
+    }
+
+    pub(super) fn bridge_last_turn(&self) -> Option<TurnSnapshot> {
+        self.s.turns.last().map(Self::turn_snapshot)
+    }
+
+    pub(super) fn bridge_recent_turns(&self, limit: usize) -> Vec<TurnSnapshot> {
+        let start = self.s.turns.len().saturating_sub(limit);
+        self.s.turns[start..]
+            .iter()
+            .map(Self::turn_snapshot)
+            .collect()
+    }
+
+    pub(super) fn bridge_turn_count(&self) -> usize {
+        self.s.turns.len()
+    }
+
+    pub(super) fn bridge_stop(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.is_working() {
+            return false;
+        }
+        self.cancel_active_turn(cx);
+        true
     }
     fn open_capabilities(
         &mut self,
@@ -1517,6 +1659,12 @@ impl AgyPane {
         };
 
         let turn_id = self.s.next_turn_id;
+        if !worker.send_prompt(&sid, turn_id, blocks) {
+            self.s.banner_notice =
+                Some("Antigravity disconnected. Reconnect and try again.".into());
+            cx.notify();
+            return;
+        }
         self.s.next_turn_id += 1;
         self.s.viewing_history = false;
         self.s.banner_notice = None;
@@ -1524,7 +1672,6 @@ impl AgyPane {
         self.s
             .turns
             .push(ConversationTurn::new(turn_id, text, attachments));
-        worker.send_prompt(&sid, turn_id, blocks);
         self.update_composer_placeholder(window, cx);
         self.sync_tick_timer(cx);
         self.scroll_to_bottom();
@@ -1581,14 +1728,30 @@ impl AgyPane {
         {
             worker.close_session(&old_id);
         }
+        self.chat_generation = self.chat_generation.wrapping_add(1);
+        self.session_start_error = false;
+        let sessions = if self.s.show_all_conversations {
+            &self.s.all_sessions
+        } else {
+            &self.s.project_sessions
+        };
+        self.outside_project = !sessions.iter().any(|s| {
+            s.session_id == session_id
+                && ((!self.s.show_all_conversations && s.cwd.is_empty())
+                    || crate::services::paths::same_path(
+                        std::path::Path::new(&s.cwd),
+                        &self.workspace,
+                    ))
+        });
         self.s.reset_conversation();
         self.tick_task = None;
         self.s.session_id = Some(session_id.clone());
         self.s.session_title = Some(title);
         self.s.loading_conversation = true;
         self.s.viewing_history = false;
+        let servers = self.all_mcp_servers();
         if let Some(worker) = &self.worker {
-            worker.load_session(session_id, &self.workspace, &self.servers);
+            worker.load_session(session_id, &self.workspace, &servers);
         }
         cx.emit(AgyPaneEvent::MetadataChanged);
         cx.notify();

@@ -99,6 +99,44 @@ pub(crate) struct AgyWorker {
 }
 
 impl AgyWorker {
+    #[cfg(test)]
+    pub(crate) fn capture_prompts() -> (Self, impl Fn() -> Option<Value>) {
+        let (tx, commands) = mpsc::channel();
+        let (_, rx) = async_channel::bounded(1);
+        let worker = Self {
+            tx,
+            rx,
+            child: Arc::new(Mutex::new(None)),
+        };
+        (worker, move || {
+            commands.try_iter().find_map(|command| match command {
+                WorkerCommand::SendRequest {
+                    method: "session/prompt",
+                    params,
+                    ..
+                } => Some(params),
+                _ => None,
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_raw() -> (Self, impl Fn() -> Option<Value>) {
+        let (tx, commands) = mpsc::channel();
+        let (_, rx) = async_channel::bounded(1);
+        let worker = Self {
+            tx,
+            rx,
+            child: Arc::new(Mutex::new(None)),
+        };
+        (worker, move || {
+            commands.try_iter().find_map(|command| match command {
+                WorkerCommand::SendRaw(frame) => Some(frame),
+                _ => None,
+            })
+        })
+    }
+
     pub(crate) fn spawn(config: AgyLaunchConfig) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (ev_tx, ev_rx) = async_channel::bounded::<AgyEvent>(512);
@@ -183,16 +221,23 @@ impl AgyWorker {
         });
     }
 
-    pub(crate) fn send_prompt(&self, session_id: &str, turn_id: u64, blocks: Vec<PromptBlock>) {
+    pub(crate) fn send_prompt(
+        &self,
+        session_id: &str,
+        turn_id: u64,
+        blocks: Vec<PromptBlock>,
+    ) -> bool {
         let prompt: Vec<Value> = blocks.into_iter().map(|b| b.to_json()).collect();
-        let _ = self.tx.send(WorkerCommand::SendRequest {
-            method: "session/prompt",
-            params: json!({
-                "sessionId": session_id,
-                "prompt": prompt,
-            }),
-            pending: PendingRequest::Prompt { turn_id },
-        });
+        self.tx
+            .send(WorkerCommand::SendRequest {
+                method: "session/prompt",
+                params: json!({
+                    "sessionId": session_id,
+                    "prompt": prompt,
+                }),
+                pending: PendingRequest::Prompt { turn_id },
+            })
+            .is_ok()
     }
 
     pub(crate) fn cancel_session(&self, session_id: &str) {
