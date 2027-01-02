@@ -2015,8 +2015,6 @@ pub(crate) fn resolve_fence_language(tag: &str) -> Option<&'static str> {
         "sh" | "shell" | "zsh" | "fish" | "console" => Some("bash"),
         "yml" => Some("yaml"),
         "md" => Some("markdown"),
-        "c++" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Some("cpp"),
-        "h" => Some("c"),
         "cs" | "c#" => Some("csharp"),
         "rb" => Some("ruby"),
         "ex" | "exs" => Some("elixir"),
@@ -2027,7 +2025,8 @@ pub(crate) fn resolve_fence_language(tag: &str) -> Option<&'static str> {
         "protobuf" => Some("proto"),
         "gql" => Some("graphql"),
         "golang" => Some("go"),
-        _ => None,
+        "h" => Some("c"),
+        _ => syntax::language_for_extension(&token).filter(|language| *language == "cpp"),
     }
 }
 
@@ -2306,6 +2305,10 @@ mod tests {
         assert_eq!(resolve_fence_language("TypeScript"), Some("typescript"));
         assert_eq!(resolve_fence_language("sh"), Some("bash"));
         assert_eq!(resolve_fence_language("yml"), Some("yaml"));
+        assert_eq!(resolve_fence_language("C++"), Some("cpp"));
+        assert_eq!(resolve_fence_language(".hpp"), Some("cpp"));
+        assert_eq!(resolve_fence_language("cppm"), Some("cpp"));
+        assert_eq!(resolve_fence_language("cmake"), Some("cmake"));
         assert_eq!(resolve_fence_language("unknown-lang"), None);
 
         let code = "fn main() {\n    let count = 42;\n}";

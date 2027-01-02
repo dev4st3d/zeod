@@ -3,9 +3,10 @@
 
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Once;
 
 use gpui::HighlightStyle;
-use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
+use gpui_component::highlighter::{HighlightTheme, LanguageRegistry, SyntaxHighlighter};
 use gpui_component::input::Rope;
 
 mod cuda;
@@ -98,7 +99,10 @@ const LANGUAGES: &[LanguageSpec] = &[
     LanguageSpec {
         id: "cpp",
         name: "C++",
-        exts: &["cpp", "cc", "cxx", "hpp", "hh", "hxx"],
+        exts: &[
+            "cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h++", "inl", "ipp", "tpp", "tcc",
+            "ixx", "cppm", "ccm", "cxxm", "c++m",
+        ],
         use_tabs: false,
         tab_width: 4,
         comment: SLASH,
@@ -287,9 +291,21 @@ pub(crate) fn language_spec(id: &str) -> Option<&'static LanguageSpec> {
 
 pub(crate) fn language_for_path(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?;
+    if name.eq_ignore_ascii_case("CMakeLists.txt")
+        || name.eq_ignore_ascii_case("CMakeLists.txt.in")
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("in"))
+            && path
+                .file_stem()
+                .and_then(|stem| Path::new(stem).extension())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("cmake"))
+    {
+        return Some("cmake");
+    }
     let by_name = match name {
         "Makefile" | "makefile" | "GNUmakefile" => Some("make"),
-        "CMakeLists.txt" => Some("cmake"),
+        ".clang-format" | "_clang-format" | ".clang-tidy" | ".clangd" => Some("yaml"),
         "Cargo.lock" | "Pipfile" => Some("toml"),
         "Gemfile" | "Rakefile" | "Guardfile" => Some("ruby"),
         ".bashrc" | ".bash_profile" | ".bash_logout" | ".profile" | ".zshrc" => Some("bash"),
@@ -299,6 +315,10 @@ pub(crate) fn language_for_path(path: &Path) -> Option<&'static str> {
         return by_name;
     }
     let ext = path.extension()?.to_str()?;
+    language_for_extension(ext)
+}
+
+pub(crate) fn language_for_extension(ext: &str) -> Option<&'static str> {
     LANGUAGES
         .iter()
         .find(|spec| spec.exts.iter().any(|e| ext.eq_ignore_ascii_case(e)))
@@ -324,6 +344,46 @@ enum DocumentHighlighter {
     Cuda(cuda::CudaHighlights),
 }
 
+fn grammar_for_highlighting(language: &'static str) -> &'static str {
+    // Keep the custom registrations private to Zeod's code surfaces.
+    // Component ships an empty CMake query, and its C++ query only has the C++
+    // additions (not the common C-family tokens).
+    let (grammar, alias, extra, init) = match language {
+        "cpp" | "cuda" => {
+            static INIT: Once = Once::new();
+            (
+                "cpp",
+                "zeod-cpp",
+                include_str!("syntax/cpp-common.scm"),
+                &INIT,
+            )
+        }
+        "cmake" => {
+            static INIT: Once = Once::new();
+            (
+                "cmake",
+                "zeod-cmake",
+                include_str!("syntax/cmake.scm"),
+                &INIT,
+            )
+        }
+        other => return other,
+    };
+    init.call_once(|| {
+        let registry = LanguageRegistry::singleton();
+        if let Some(mut config) = registry.language(grammar) {
+            config.name = alias.into();
+            config.highlights = if config.highlights.is_empty() {
+                extra.into()
+            } else {
+                format!("{}\n{extra}", config.highlights).into()
+            };
+            registry.register(alias, &config);
+        }
+    });
+    alias
+}
+
 impl DocumentHighlights {
     pub(crate) fn parse_rope(rope: &Rope, language: &'static str) -> Self {
         let highlighter = if language == "cuda"
@@ -331,8 +391,7 @@ impl DocumentHighlights {
         {
             DocumentHighlighter::Cuda(cuda)
         } else {
-            let grammar = if language == "cuda" { "cpp" } else { language };
-            let mut component = SyntaxHighlighter::new(grammar);
+            let mut component = SyntaxHighlighter::new(grammar_for_highlighting(language));
             component.update(None, rope);
             DocumentHighlighter::Component(component)
         };
@@ -444,7 +503,6 @@ impl LineHighlights {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_component::highlighter::LanguageRegistry;
 
     #[test]
     fn languages_come_from_file_names_then_extensions() {
@@ -459,6 +517,20 @@ mod tests {
         assert_eq!(lang("config.jsonc"), Some("json"));
         assert_eq!(lang("Makefile"), Some("make"));
         assert_eq!(lang("build/CMakeLists.txt"), Some("cmake"));
+        assert_eq!(lang("build/cmakelists.TXT"), Some("cmake"));
+        assert_eq!(lang("cmake/CMakeLists.txt.in"), Some("cmake"));
+        assert_eq!(lang("cmake/PackageConfig.CMake.In"), Some("cmake"));
+        assert_eq!(lang("cmake/toolchain.cmake"), Some("cmake"));
+        assert_eq!(lang("manifest.txt.in"), None);
+        assert_eq!(lang("path/engine.IXx"), Some("cpp"));
+        assert_eq!(lang("path/engine.cppm"), Some("cpp"));
+        assert_eq!(lang("path/engine.HPP"), Some("cpp"));
+        assert_eq!(lang("path/engine.ipp"), Some("cpp"));
+        assert_eq!(lang("path/engine.inl"), Some("cpp"));
+        assert_eq!(lang("path/api.h"), Some("c"));
+        assert_eq!(lang("path/.clangd"), Some("yaml"));
+        assert_eq!(lang("path/.clang-tidy"), Some("yaml"));
+        assert_eq!(lang("path/_clang-format"), Some("yaml"));
         assert_eq!(lang("Cargo.lock"), Some("toml"));
         assert_eq!(lang("notes.txt"), None);
         assert_eq!(lang("LICENSE"), None);
@@ -475,6 +547,143 @@ mod tests {
                 spec.id
             );
         }
+    }
+
+    #[test]
+    fn cpp_and_cmake_queries_compile_against_the_bundled_grammars() {
+        for language in ["cpp", "cmake"] {
+            let config = LanguageRegistry::singleton()
+                .language(grammar_for_highlighting(language))
+                .unwrap();
+            tree_sitter::Query::new(&config.language, &config.highlights).unwrap();
+        }
+    }
+
+    #[test]
+    fn cpp_editor_styles_cover_common_tokens_as_well_as_cpp_keywords() {
+        let text = r#"#include <vector>
+#define MAX_ITEMS 16
+// héader
+struct Box {
+    int items;
+    ~Box();
+    void reset(int a, int b);
+};
+template <typename T> int size(T value) {
+    const char* msg = "a\nb\tc";
+    return value.count() + value.get<int>() + 42;
+}
+"#;
+        let doc = DocumentHighlights::parse(text, "cpp");
+        let mut theme = HighlightTheme::default_dark().as_ref().clone();
+        theme.style.syntax = crate::theme::syntax::colors();
+        let styles = doc.styles(0..text.len(), &theme);
+        for (needle, kind) in [
+            ("#include", "preproc"),
+            ("<vector>", "string"),
+            ("MAX_ITEMS", "constant"),
+            ("// héader", "comment"),
+            ("items", "property"),
+            ("reset", "function"),
+            ("template", "keyword"),
+            ("int", "type"),
+            ("return", "keyword"),
+            ("count", "function"),
+            ("get", "function"),
+            ("\\n", "string.escape"),
+            ("\\t", "string.escape"),
+            ("42", "number"),
+        ] {
+            assert_styled(text, &styles, &theme, needle, kind);
+        }
+        // Adjacent identical captures must not bleed across intervening tokens.
+        assert_unstyled(text, &styles, text.find("a, int").unwrap(), "a");
+        assert_styled_at(
+            text,
+            &styles,
+            &theme,
+            text.find("b\\t").unwrap(),
+            "b",
+            "string",
+        );
+    }
+
+    #[test]
+    fn cmake_editor_styles_cover_commands_comments_and_references() {
+        let text = r#"# Configure demo
+project(example LANGUAGES CXX)
+function(build_demo name)
+    IF(WIN32)
+        set(LIST "a" plain "b")
+        message("héllo ${PROJECT_NAME} mid ${FLAG}")
+    ENDIF()
+endfunction()
+"#;
+        let doc = DocumentHighlights::parse(text, "cmake");
+        let mut theme = HighlightTheme::default_dark().as_ref().clone();
+        theme.style.syntax = crate::theme::syntax::colors();
+        let styles = doc.styles(0..text.len(), &theme);
+        for (needle, kind) in [
+            ("# Configure demo", "comment"),
+            ("project", "function"),
+            ("build_demo", "function"),
+            ("IF", "keyword"),
+            ("héllo", "string"),
+            (" mid ", "string"),
+            ("PROJECT_NAME", "property"),
+            ("FLAG", "property"),
+        ] {
+            assert_styled(text, &styles, &theme, needle, kind);
+        }
+        assert_unstyled(text, &styles, text.find("plain").unwrap(), "plain");
+    }
+
+    fn assert_styled(
+        text: &str,
+        styles: &[(Range<usize>, HighlightStyle)],
+        theme: &HighlightTheme,
+        needle: &str,
+        kind: &str,
+    ) {
+        assert_styled_at(
+            text,
+            styles,
+            theme,
+            text.find(needle).unwrap(),
+            needle,
+            kind,
+        );
+    }
+
+    fn assert_styled_at(
+        _text: &str,
+        styles: &[(Range<usize>, HighlightStyle)],
+        theme: &HighlightTheme,
+        start: usize,
+        needle: &str,
+        kind: &str,
+    ) {
+        let expected = theme.style(kind).unwrap();
+        assert_ne!(expected, HighlightStyle::default());
+        assert!(
+            styles.iter().any(|(r, style)| {
+                r.start <= start && r.end >= start + needle.len() && *style == expected
+            }),
+            "expected {needle} at {start} to be styled as {kind}"
+        );
+    }
+
+    fn assert_unstyled(
+        _text: &str,
+        styles: &[(Range<usize>, HighlightStyle)],
+        start: usize,
+        needle: &str,
+    ) {
+        let end = start + needle.len();
+        assert!(
+            !styles.iter().any(|(r, _)| r.start < end && r.end > start),
+            "expected {needle} at {start}..{end} to remain unstyled"
+        );
     }
 
     #[test]

@@ -12,6 +12,8 @@ const COALESCE_WINDOW: Duration = Duration::from_millis(450);
 const MAX_HISTORY_ENTRIES: usize = 512;
 const MAX_SEARCH_MATCHES: usize = 50_000;
 const MAX_BRACKET_SCAN_BYTES: usize = 65_536;
+const MAX_AUTO_PAIRS: usize = 64;
+const MAX_QUOTE_SCAN_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Position {
@@ -223,6 +225,31 @@ fn leading_ws_bytes(line: &str) -> usize {
         .count()
 }
 
+fn inside_line_quote(chars: impl Iterator<Item = char>) -> bool {
+    let (mut quote, mut escaped, mut previous, mut prev_was_alnum) = (None, false, None, false);
+    let mut chars = chars.peekable();
+    while let Some(c) = chars.next() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote.is_some() {
+            escaped = true;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none()
+            && matches!(c, '\'' | '"' | '`')
+            && !(c == '\''
+                && (matches!(previous, Some('&' | '<'))
+                    || previous.is_some_and(|p: char| p.is_alphanumeric())
+                        && (chars.peek().is_some_and(|p| p.is_alphanumeric()) || prev_was_alnum)))
+        {
+            quote = Some(c);
+        }
+        prev_was_alnum = previous.is_some_and(|p: char| p.is_alphanumeric());
+        previous = Some(c);
+    }
+    quote.is_some()
+}
+
 fn normalize_crlf(text: &str) -> Cow<'_, str> {
     if text.contains("\r\n") {
         Cow::Owned(text.replace("\r\n", "\n"))
@@ -231,12 +258,20 @@ fn normalize_crlf(text: &str) -> Cow<'_, str> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AutoPair {
+    open: usize,
+    close: usize,
+    closer: char,
+}
+
 /// Rope-backed UTF-8 text buffer with O(log N) edits, line/UTF-16 indexing,
 /// and O(1) structural cloning for background syntax parsing.
 #[derive(Clone, Debug)]
 pub(super) struct TextBuffer {
     rope: Rope,
     version: u64,
+    auto_pairs: Vec<AutoPair>,
 }
 
 impl TextBuffer {
@@ -244,6 +279,7 @@ impl TextBuffer {
         Self {
             rope: Rope::from_str(&normalize_crlf(text)),
             version: 0,
+            auto_pairs: Vec::new(),
         }
     }
     pub(super) fn rope(&self) -> &Rope {
@@ -315,6 +351,24 @@ impl TextBuffer {
         } else {
             self.byte_to_line_col(end).0
         };
+        // Marks follow the actual delimiter bytes. Replacing either delimiter
+        // invalidates the pair, even when the replacement happens to match it.
+        let shift = |offset: usize| {
+            if offset < start {
+                Some(offset)
+            } else if offset >= end {
+                Some(offset - old_len + new_len)
+            } else {
+                None
+            }
+        };
+        self.auto_pairs.retain_mut(|pair| {
+            let (Some(open), Some(close)) = (shift(pair.open), shift(pair.close)) else {
+                return false;
+            };
+            (pair.open, pair.close) = (open, close);
+            true
+        });
         self.rope.replace(start..end, normalized);
         let new_end_line = if normalized.contains('\n') {
             self.byte_to_line_col(start + new_len).0
@@ -1078,6 +1132,123 @@ impl EditorDoc {
         deltas
     }
 
+    /// Apply pairing only for directly typed delimiters, never for paste or
+    /// IME replacements. Existing, untracked closers are ordinary file text.
+    pub(super) fn type_delimiter(&mut self, text: &str) -> Option<Vec<EditDelta>> {
+        let [typed @ (b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'\'' | b'"' | b'`')] =
+            text.as_bytes()
+        else {
+            return None;
+        };
+        let typed = char::from(*typed);
+        let range = self.selection.range();
+        let caret = range.start;
+        let quote = matches!(typed, '\'' | '"' | '`');
+        let escaped = quote
+            && self
+                .buffer
+                .rope
+                .chars_at(caret)
+                .reversed()
+                .take_while(|&c| c == '\\')
+                .count()
+                % 2
+                != 0;
+
+        if range.is_empty()
+            && !escaped
+            && let Some(index) = self
+                .buffer
+                .auto_pairs
+                .iter()
+                .position(|p| p.close == caret && p.closer == typed)
+        {
+            self.buffer.auto_pairs.remove(index);
+            self.selection = Selection::caret(caret + 1);
+            self.goal_column = None;
+            return Some(Vec::new());
+        }
+
+        let close = match typed {
+            '(' => ')',
+            '[' => ']',
+            '{' => '}',
+            '\'' | '"' | '`' => typed,
+            _ => return None,
+        };
+        if range.is_empty() {
+            let next = self.buffer.rope.char_at(caret);
+            let previous = self.buffer.rope.chars_at(caret).reversed().next();
+            let existing_quote = if quote {
+                let (line, col) = self.buffer.byte_to_line_col(caret);
+                col > MAX_QUOTE_SCAN_BYTES
+                    || inside_line_quote(
+                        self.buffer
+                            .rope
+                            .slice(self.buffer.line_start_byte(line)..caret)
+                            .chars(),
+                    )
+            } else {
+                false
+            };
+            // Avoid pairing into a word, and preserve apostrophes, Rust
+            // lifetimes, triple quotes/backticks, and escaped/closing quotes.
+            if next.is_some_and(|c| {
+                !c.is_whitespace()
+                    && !matches!(c, ')' | ']' | '}' | ',' | ';' | ':' | '\'' | '"' | '`')
+            }) || (quote
+                && (escaped
+                    || existing_quote
+                    || next == Some(typed)
+                    || previous == Some(typed)
+                    || (typed == '\'' && matches!(previous, Some('&' | '<')))
+                    || previous.is_some_and(|c| c.is_alphanumeric() || c == '_')))
+            {
+                return None;
+            }
+        }
+
+        let (deltas, closer_at) = if range.is_empty() {
+            let pair = format!("{typed}{close}");
+            (
+                vec![self.record_single_edit(
+                    range,
+                    &pair,
+                    Selection::caret(caret + 1),
+                    EditKind::Other,
+                    true,
+                )],
+                caret + 1,
+            )
+        } else {
+            let after = Selection {
+                anchor: self.selection.anchor + 1,
+                head: self.selection.head + 1,
+            };
+            let end = range.end;
+            (
+                self.apply_batch_edits(
+                    vec![
+                        (end..end, close.to_string()),
+                        (caret..caret, typed.to_string()),
+                    ],
+                    after,
+                ),
+                end + 1,
+            )
+        };
+        // Bound the transient metadata; it is never saved to disk.
+        if self.buffer.auto_pairs.len() == MAX_AUTO_PAIRS {
+            self.buffer.auto_pairs.remove(0);
+        }
+        self.buffer.auto_pairs.push(AutoPair {
+            open: caret,
+            close: closer_at,
+            closer: close,
+        });
+        Some(deltas)
+    }
+
     pub(super) fn insert_text(&mut self, text: &str, force_new_group: bool) -> EditDelta {
         let (range, norm) = (self.selection.range(), normalize_crlf(text));
         let kind = if !force_new_group && !norm.contains('\n') && norm.len() <= 4 {
@@ -1184,6 +1355,14 @@ impl EditorDoc {
             let head = doc.selection.head;
             if head == 0 {
                 return None;
+            }
+            if doc
+                .buffer
+                .auto_pairs
+                .iter()
+                .any(|pair| pair.open + 1 == head && pair.close == head)
+            {
+                return Some((head - 1, head + 1, EditKind::Other, true));
             }
             let (line_idx, col) = doc.buffer.byte_to_line_col(head);
             let start = if !doc.indent.use_tabs
@@ -1683,6 +1862,123 @@ mod tests {
             s300 + buffer.line(300).len() + 1
         );
         assert_eq!(buffer.len_bytes(), buffer.to_string_lossy_joined().len());
+    }
+
+    fn type_at_caret(doc: &mut EditorDoc, text: &str) {
+        if doc.type_delimiter(text).is_none() {
+            doc.insert_text(text, false);
+        }
+    }
+
+    #[test]
+    fn automatic_delimiters_nest_overtype_and_follow_utf8_edits() {
+        let mut doc = EditorDoc::new("π", None);
+        doc.selection = Selection::caret("π".len());
+        for key in ["(", "[", "é", "]", ")"] {
+            type_at_caret(&mut doc, key);
+        }
+        assert_eq!(doc.buffer.to_string_lossy_joined(), "π([é])");
+        assert_eq!(doc.selection, Selection::caret("π([é])".len()));
+        type_at_caret(&mut doc, "{");
+        assert_eq!(doc.buffer.to_string_lossy_joined(), "π([é]){}");
+        doc.backspace();
+        assert_eq!(doc.buffer.to_string_lossy_joined(), "π([é])");
+        doc.undo();
+        assert_eq!(doc.buffer.to_string_lossy_joined(), "π([é]){}");
+    }
+
+    #[test]
+    fn surround_preserves_reversed_selection_and_is_one_undo_group() {
+        let mut doc = EditorDoc::new("αβ\nxyz", Some("cpp"));
+        let original = Selection {
+            anchor: "αβ\nxy".len(),
+            head: "α".len(),
+        };
+        doc.selection = original;
+        type_at_caret(&mut doc, "[");
+        assert_eq!(doc.buffer.to_string_lossy_joined(), "α[β\nxy]z");
+        assert_eq!(
+            doc.selection,
+            Selection {
+                anchor: original.anchor + 1,
+                head: original.head + 1
+            }
+        );
+        doc.undo();
+        assert_eq!(doc.buffer.to_string_lossy_joined(), "αβ\nxyz");
+        assert_eq!(doc.selection, original);
+        assert!(!doc.is_dirty());
+        doc.redo();
+        assert_eq!(doc.buffer.to_string_lossy_joined(), "α[β\nxy]z");
+    }
+
+    #[test]
+    fn quotes_preserve_apostrophes_escapes_and_manual_closers() {
+        let mut doc = EditorDoc::new("don", None);
+        doc.selection = Selection::caret(3);
+        type_at_caret(&mut doc, "'");
+        type_at_caret(&mut doc, "t");
+        assert_eq!(doc.buffer.to_string_lossy_joined(), "don't");
+
+        let mut doc = EditorDoc::new("say \"hello ", None);
+        doc.selection = Selection::caret("say \"hello ".len());
+        type_at_caret(&mut doc, "\"");
+        assert_eq!(doc.buffer.to_string_lossy_joined(), "say \"hello \"");
+
+        let mut doc = EditorDoc::new("", None);
+        for key in ["\"", "\\", "\"", "λ", "\""] {
+            type_at_caret(&mut doc, key);
+        }
+        assert_eq!(doc.buffer.to_string_lossy_joined(), "\"\\\"λ\"");
+
+        let mut doc = EditorDoc::new("()", None);
+        doc.selection = Selection::caret(1);
+        type_at_caret(&mut doc, ")");
+        assert_eq!(doc.buffer.to_string_lossy_joined(), "())");
+        let mut doc = EditorDoc::new("()", None);
+        doc.selection = Selection::caret(1);
+        doc.backspace();
+        assert_eq!(doc.buffer.to_string_lossy_joined(), ")");
+        let mut doc = EditorDoc::new("", None);
+        doc.insert_text("(", true);
+        assert_eq!(doc.buffer.to_string_lossy_joined(), "(");
+    }
+
+    #[test]
+    fn backticks_triple_quotes_lifetimes_and_word_apostrophes_behave_cleanly() {
+        // Backticks pair, overtype, and delete cleanly.
+        let mut doc = EditorDoc::new("", None);
+        for key in ["`", "code", "`"] {
+            type_at_caret(&mut doc, key);
+        }
+        assert_eq!(doc.buffer.to_string_lossy_joined(), "`code`");
+        assert_eq!(doc.selection, Selection::caret("`code`".len()));
+
+        // Typing triple quotes or triple backticks does not insert a 4th quote.
+        for q in ["\"", "'", "`"] {
+            let mut doc = EditorDoc::new("", None);
+            for _ in 0..3 {
+                type_at_caret(&mut doc, q);
+            }
+            assert_eq!(doc.buffer.to_string_lossy_joined(), q.repeat(3));
+        }
+
+        // Rust lifetimes do not auto-pair or block later double-quote pairs on the same line.
+        let mut doc = EditorDoc::new("fn f(x: &", Some("rust"));
+        doc.selection = Selection::caret(doc.buffer.len_bytes());
+        for key in ["'", "a", " ", "str", ")", " ", "{", " ", "\""] {
+            type_at_caret(&mut doc, key);
+        }
+        assert_eq!(
+            doc.buffer.to_string_lossy_joined(),
+            "fn f(x: &'a str) { \"\"}"
+        );
+
+        // Plural/word-final apostrophes do not disable later double-quote pairs.
+        let mut doc = EditorDoc::new("// The users' ", Some("rust"));
+        doc.selection = Selection::caret(doc.buffer.len_bytes());
+        type_at_caret(&mut doc, "\"");
+        assert_eq!(doc.buffer.to_string_lossy_joined(), "// The users' \"\"");
     }
 
     #[test]

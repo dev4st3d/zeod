@@ -76,8 +76,17 @@ The layout button at the right of the tab strip offers the same layouts from the
 
 Settings can replace the main shortcuts. Explorer and diff keys stay fixed.
 
-### Editor inspection
+### Editing and inspection
 
+- **C++ and CMake:** C++ sources, headers, modules and inline/template files
+  have syntax highlighting. CMake lists, scripts and templates highlight
+  commands, variables, strings, and comments. Git diffs and Markdown code
+  blocks use the same highlighting.
+- **Automatic pairs:** In any text file, typing an opening parenthesis,
+  bracket, brace, quote, or backtick inserts its closer when the context allows
+  it. Type the matching closer to move past it, or press Backspace between an
+  empty auto-inserted pair to remove both. Type an opener with text selected
+  to wrap the selection. Paste and input-method composition are unchanged.
 - **CUDA C++:** `.cu` and `.cuh` files highlight CUDA qualifiers, built-ins, and kernel launches. No CUDA toolkit is needed for highlighting.
 - **Show whitespace:** select the dots-and-arrow button next to Wrap, or press `Alt+Shift+Z` in the editor. Spaces appear as dots and tabs as bars with an end cap, without changing the file.
 - **Find overview:** `Ctrl+F` shows match locations beside the vertical scrollbar in a scrollable file. The current match is wider; use `F3` and `Shift+F3` to navigate.

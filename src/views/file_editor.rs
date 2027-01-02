@@ -2025,6 +2025,13 @@ impl EntityInputHandler for FileEditor {
         }
         let marked = self.marked_text_range(window, cx);
         self.ui.composition.clear();
+        if range_utf16.is_none()
+            && marked.is_none()
+            && let Some(deltas) = self.doc.type_delimiter(text)
+        {
+            self.after_edit(&deltas, window, cx);
+            return;
+        }
         let delta = if let Some(r) = range_utf16
             && marked.as_ref() != Some(&r)
         {
@@ -2216,6 +2223,39 @@ mod tests {
 
     use super::*;
     use crate::services::test_support::TestDir;
+
+    #[gpui::test]
+    async fn direct_typing_pairs_delimiters_in_a_plain_text_editor(cx: &mut TestAppContext) {
+        let dir = TestDir::new("file-editor-pairs");
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, "plain").unwrap();
+        cx.update(FileEditor::initialize);
+        let root = dir.0.clone();
+        let (editor, vcx) = cx.add_window_view(move |w, cx| FileEditor::open(root, file, w, cx));
+        vcx.run_until_parked();
+        vcx.update_window_entity(&editor, |e, w, cx| {
+            assert!(e.snapshot.is_some());
+            assert!(e.language.is_none());
+            e.focus(w, cx);
+            e.doc.selection = Selection::caret("plain".len());
+            e.replace_text_in_range(None, "(", w, cx);
+            assert_eq!(e.doc.buffer.to_string_lossy_joined(), "plain()");
+            assert_eq!(e.doc.selection, Selection::caret("plain(".len()));
+        });
+
+        vcx.simulate_keystrokes("backspace");
+        vcx.update_window_entity(&editor, |e, w, cx| {
+            assert_eq!(e.doc.buffer.to_string_lossy_joined(), "plain");
+            e.replace_text_in_range(None, "(", w, cx);
+            e.replace_text_in_range(None, ")", w, cx);
+            assert_eq!(e.doc.buffer.to_string_lossy_joined(), "plain()");
+            assert_eq!(e.doc.selection, Selection::caret("plain()".len()));
+        });
+        vcx.simulate_keystrokes("ctrl-z");
+        vcx.update_window_entity(&editor, |e, _, _| {
+            assert_eq!(e.doc.buffer.to_string_lossy_joined(), "plain");
+        });
+    }
 
     #[gpui::test]
     async fn whitespace_shortcut_changes_only_editor_view(cx: &mut TestAppContext) {
